@@ -48,9 +48,10 @@ use tile_loading::retry::{FailureReason, TileRetryController};
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 use wgpu::util::DeviceExt;
 
-use super::buildings::{self, BuildingPipelines, BuildingSource, ExtrusionRise};
+use super::buildings::{self, BuildingIndices, BuildingPipelines, BuildingSource, ExtrusionRise, HiddenBuildingIndexBuffers};
 use super::relief::{ReliefDemand, ReliefStore, camera_ring_tiles, write_relief_uniform};
 use super::trees::{self, TreeModelMesh, TreePipelines};
+use crate::model_tiles::SharedReplacedBuildings;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use super::pipelines::SphereTileClass;
 use crate::scene::{ExtrusionSettings, SceneLightSettings, TreeSettings};
@@ -356,6 +357,8 @@ pub struct FlatTilesSubsystem {
     extrusion: ExtrusionSettings,
     rise: ExtrusionRise<buildings::Square>,
     building_draws: Vec<BuildingDraw>,
+    replaced_buildings: Option<SharedReplacedBuildings>,
+    hidden_buildings: HiddenBuildingIndexBuffers,
     /// The trees: their pipeline, the model (none when the host ships none,
     /// or it does not read), their frame, the tiles' uniform slots, their
     /// settings, the sun they are lit by and their own rise.
@@ -495,6 +498,11 @@ impl FlatTilesSubsystem {
         self.label_sources = Some(sources);
     }
 
+    /// Reads the frame's replaced buildings (from drawn model tiles) through `replaced`.
+    pub fn set_replaced_buildings_source(&mut self, replaced: SharedReplacedBuildings) {
+        self.replaced_buildings = Some(replaced);
+    }
+
     /// Has the glyphs of the tiles' names drawn into the system's atlas
     /// before each tile is uploaded: the loader sets the text with its fonts.
     pub fn use_system_glyphs(&mut self, atlas: SystemGlyphAtlas) {
@@ -518,6 +526,7 @@ impl FlatTilesSubsystem {
     pub fn set_loader(&mut self, loader: TileLoader) {
         self.loader = loader;
         self.resident.clear();
+        self.hidden_buildings.clear();
         self.previous.clear();
         self.retry.reset();
     }
@@ -772,6 +781,8 @@ impl FlatTilesSubsystem {
             extrusion: settings.scene.extrusion,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
+            replaced_buildings: None,
+            hidden_buildings: HiddenBuildingIndexBuffers::default(),
             tree_pipelines,
             tree_model,
             tree_frame_buffer,
@@ -935,6 +946,7 @@ impl FlatTilesSubsystem {
                     match create_gpu_tile(&self.device, &self.pipelines.styles_layout, &self.building_pipelines.styles_layout, &prepared.arena, prepared.meta) {
                         Ok(gpu) => {
                             self.resident.insert(tile_key, Resident { gpu: Some(gpu), last_used: self.use_clock, stale, _glyphs: glyphs });
+                            self.hidden_buildings.invalidate_tile(&tile_key);
                             self.retry.register_success(&tile_key, now);
                         }
                         Err(why) => {
@@ -987,6 +999,7 @@ impl FlatTilesSubsystem {
                     break;
                 }
                 if let Some(resident) = self.resident.remove(&tile) {
+                    self.hidden_buildings.invalidate_tile(&tile);
                     total -= bytes(&resident);
                 }
             }
@@ -1261,8 +1274,13 @@ impl FlatTilesSubsystem {
         // style's anchor zoom of 16), so one constant serves every tile.
         let meters_to_world_z = (flat.render_map_size / (4096.0 * 65536.0)) as f32;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        if let Some(shared) = &self.replaced_buildings {
+            let replaced = shared.lock().expect("not poisoned");
+            self.hidden_buildings.update(&replaced);
+        }
         for placement in planned {
-            let Some(extruded) = self.resident.get(&key(placement.tile)).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
+            let tile_key = key(placement.tile);
+            let Some(extruded) = self.resident.get(&tile_key).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
                 continue;
             };
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
@@ -1272,6 +1290,7 @@ impl FlatTilesSubsystem {
             if quarters == 0 {
                 continue;
             }
+            self.hidden_buildings.prepare(&self.device, tile_key, extruded);
             let scale = (size / 4096.0) as f32;
             let z_scale = scale * height_scale as f32;
             let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, meters_to_world_z, z_scale, 0.0, 0.0];
@@ -1279,7 +1298,7 @@ impl FlatTilesSubsystem {
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
-            self.building_draws.push(BuildingDraw { tile: key(placement.tile), quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+            self.building_draws.push(BuildingDraw { tile: tile_key, quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
         }
         self.stats.buildings = keys.len();
     }
@@ -1403,15 +1422,33 @@ impl FlatTilesSubsystem {
         for draw in &self.building_draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
             let Some(extruded) = &gpu.extruded else { continue };
+            let indices = self.hidden_buildings.indices_for(&draw.tile);
+            if matches!(indices, BuildingIndices::None) {
+                continue;
+            }
             pass.set_bind_group(2, &extruded.styles, &[]);
             pass.set_stencil_reference(draw.stencil);
             pass.set_vertex_buffer(0, gpu.buffer.slice(extruded.vertex_offset..extruded.vertex_offset + extruded.vertex_byte_count));
-            pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
-            for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
-                let end = end.min(extruded.index_count);
-                if end > start {
-                    pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, draw.instance..draw.instance + 1);
+            match indices {
+                BuildingIndices::Whole => {
+                    pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
+                    for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                        let end = end.min(extruded.index_count);
+                        if end > start {
+                            pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, draw.instance..draw.instance + 1);
+                        }
+                    }
                 }
+                BuildingIndices::Working { buffer, index_count, quarter_starts } => {
+                    pass.set_index_buffer(buffer.slice(..), extruded.index_format);
+                    for (start, end) in buildings::quarter_runs(quarter_starts, (0, index_count), draw.quarters) {
+                        let end = end.min(index_count);
+                        if end > start {
+                            pass.draw_indexed(start..end, 0, draw.instance..draw.instance + 1);
+                        }
+                    }
+                }
+                BuildingIndices::None => {}
             }
         }
     }

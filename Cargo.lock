@@ -1224,6 +1224,7 @@ dependencies = [
  "map-style",
  "map-style-file",
  "map-visibility",
+ "model-tile",
  "mvt",
  "naga",
  "pmtiles",

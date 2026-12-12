@@ -17,6 +17,7 @@ map-style-file = { path = "../map-style-file" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 map-shaders = { path = "../map-shaders" }
+model-tile = { path = "../model-tile" }
 pmtiles = { path = "../pmtiles" }
 tile-parse = { path = "../tile-parse" }
 # When a tile that failed is asked for again.

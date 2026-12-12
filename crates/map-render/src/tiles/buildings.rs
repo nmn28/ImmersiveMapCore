@@ -22,8 +22,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::ops::Range;
 
 use map_frame::planner::T;
+use wgpu::util::DeviceExt;
+
+use crate::model_tiles::ReplacedBuildings;
+use super::gpu::ExtrudedGeometry;
+use super::loader::TileKey;
 
 /// The coarsest tile zoom whose buildings are drawn: coarser, a tile's
 /// buildings are merged into groups too rough to stand. The parser extrudes
@@ -366,6 +372,193 @@ impl BuildingPipelines {
             cache: None,
         });
         BuildingPipelines { standing_frame_layout, styles_layout, lifts_layout, building }
+    }
+}
+
+/// What a tile's extruded buildings draw from in the current frame.
+pub enum BuildingIndices<'a> {
+    /// The tile's own arena index buffer (no building in this tile is replaced).
+    Whole,
+    /// A compacted working index buffer with replaced buildings omitted.
+    Working { buffer: &'a wgpu::Buffer, index_count: u32, quarter_starts: &'a [u32] },
+    /// Every building in the tile was replaced: skip drawing.
+    None,
+}
+
+enum CachedBuildingIndices {
+    Whole,
+    Working { buffer: wgpu::Buffer, index_count: u32, quarter_starts: Vec<u32> },
+    None,
+}
+
+struct HiddenEntry {
+    generation: u64,
+    runs: Option<Vec<Range<u32>>>,
+    indices: CachedBuildingIndices,
+}
+
+/// Working-buffer layout for a tile whose replaced buildings are omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingIndexLayout {
+    pub segments: Vec<Vec<Range<u32>>>,
+    pub padded_before: Vec<bool>,
+    pub quarter_starts: Vec<u32>,
+    pub index_count: u32,
+}
+
+/// Computes the quarter-aligned compacted index layout for `runs`, matching
+/// Swift `HiddenBuildingIndexBuffers.workingLayout`.
+pub fn working_index_layout(runs: &[Range<u32>], quarter_starts: &[u32]) -> WorkingIndexLayout {
+    if quarter_starts.len() != QUARTER_COUNT + 1 {
+        let count = runs.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+        return WorkingIndexLayout {
+            segments: vec![runs.to_vec()],
+            padded_before: vec![false],
+            quarter_starts: Vec::new(),
+            index_count: count,
+        };
+    }
+    let mut layout = WorkingIndexLayout {
+        segments: Vec::with_capacity(QUARTER_COUNT),
+        padded_before: Vec::with_capacity(QUARTER_COUNT),
+        quarter_starts: Vec::with_capacity(QUARTER_COUNT + 1),
+        index_count: 0,
+    };
+    for quarter in 0..QUARTER_COUNT {
+        let q_start = quarter_starts[quarter];
+        let q_end = quarter_starts[quarter + 1];
+        let segment: Vec<Range<u32>> = runs
+            .iter()
+            .filter_map(|r| {
+                let s = r.start.max(q_start);
+                let e = r.end.min(q_end);
+                (e > s).then_some(s..e)
+            })
+            .collect();
+        let pads = layout.index_count % 2 == 1;
+        if pads {
+            layout.index_count += 3;
+        }
+        layout.quarter_starts.push(layout.index_count);
+        layout.index_count += segment.iter().map(|r| r.end - r.start).sum::<u32>();
+        layout.segments.push(segment);
+        layout.padded_before.push(pads);
+    }
+    layout.quarter_starts.push(layout.index_count);
+    layout
+}
+
+/// Compacts `source` index bytes according to `layout`, padding degenerate
+/// zero-index triangles between odd-offset quarters and aligning total length to 4 bytes.
+pub fn compact_index_bytes(layout: &WorkingIndexLayout, index_byte_width: usize, source: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(layout.index_count as usize * index_byte_width);
+    for (segment, &pads) in layout.segments.iter().zip(&layout.padded_before) {
+        if pads {
+            out.resize(out.len() + 3 * index_byte_width, 0);
+        }
+        for run in segment {
+            let start = run.start as usize * index_byte_width;
+            let end = run.end as usize * index_byte_width;
+            if end <= source.len() {
+                out.extend_from_slice(&source[start..end]);
+            }
+        }
+    }
+    let aligned = out.len().next_multiple_of(4);
+    out.resize(aligned, 0);
+    out
+}
+
+/// Caches per-tile compacted building index buffers when model tiles replace
+/// some of a map tile's extruded buildings (`HiddenBuildingIndexBuffers`).
+#[derive(Default)]
+pub struct HiddenBuildingIndexBuffers {
+    replaced: ReplacedBuildings,
+    is_hiding_nothing: bool,
+    generation: u64,
+    entries: HashMap<TileKey, HiddenEntry>,
+}
+
+impl HiddenBuildingIndexBuffers {
+    pub fn update(&mut self, replaced: &ReplacedBuildings) {
+        self.is_hiding_nothing = replaced.is_empty();
+        if self.is_hiding_nothing || &self.replaced == replaced {
+            return;
+        }
+        self.replaced = replaced.clone();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn invalidate_tile(&mut self, tile: &TileKey) {
+        self.entries.remove(tile);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Ensures the cached working index buffer for `tile` is up to date for the
+    /// current replaced-buildings generation.
+    pub fn prepare(&mut self, device: &wgpu::Device, tile: TileKey, extruded: &ExtrudedGeometry) {
+        if self.is_hiding_nothing {
+            return;
+        }
+        if let Some(entry) = self.entries.get(&tile)
+            && entry.generation == self.generation
+        {
+            return;
+        }
+        let zoom = u32::try_from(tile.0).unwrap_or(0);
+        let runs = self
+            .replaced
+            .ids_for_map_tile_zoom(zoom)
+            .and_then(|ids| extruded.kept_index_runs(ids));
+
+        if let Some(entry) = self.entries.get_mut(&tile)
+            && entry.runs == runs
+        {
+            entry.generation = self.generation;
+            return;
+        }
+
+        let indices = match &runs {
+            None => CachedBuildingIndices::Whole,
+            Some(kept) => {
+                let layout = working_index_layout(kept, &extruded.quarter_index_starts);
+                if layout.index_count == 0 || extruded.index_bytes.is_empty() {
+                    CachedBuildingIndices::None
+                } else {
+                    let width = if extruded.index_format == wgpu::IndexFormat::Uint16 { 2 } else { 4 };
+                    let bytes = compact_index_bytes(&layout, width, &extruded.index_bytes);
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("Buildings {}/{}/{} without replaced", tile.0, tile.1, tile.2)),
+                        contents: &bytes,
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    CachedBuildingIndices::Working {
+                        buffer,
+                        index_count: layout.index_count,
+                        quarter_starts: layout.quarter_starts,
+                    }
+                }
+            }
+        };
+
+        self.entries.insert(tile, HiddenEntry { generation: self.generation, runs, indices });
+    }
+
+    /// Returns what `tile` draws its buildings from this frame.
+    pub fn indices_for(&self, tile: &TileKey) -> BuildingIndices<'_> {
+        if self.is_hiding_nothing {
+            return BuildingIndices::Whole;
+        }
+        match self.entries.get(tile).map(|e| &e.indices) {
+            Some(CachedBuildingIndices::Working { buffer, index_count, quarter_starts }) => {
+                BuildingIndices::Working { buffer, index_count: *index_count, quarter_starts }
+            }
+            Some(CachedBuildingIndices::None) => BuildingIndices::None,
+            _ => BuildingIndices::Whole,
+        }
     }
 }
 

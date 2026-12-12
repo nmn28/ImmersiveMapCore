@@ -53,6 +53,7 @@ use crate::labels::atlases::{LabelAtlases, LabelImages};
 use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
 use crate::labels::screen::{ScreenLabelSubsystem, SharedLabelSources};
 use crate::labels::surface::SurfaceLabelSubsystem;
+use crate::model_tiles::ModelTileSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::scene_models::{SceneModelError, SceneModelSubsystem};
 use crate::settings::{GestureSettings, GroundReliefSettings, MapSettings};
@@ -287,6 +288,8 @@ pub struct MapEngine {
     target: Target,
     frame_engine: FrameEngine,
     flat_tiles: FlatTilesSubsystem,
+    /// Baked 3D model tiles from a PMTiles archive, rendered in `RenderLayer::SceneModels`.
+    model_tiles: ModelTileSubsystem,
     /// Skinned 3D scene models rendered in `RenderLayer::SceneModels`.
     scene_models: SceneModelSubsystem,
     /// Host tile settings and text layout retained so `set_tile_addresses` / `set_terrain_source` can rebuild loaders.
@@ -421,6 +424,17 @@ impl MapEngine {
         let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&gpu.device, &gpu.queue, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
         let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings);
+        let model_tiles = ModelTileSubsystem::new(
+            &gpu.device,
+            &gpu.queue,
+            formats,
+            flat_tiles.standing_frame_bindings(),
+            gpu.capabilities.clip_distances,
+            gpu.capabilities.texture_compression_astc,
+            tiles.cache_dir.clone(),
+            settings.scene.extrusion.rise_seconds,
+        );
+        flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances);
         let sources = SharedLabelSources::default();
         if label_atlases.is_some() {
@@ -455,6 +469,7 @@ impl MapEngine {
             target,
             frame_engine: FrameEngine::new(formats),
             flat_tiles,
+            model_tiles,
             scene_models,
             tile_settings: tiles.clone(),
             overview_settings: settings.overview,
@@ -575,6 +590,33 @@ impl MapEngine {
         self.scene_models.remove_skinned_model(id)
     }
 
+    /// Configures the PMTiles 3D model archive URL (HTTP(S), `file://`, or local path).
+    /// Passing `None` (the default) disables model tiles.
+    pub fn set_model_archive(&mut self, url: Option<String>) {
+        self.model_tiles.set_archive(url);
+    }
+
+    /// Configures an in-memory PMTiles 3D model archive (for tests).
+    pub fn set_model_archive_memory(&mut self, name: impl Into<String>, bytes: std::sync::Arc<[u8]>) {
+        self.model_tiles.set_archive_memory(name, bytes);
+    }
+
+    /// Forces native ASTC upload (`true`) or CPU RGBA8 fallback decode (`false`) for subsequent model-tile archives.
+    pub fn set_model_tile_use_astc(&mut self, use_astc: bool) {
+        self.model_tiles.set_use_astc(use_astc);
+    }
+
+    /// Number of 3D model tiles drawn in the most recent frame.
+    pub fn model_tile_drawn_count(&self) -> usize {
+        self.model_tiles.drawn_count()
+    }
+
+    /// Whether the most recently drawn model tiles used native ASTC (`Some(true)`)
+    /// or CPU-decoded RGBA8 (`Some(false)`).
+    pub fn model_tile_drawn_uses_astc(&self) -> Option<bool> {
+        self.model_tiles.drawn_uses_astc()
+    }
+
     /// Whether the map has its labels: the host shipped their images and
     /// they decoded, so the map draws its names and POIs.
     pub fn has_labels(&self) -> bool {
@@ -604,6 +646,7 @@ impl MapEngine {
         self.starfield.set_settings(&self.gpu.device, &scene);
         self.horizon.set_settings(&scene, rgb(self.map_color));
         self.flat_tiles.set_extrusion(scene.extrusion);
+        self.model_tiles.set_rise_seconds(scene.extrusion.rise_seconds);
         self.flat_tiles.set_light(scene.light);
         self.flat_tiles.set_globe_light(scene.globe_light.clone());
         if scene.trees != self.scene.trees {
@@ -712,7 +755,7 @@ impl MapEngine {
 
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
-        self.flat_tiles.is_loading()
+        self.flat_tiles.is_loading() || self.model_tiles.is_loading()
     }
 
     /// How long until a tile that could not be fetched may be asked for
@@ -722,7 +765,10 @@ impl MapEngine {
     /// it the tile is not asked for until the next gesture, and the map
     /// stands with its hole.
     pub fn retry_after(&mut self) -> Option<std::time::Duration> {
-        self.flat_tiles.retry_after()
+        match (self.flat_tiles.retry_after(), self.model_tiles.retry_after()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The network is back after being away, which the host hears from the
@@ -731,14 +777,18 @@ impl MapEngine {
     /// to half a minute offline. Returns whether there were any, and the
     /// host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
-        self.flat_tiles.network_returned()
+        let flat = self.flat_tiles.network_returned();
+        let models = self.model_tiles.network_returned();
+        flat || models
     }
 
     /// Whether labels are fading in or out, or buildings rising out of the
     /// ground: an animation, which the host draws at every vsync until it
     /// ends (not a little later, as it waits on loading tiles).
     pub fn is_fading(&self) -> bool {
-        self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+        self.flat_tiles.is_rising()
+            || self.model_tiles.is_rising()
+            || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
     }
 
     /// The drawable changed its size, in device pixels.
@@ -958,7 +1008,7 @@ impl MapEngine {
         let setup = FrameSetup { availability: availability(view.presentation.surface_mode), clear_color: frame_clear_color(globe_handover, &self.scene.space, self.uncovered_color.unwrap_or(self.map_color)) };
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.scene_models, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);

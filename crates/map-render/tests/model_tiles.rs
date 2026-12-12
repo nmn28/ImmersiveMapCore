@@ -1,0 +1,308 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! Offscreen GPU integration tests for the model-tile system:
+//! - Loading a gzip-compressed PMTiles v3 model archive from disk (`file://`)
+//! - Native ASTC 8x8 2d-array texture upload AND CPU RGBA8 fallback decode
+//! - Non-zero model pixel draw verification inside wgpu validation error scopes
+//! - Replaced-building index buffer compaction and hiding once models are drawn.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use flate2::Compression as GzCompression;
+use flate2::write::GzEncoder;
+use map_render::model_tiles::{ReplacedBuildings, tile_feature_id};
+use map_render::tiles::buildings::{BuildingIndices, HiddenBuildingIndexBuffers, compact_index_bytes, working_index_layout};
+use map_render::tiles::gpu::{ExtrudedGeometry, TileBuildingRange};
+use map_render::{EngineError, MapEngine, MapSettings, TileArchiveLocation, TileSettings};
+use model_tile::writer::{Model, ModelTile, Texture};
+use model_tile::{ModelTileElement, ModelTileVertex, ReplacedBuilding};
+
+/// ASTC 8x8 void-extent block decoding to solid bright orange-red RGBA (~240, 64, 32, 255).
+const ORANGE_ASTC_BLOCK: [u8; 16] = [
+    0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0xF0, // R = 0xF000 -> ~240
+    0x00, 0x40, // G = 0x4000 -> ~64
+    0x00, 0x20, // B = 0x2000 -> ~32
+    0xFF, 0xFF, // A = 0xFFFF -> 255
+];
+
+/// Converts `(lat_deg, lon_deg, zoom)` to slippy-map tile `(x, y)`.
+fn lat_lon_to_tile(lat_deg: f64, lon_deg: f64, z: u32) -> (u32, u32) {
+    let n = (1u64 << z) as f64;
+    let x = ((lon_deg + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0) as u32;
+    let lat_rad = lat_deg.to_radians();
+    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
+        .floor()
+        .clamp(0.0, n - 1.0) as u32;
+    (x, y)
+}
+
+/// Builds a real v6 IMMT model tile containing a tall orange box centered in the tile.
+fn build_test_model_tile(z: u32, x: u32, y: u32, lat: f64, lon: f64, replaced_way_id: u64) -> Vec<u8> {
+    let min = [512.0f32, 512.0, 0.0];
+    let max = [3584.0f32, 3584.0, 1200.0];
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut push_quad = |corners: [[f32; 3]; 4], normal: [f32; 3]| {
+        let base = (vertices.len() / 16) as u32;
+        let uvs = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
+        for (pos, uv) in corners.iter().zip(uvs.iter()) {
+            let mut v = ModelTileVertex::new(normal, 0, *uv);
+            v.place(*pos, min, max);
+            v.append_to(&mut vertices);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    // Top face (CCW viewed from +Z)
+    push_quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0]);
+    // South face (CCW viewed from -Y)
+    push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0]);
+    // North face (CCW viewed from +Y)
+    push_quad([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [0.0, 1.0, 0.0]);
+    // East face (CCW viewed from +X)
+    push_quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], [1.0, 0.0, 0.0]);
+    // West face (CCW viewed from -X)
+    push_quad([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]], [-1.0, 0.0, 0.0]);
+
+    // 16x16 ASTC 8x8 texture with 2 mip levels (16x16 = 4 blocks, 8x8 = 1 block), 1 layer.
+    let mip0: Vec<u8> = (0..4).flat_map(|_| ORANGE_ASTC_BLOCK).collect();
+    let mip1: Vec<u8> = ORANGE_ASTC_BLOCK.to_vec();
+
+    let tile = ModelTile {
+        zoom: z,
+        x,
+        y,
+        models: vec![Model {
+            id: "test-landmark".to_owned(),
+            latitude: lat,
+            longitude: lon,
+            altitude_meters: 0.0,
+            replaced_buildings: vec![
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 14 },
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 15 },
+            ],
+            first_index: 0,
+            index_count: indices.len() as u32,
+            first_vertex: 0,
+            vertex_count: (vertices.len() / 16) as u32,
+            bounds_minimum: min,
+            bounds_maximum: max,
+        }],
+        bounds_minimum: min,
+        bounds_maximum: max,
+        vertices,
+        indices,
+        texture: Texture {
+            width: 16,
+            height: 16,
+            block_edge: 8,
+            layer_count: 1,
+            levels: vec![vec![mip0], vec![mip1]],
+        },
+    };
+    tile.serialized()
+}
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), GzCompression::default());
+    encoder.write_all(raw).expect("gzip write");
+    encoder.finish().expect("gzip finish")
+}
+
+fn validated_frame(engine: &mut MapEngine) -> map_render::FrameStats {
+    let scope = engine.device().push_error_scope(wgpu::ErrorFilter::Validation);
+    let stats = engine.render().expect("frame render");
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        panic!("wgpu validation error during frame: {error}");
+    }
+    stats
+}
+
+fn wait_for_model_draw(engine: &mut MapEngine) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        validated_frame(engine);
+        if engine.model_tile_drawn_count() >= 1 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for model tile to load and draw");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn count_orange_pixels(rgba: &[u8]) -> usize {
+    rgba.chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] < 110 && px[2] < 80)
+        .count()
+}
+
+#[test]
+fn offscreen_engine_renders_model_tile_astc_and_rgba8_fallback() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let immt = build_test_model_tile(14, tx, ty, lat, lon, 987_654);
+    let archive_bytes = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("write model PMTiles archive");
+
+    // Write archive to a temp file to exercise the file:// URL path.
+    let tmp_path = std::env::temp_dir().join(format!("immersive-model-tile-test-{}.pmtiles", std::process::id()));
+    std::fs::write(&tmp_path, &archive_bytes).expect("write temp pmtiles");
+    let file_url = format!("file://{}", tmp_path.display());
+
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    let mut engine = match pollster::block_on(MapEngine::offscreen(256, 256, &tiles, &settings)) {
+        Ok(engine) => engine,
+        Err(EngineError::NoAdapter(why)) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            eprintln!("no GPU adapter, skipping offscreen model-tile test: {why}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+
+    // Position camera directly over the tile center at z15 (archive only has z14 -> tests missing-zoom fallback too!).
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+    engine.set_camera_position(center_lat, center_lon, 15.0, 0.0, 0.5).expect("camera");
+    engine.set_frame_time(Some(0.0));
+
+    // Baseline frame without model archive.
+    validated_frame(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 0);
+    let baseline = engine.read_pixels().expect("baseline pixels");
+    assert_eq!(count_orange_pixels(&baseline), 0, "baseline should have no orange model pixels");
+
+    // 1. Verify CPU RGBA8 fallback path (always supported on every GPU / emulator).
+    engine.set_model_tile_use_astc(false);
+    engine.set_model_archive(Some(file_url.clone()));
+    wait_for_model_draw(&mut engine);
+    assert!(engine.model_tile_drawn_count() >= 1);
+    assert_eq!(engine.model_tile_drawn_uses_astc(), Some(false));
+    let rgba8_pixels = engine.read_pixels().expect("rgba8 pixels");
+    let rgba8_orange = count_orange_pixels(&rgba8_pixels);
+    assert!(rgba8_orange > 500, "RGBA8 fallback should render visible orange model pixels, got {rgba8_orange}");
+    assert_ne!(baseline, rgba8_pixels);
+
+    // 2. Verify native ASTC path if adapter supports TEXTURE_COMPRESSION_ASTC.
+    if engine.gpu_capabilities().texture_compression_astc {
+        engine.set_model_tile_use_astc(true);
+        engine.set_model_archive(Some(file_url.clone()));
+        wait_for_model_draw(&mut engine);
+        assert!(engine.model_tile_drawn_count() >= 1);
+        assert_eq!(engine.model_tile_drawn_uses_astc(), Some(true));
+        let astc_pixels = engine.read_pixels().expect("astc pixels");
+        let astc_orange = count_orange_pixels(&astc_pixels);
+        assert!(astc_orange > 500, "native ASTC should render visible orange model pixels, got {astc_orange}");
+        // Native ASTC (hardware UNORM16 -> UNORM8) and CPU RGBA8 decode must match within 2 LSBs per channel.
+        let max_diff = rgba8_pixels
+            .iter()
+            .zip(astc_pixels.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "native ASTC and CPU RGBA8 fallback diverged by {max_diff} (expected <= 2)");
+    }
+
+    // 3. Disabling model archive clears models and restores baseline.
+    engine.set_model_archive(None);
+    validated_frame(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 0);
+    let cleared = engine.read_pixels().expect("cleared pixels");
+    assert_eq!(baseline, cleared, "clearing model archive should restore baseline frame");
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn hidden_building_index_buffers_omit_replaced_buildings_and_preserve_quarter_alignment() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .ok() else {
+        eprintln!("no GPU adapter, skipping HiddenBuildingIndexBuffers GPU test");
+        return;
+    };
+    let gpu = pollster::block_on(map_render::gpu::GpuContext::new(&adapter)).expect("gpu context");
+
+    let b1 = tile_feature_id(ModelTileElement::Way(1001)).unwrap();
+    let b2 = tile_feature_id(ModelTileElement::Way(2002)).unwrap();
+
+    // 12 u16 indices across 4 quarters: Q0=[0..3] (b1), Q1=[3..6] (b2), Q2=[6..9] (b2), Q3=[9..12] (b1).
+    let indices: Vec<u16> = (0..12).collect();
+    let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let dummy_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let dummy_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &dummy_layout, entries: &[] });
+    let extruded = ExtrudedGeometry {
+        vertex_offset: 0,
+        vertex_byte_count: 144,
+        first_index: 0,
+        index_count: 12,
+        index_format: wgpu::IndexFormat::Uint16,
+        styles: dummy_group,
+        quarter_index_starts: vec![0, 3, 6, 9, 12],
+        building_ranges: vec![
+            TileBuildingRange { feature_id: b1, index_start: 0, index_count: 3 },
+            TileBuildingRange { feature_id: b2, index_start: 3, index_count: 6 },
+            TileBuildingRange { feature_id: b1, index_start: 9, index_count: 3 },
+        ],
+        index_bytes: index_bytes.clone(),
+    };
+
+    // Hide b1 only: kept runs are [3..9] (6 indices: Q0 empty, Q1=[3..6], Q2=[6..9], Q3 empty).
+    let mut hidden = HiddenBuildingIndexBuffers::default();
+    let mut replaced = ReplacedBuildings::default();
+    let mut map = HashMap::new();
+    map.insert(15u32, HashSet::from([b1]));
+    replaced.form_union(&map);
+
+    hidden.update(&replaced);
+    let tile_key = (15, 100, 200);
+    hidden.prepare(&gpu.device, tile_key, &extruded);
+    match hidden.indices_for(&tile_key) {
+        BuildingIndices::Working { index_count, quarter_starts, .. } => {
+            // Q0: 0..0, Q1: 0..3 (3 indices -> odd, so Q2 pads +3 -> starts at 6!), Q2: 6..9, Q3: 12..12.
+            assert_eq!(quarter_starts, &[0, 0, 6, 12, 12]);
+            assert_eq!(index_count, 12);
+            // Verify pure compaction helper matches exact bytes.
+            let kept = extruded.kept_index_runs(&HashSet::from([b1])).unwrap();
+            let layout = working_index_layout(&kept, &extruded.quarter_index_starts);
+            let compacted = compact_index_bytes(&layout, 2, &index_bytes);
+            let unpacked: Vec<u16> = compacted.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            assert_eq!(unpacked, vec![3, 4, 5, 0, 0, 0, 6, 7, 8, 0, 0, 0]);
+        }
+        _ => panic!("expected BuildingIndices::Working when one building is replaced"),
+    }
+
+    // Hide both b1 and b2 -> BuildingIndices::None (tile skips drawing).
+    let mut all_map = HashMap::new();
+    all_map.insert(15u32, HashSet::from([b1, b2]));
+    replaced.form_union(&all_map);
+    hidden.update(&replaced);
+    hidden.prepare(&gpu.device, tile_key, &extruded);
+    assert!(matches!(hidden.indices_for(&tile_key), BuildingIndices::None));
+
+    // Clear replaced buildings -> back to BuildingIndices::Whole.
+    hidden.update(&ReplacedBuildings::default());
+    assert!(matches!(hidden.indices_for(&tile_key), BuildingIndices::Whole));
+}

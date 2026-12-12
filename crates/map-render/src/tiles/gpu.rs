@@ -94,6 +94,14 @@ impl GpuGeometryLayer {
     }
 }
 
+/// One building's index span inside a tile's extruded index buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileBuildingRange {
+    pub feature_id: u64,
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
 /// The tile's extruded buildings (`ExtrudedGeometry`): their vertices,
 /// indices and styles in the arena.
 pub struct ExtrudedGeometry {
@@ -108,12 +116,49 @@ pub struct ExtrudedGeometry {
     pub styles: wgpu::BindGroup,
     /// Where each quarter's indices start, the last the count: empty for a tile kept whole.
     pub quarter_index_starts: Vec<u32>,
+    /// Feature-ID ranges inside this tile's extruded index buffer for hiding replaced buildings.
+    pub building_ranges: Vec<TileBuildingRange>,
+    /// CPU copy of this tile's extruded index slice (only retained when `building_ranges` is non-empty).
+    pub index_bytes: Vec<u8>,
 }
 
 impl ExtrudedGeometry {
     /// Whether the tile keeps its buildings by quarters, as a tile coarser than the tileset's deepest zoom does.
     pub fn by_quarters(&self) -> bool {
         self.quarter_index_starts.len() == crate::tiles::buildings::QUARTER_COUNT + 1
+    }
+
+    /// Returns the index runs kept after removing every building whose feature
+    /// ID is in `hidden_ids`, or `None` when none of this tile's buildings match.
+    pub fn kept_index_runs(&self, hidden_ids: &std::collections::HashSet<u64>) -> Option<Vec<std::ops::Range<u32>>> {
+        if hidden_ids.is_empty() || self.building_ranges.is_empty() || self.index_count == 0 {
+            return None;
+        }
+        let mut excluded: Vec<(u32, u32)> = self
+            .building_ranges
+            .iter()
+            .filter(|r| r.index_count > 0 && hidden_ids.contains(&r.feature_id))
+            .map(|r| (r.index_start.min(self.index_count), r.index_start.saturating_add(r.index_count).min(self.index_count)))
+            .filter(|&(start, end)| end > start)
+            .collect();
+        if excluded.is_empty() {
+            return None;
+        }
+        excluded.sort_unstable();
+        let mut kept = Vec::new();
+        let mut cursor = 0u32;
+        for (start, end) in excluded {
+            if start > cursor {
+                kept.push(cursor..start);
+            }
+            if end > cursor {
+                cursor = end;
+            }
+        }
+        if cursor < self.index_count {
+            kept.push(cursor..self.index_count);
+        }
+        Some(kept)
     }
 }
 
@@ -247,21 +292,38 @@ pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLay
     // The buildings' three spans follow the geometry layers.
     let [vertices, indices, styles] = std::array::from_fn(|i| meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + i]);
     let width = if indices.index_width == Some(2) { 2 } else { 4 };
-    let extruded = (indices.element_count > 0 && styles.byte_count >= POLYGON_STYLE_BYTES && vertices.byte_count as u64 == vertices.element_count as u64 * crate::tiles::buildings::EXTRUDED_VERTEX_STRIDE && indices.byte_offset % width == 0).then(|| ExtrudedGeometry {
-        vertex_offset: vertices.byte_offset as u64,
-        vertex_byte_count: vertices.byte_count as u64,
-        first_index: (indices.byte_offset / width) as u32,
-        index_count: indices.element_count as u32,
-        index_format: if width == 2 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
-        styles: device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("extruded styles"),
-            layout: extruded_styles_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: styles.byte_offset as u64, size: wgpu::BufferSize::new(styles.byte_count as u64) }),
-            }],
-        }),
-        quarter_index_starts: meta.building_quarter_index_starts.clone(),
+    let extruded = (indices.element_count > 0 && styles.byte_count >= POLYGON_STYLE_BYTES && vertices.byte_count as u64 == vertices.element_count as u64 * crate::tiles::buildings::EXTRUDED_VERTEX_STRIDE && indices.byte_offset % width == 0).then(|| {
+        let building_ranges: Vec<TileBuildingRange> = meta
+            .building_ranges
+            .iter()
+            .filter_map(|(id_str, start, count)| {
+                let feature_id = id_str.parse::<u64>().ok()?;
+                (*count > 0).then_some(TileBuildingRange { feature_id, index_start: *start, index_count: *count })
+            })
+            .collect();
+        let index_bytes = if building_ranges.is_empty() {
+            Vec::new()
+        } else {
+            arena[indices.byte_offset..indices.byte_offset + indices.byte_count].to_vec()
+        };
+        ExtrudedGeometry {
+            vertex_offset: vertices.byte_offset as u64,
+            vertex_byte_count: vertices.byte_count as u64,
+            first_index: (indices.byte_offset / width) as u32,
+            index_count: indices.element_count as u32,
+            index_format: if width == 2 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
+            styles: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("extruded styles"),
+                layout: extruded_styles_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: styles.byte_offset as u64, size: wgpu::BufferSize::new(styles.byte_count as u64) }),
+                }],
+            }),
+            quarter_index_starts: meta.building_quarter_index_starts.clone(),
+            building_ranges,
+            index_bytes,
+        }
     });
     // The trees' span follows the buildings'.
     let trees = meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + 3];

@@ -1,0 +1,661 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! Skinned scene-model rendering subsystem (`RenderLayer::SceneModels`).
+//!
+//! Renders glTF/GLB skeletal meshes using `scene-model-skinned.wgsl`, sharing
+//! `FlatTilesSubsystem`'s `standing_group` (`@group(0)`), with depth test/write
+//! and surface-mask stencil bit raised in the world pass.
+
+use std::collections::BTreeMap;
+
+use wgpu::util::DeviceExt;
+
+use super::anchor::resolve_anchor;
+use super::glb::{SKINNED_VERTEX_STRIDE, SceneModelError, parse_glb};
+use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
+use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::tiles::pipelines::stencil;
+
+/// Size of `SkinnedSceneModelDraw` in `scene-model-skinned.wgsl` (128 bytes).
+pub const SKINNED_SCENE_MODEL_DRAW_BYTES: u64 = 128;
+
+/// Size of one `mat4x4f` joint matrix (64 bytes).
+pub const JOINT_MATRIX_BYTES: u64 = 64;
+
+const SKINNED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x4, offset: 32, shader_location: 3 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+];
+
+struct GpuPrimitive {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    local_transform: [f64; 16],
+    base_color: [f32; 4],
+    double_sided: bool,
+    texture_group: wgpu::BindGroup,
+    is_skinned: bool,
+}
+
+struct SkinnedModelInstance {
+    primitives: Vec<GpuPrimitive>,
+    lng: f64,
+    lat: f64,
+    altitude_m: f32,
+    bearing_deg: f32,
+    scale: f32,
+    /// Flattened column-major 4×4 joint matrices (`16 * joint_count` floats).
+    joint_matrices: Vec<f32>,
+    joint_count: u32,
+}
+
+struct PreparedDraw {
+    model_id: String,
+    primitive_index: usize,
+    instance: u32,
+    double_sided: bool,
+}
+
+fn identity_joint_matrices(count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(count * 16);
+    for _ in 0..count {
+        out.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+    }
+    out
+}
+
+pub struct SceneModelSubsystem {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    standing_group: wgpu::BindGroup,
+    draws_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    white_texture_group: wgpu::BindGroup,
+    pipeline_culled: wgpu::RenderPipeline,
+    pipeline_double_sided: wgpu::RenderPipeline,
+    draws_buffer: wgpu::Buffer,
+    joints_buffer: wgpu::Buffer,
+    draws_group: wgpu::BindGroup,
+    models: BTreeMap<String, SkinnedModelInstance>,
+    draw_records: Vec<u8>,
+    joint_bytes: Vec<u8>,
+    prepared_draws: Vec<PreparedDraw>,
+}
+
+impl SceneModelSubsystem {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        formats: FrameFormats,
+        standing_frame: (wgpu::BindGroupLayout, wgpu::BindGroup),
+        clip_distances: bool,
+    ) -> SceneModelSubsystem {
+        let (standing_layout, standing_group) = standing_frame;
+        let draws_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skinned scene model draws"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(SKINNED_SCENE_MODEL_DRAW_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(JOINT_MATRIX_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene model texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scene model sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let white_view = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("scene model white fallback"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[255, 255, 255, 255],
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let white_texture_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene model white texture"),
+            layout: &texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&white_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+
+        let raw_source = map_shaders::module("scene-models/shaders/scene-model-skinned.wgsl")
+            .expect("map-shaders has scene-model-skinned.wgsl");
+        let source = map_shaders::clip_distance_variant(&raw_source, clip_distances);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skinned scene model"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("skinned scene model"),
+            bind_group_layouts: &[Some(&standing_layout), Some(&draws_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        let depth_stencil = wgpu::DepthStencilState {
+            format: formats.world_depth_stencil,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState {
+                front: face,
+                back: face,
+                read_mask: stencil::PRIORITY_MASK,
+                write_mask: stencil::SURFACE_MASK_BIT,
+            },
+            bias: wgpu::DepthBiasState::default(),
+        };
+
+        let make_pipeline = |label: &str, cull_mode: Option<wgpu::Face>| {
+            let constants = [("kSceneModelClipsBelowGround", 0.0)];
+            let options = wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("skinnedSceneModelVertex"),
+                    compilation_options: options.clone(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: SKINNED_VERTEX_STRIDE as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &SKINNED_VERTEX_ATTRIBUTES,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_stencil.clone()),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("skinnedSceneModelFragment"),
+                    compilation_options: options,
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: formats.color,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let pipeline_culled = make_pipeline("skinned scene model", Some(wgpu::Face::Back));
+        let pipeline_double_sided = make_pipeline("skinned scene model double-sided", None);
+
+        let draws_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skinned scene model draws"),
+            size: SKINNED_SCENE_MODEL_DRAW_BYTES * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let joints_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skinned scene model joints"),
+            size: JOINT_MATRIX_BYTES * 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let draws_group = Self::make_draws_group(device, &draws_layout, &draws_buffer, &joints_buffer);
+
+        SceneModelSubsystem {
+            device: device.clone(),
+            queue: queue.clone(),
+            standing_group,
+            draws_layout,
+            texture_layout,
+            sampler,
+            white_texture_group,
+            pipeline_culled,
+            pipeline_double_sided,
+            draws_buffer,
+            joints_buffer,
+            draws_group,
+            models: BTreeMap::new(),
+            draw_records: Vec::new(),
+            joint_bytes: Vec::new(),
+            prepared_draws: Vec::new(),
+        }
+    }
+
+    fn make_draws_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        draws_buffer: &wgpu::Buffer,
+        joints_buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skinned scene model draws"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: draws_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: joints_buffer.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// Registers or replaces a skinned GLB model at `(lng, lat, altitude_m, bearing_deg, scale)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_skinned_model_from_glb(
+        &mut self,
+        id: impl Into<String>,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+    ) -> Result<(), SceneModelError> {
+        let parsed = parse_glb(glb_bytes)?;
+        let texture_groups: Vec<wgpu::BindGroup> = parsed
+            .images
+            .iter()
+            .map(|maybe_img| match maybe_img {
+                Some(img) if img.width > 0 && img.height > 0 => {
+                    let view = self
+                        .device
+                        .create_texture_with_data(
+                            &self.queue,
+                            &wgpu::TextureDescriptor {
+                                label: Some("scene model baseColor"),
+                                size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                                view_formats: &[],
+                            },
+                            wgpu::util::TextureDataOrder::LayerMajor,
+                            &img.rgba,
+                        )
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("scene model texture"),
+                        layout: &self.texture_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        ],
+                    })
+                }
+                _ => self.white_texture_group.clone(),
+            })
+            .collect();
+
+        let mut primitives = Vec::with_capacity(parsed.primitives.len());
+        for prim in parsed.primitives {
+            let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skinned model vertices"),
+                contents: &prim.vertex_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_bytes: Vec<u8> = prim.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skinned model indices"),
+                contents: &index_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let texture_group = prim
+                .image_index
+                .and_then(|idx| texture_groups.get(idx))
+                .cloned()
+                .unwrap_or_else(|| self.white_texture_group.clone());
+            primitives.push(GpuPrimitive {
+                vertex_buffer,
+                index_buffer,
+                index_count: prim.indices.len() as u32,
+                local_transform: prim.local_transform,
+                base_color: prim.base_color,
+                double_sided: prim.double_sided,
+                texture_group,
+                is_skinned: prim.is_skinned,
+            });
+        }
+
+        let joint_count = parsed.joint_count;
+        let joint_matrices = identity_joint_matrices(joint_count);
+        self.models.insert(
+            id.into(),
+            SkinnedModelInstance {
+                primitives,
+                lng,
+                lat,
+                altitude_m,
+                bearing_deg,
+                scale,
+                joint_matrices,
+                joint_count: joint_count as u32,
+            },
+        );
+        Ok(())
+    }
+
+    /// Updates a registered skinned model's geographic placement and joint matrices
+    /// (`16 * N` column-major `f32` values). Returns `true` if the model exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_skinned_model_pose(
+        &mut self,
+        id: &str,
+        lng: f64,
+        lat: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+        joint_matrices: &[f32],
+    ) -> bool {
+        let Some(model) = self.models.get_mut(id) else {
+            return false;
+        };
+        model.lng = lng;
+        model.lat = lat;
+        model.altitude_m = altitude_m;
+        model.bearing_deg = bearing_deg;
+        model.scale = scale;
+        let count = joint_matrices.len() / 16;
+        if count > 0 {
+            model.joint_matrices.clear();
+            model.joint_matrices.extend_from_slice(&joint_matrices[..count * 16]);
+            model.joint_count = count as u32;
+        }
+        true
+    }
+
+    /// Removes a scene model by ID. Returns `true` if one was removed.
+    pub fn remove_skinned_model(&mut self, id: &str) -> bool {
+        self.models.remove(id).is_some()
+    }
+
+    pub fn model_count(&self) -> usize {
+        self.models.len()
+    }
+
+    pub fn drawn_count(&self) -> usize {
+        self.prepared_draws.len()
+    }
+}
+
+impl RenderSubsystem for SceneModelSubsystem {
+    fn name(&self) -> &'static str {
+        "scene models"
+    }
+
+    fn layers(&self) -> &'static [RenderLayer] {
+        &[RenderLayer::SceneModels]
+    }
+
+    fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
+        self.draw_records.clear();
+        self.joint_bytes.clear();
+        self.prepared_draws.clear();
+        if self.models.is_empty() {
+            return;
+        }
+
+        let mut joint_offset: u32 = 0;
+        for (id, model) in &self.models {
+            if !(model.scale > 0.0 && model.scale.is_finite()) {
+                continue;
+            }
+            let anchor = resolve_anchor(
+                model.lng,
+                model.lat,
+                model.altitude_m,
+                model.bearing_deg,
+                model.scale,
+                &context.view.presentation,
+                context.view.camera.eye,
+                context.relief,
+                None,
+            );
+            if !anchor.visible {
+                continue;
+            }
+
+            let model_joint_offset = joint_offset;
+            let model_joint_count = model.joint_count;
+            if model_joint_count > 0 {
+                for &f in &model.joint_matrices[..model_joint_count as usize * 16] {
+                    self.joint_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                joint_offset += model_joint_count;
+            }
+
+            for (prim_idx, prim) in model.primitives.iter().enumerate() {
+                let composed = map_geo::matrix::multiply(&anchor.model_matrix, &prim.local_transform);
+                let instance = (self.draw_records.len() as u64 / SKINNED_SCENE_MODEL_DRAW_BYTES) as u32;
+                for &v in &composed {
+                    self.draw_records.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                // groundSurface: vec4f
+                self.draw_records.extend_from_slice(&(anchor.ground_surface[0] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&(anchor.ground_surface[1] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&(anchor.ground_surface[2] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&0.0f32.to_le_bytes());
+                // groundUp: vec4f
+                self.draw_records.extend_from_slice(&(anchor.ground_up[0] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&(anchor.ground_up[1] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&(anchor.ground_up[2] as f32).to_le_bytes());
+                self.draw_records.extend_from_slice(&0.0f32.to_le_bytes());
+                // baseColor: vec4f
+                for c in prim.base_color {
+                    self.draw_records.extend_from_slice(&c.to_le_bytes());
+                }
+                // jointOffset, jointCount, pad0, pad1
+                let (j_off, j_cnt) = if prim.is_skinned { (model_joint_offset, model_joint_count) } else { (0u32, 0u32) };
+                self.draw_records.extend_from_slice(&j_off.to_le_bytes());
+                self.draw_records.extend_from_slice(&j_cnt.to_le_bytes());
+                self.draw_records.extend_from_slice(&0u32.to_le_bytes());
+                self.draw_records.extend_from_slice(&0u32.to_le_bytes());
+
+                self.prepared_draws.push(PreparedDraw {
+                    model_id: id.clone(),
+                    primitive_index: prim_idx,
+                    instance,
+                    double_sided: prim.double_sided,
+                });
+            }
+        }
+
+        if self.prepared_draws.is_empty() {
+            return;
+        }
+
+        // Ensure joint buffer always holds at least 1 identity matrix (64 bytes).
+        if self.joint_bytes.is_empty() {
+            for f in identity_joint_matrices(1) {
+                self.joint_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let mut rebuild_group = false;
+        if self.draw_records.len() as u64 > self.draws_buffer.size() {
+            let count = (self.draw_records.len() as u64 / SKINNED_SCENE_MODEL_DRAW_BYTES).next_power_of_two();
+            self.draws_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skinned scene model draws"),
+                size: count * SKINNED_SCENE_MODEL_DRAW_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            rebuild_group = true;
+        }
+        if self.joint_bytes.len() as u64 > self.joints_buffer.size() {
+            let count = (self.joint_bytes.len() as u64 / JOINT_MATRIX_BYTES).next_power_of_two();
+            self.joints_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skinned scene model joints"),
+                size: count * JOINT_MATRIX_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            rebuild_group = true;
+        }
+        if rebuild_group {
+            self.draws_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.draws_buffer, &self.joints_buffer);
+        }
+
+        queue.write_buffer(&self.draws_buffer, 0, &self.draw_records);
+        queue.write_buffer(&self.joints_buffer, 0, &self.joint_bytes);
+    }
+
+    fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
+        availability.scene_models_enabled |= !self.prepared_draws.is_empty();
+    }
+
+    fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, _context: &FrameContext) {
+        if layer != RenderLayer::SceneModels || self.prepared_draws.is_empty() {
+            return;
+        }
+        pass.set_bind_group(0, &self.standing_group, &[]);
+        pass.set_bind_group(1, &self.draws_group, &[]);
+        pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+        let mut bound_double_sided: Option<bool> = None;
+        for draw in &self.prepared_draws {
+            let Some(model) = self.models.get(&draw.model_id) else { continue };
+            let Some(prim) = model.primitives.get(draw.primitive_index) else { continue };
+            if bound_double_sided != Some(draw.double_sided) {
+                bound_double_sided = Some(draw.double_sided);
+                pass.set_pipeline(if draw.double_sided { &self.pipeline_double_sided } else { &self.pipeline_culled });
+            }
+            pass.set_bind_group(2, &prim.texture_group, &[]);
+            pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+            pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..prim.index_count, 0, draw.instance..draw.instance + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skinned_shader_struct_size_matches_constant() {
+        let raw = map_shaders::module("scene-models/shaders/scene-model-skinned.wgsl").expect("shader");
+        let code = map_shaders::clip_distance_variant(&raw, false);
+        let module = naga::front::wgsl::parse_str(&code).expect("parses");
+        let draw = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("SkinnedSceneModelDraw"))
+            .expect("SkinnedSceneModelDraw");
+        assert_eq!(draw.1.inner.size(module.to_ctx()) as u64, SKINNED_SCENE_MODEL_DRAW_BYTES);
+    }
+
+    #[test]
+    fn offscreen_engine_renders_and_updates_skinned_glb_model() {
+        let mut settings = crate::settings::day();
+        settings.tile_source = crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(128, 128, &tiles, &settings)).expect("offscreen engine");
+        engine.set_camera_position(46.0207, 7.7491, 16.0, 0.0, 0.7).expect("camera");
+        engine.set_frame_time(Some(0.0));
+
+        // Baseline render with no scene models.
+        engine.render().expect("baseline frame");
+        let baseline = engine.read_pixels().expect("pixels");
+
+        // Add skinned GLB model at camera center (large enough to cover center pixels).
+        let glb = super::super::glb::test_helpers::minimal_skinned_glb(true);
+        engine
+            .set_skinned_model_from_glb("avatar", &glb, 7.7491, 46.0207, 0.0, 0.0, 80.0)
+            .expect("load skinned GLB");
+        assert_eq!(engine.elevation(7.7491, 46.0207), None);
+        assert_eq!(engine.relief_revision(), 0);
+
+        engine.render().expect("model frame");
+        let with_model = engine.read_pixels().expect("pixels");
+        assert_ne!(baseline, with_model, "skinned model should render visible pixels in world pass");
+
+        // Update pose with shifted joint matrix.
+        let mut joints = identity_joint_matrices(2);
+        joints[12] = 0.5; // shift joint 0 along X
+        joints[16 + 13] = 0.5; // shift joint 1 along Y
+        assert!(engine.update_skinned_model_pose("avatar", 7.7491, 46.0207, 10.0, 45.0, 80.0, &joints));
+        engine.render().expect("posed model frame");
+        let posed = engine.read_pixels().expect("pixels");
+        assert_ne!(with_model, posed, "updating pose and joint matrices should move rendered model");
+
+        // Remove model and verify frame returns to baseline.
+        assert!(engine.remove_skinned_model("avatar"));
+        assert!(!engine.remove_skinned_model("avatar"));
+        engine.render().expect("after remove");
+        let after_remove = engine.read_pixels().expect("pixels");
+        assert_eq!(baseline, after_remove, "removing model should restore baseline frame");
+    }
+}

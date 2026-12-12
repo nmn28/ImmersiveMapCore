@@ -117,6 +117,9 @@ pub enum FlatTileClass {
     RoadEdgeLines,
 }
 
+/// Pulls relief road edge line primitives toward the eye in clip space (`kTileReliefLineDepthPull`).
+pub const TILE_RELIEF_LINE_DEPTH_PULL: f64 = 2e-6;
+
 impl FlatTileClass {
     pub const ALL: [FlatTileClass; 6] = [FlatTileClass::OpaqueFills, FlatTileClass::Fills, FlatTileClass::Lines, FlatTileClass::RoadOpaque, FlatTileClass::RoadBlended, FlatTileClass::RoadEdgeLines];
 
@@ -129,20 +132,21 @@ impl FlatTileClass {
     }
 
     /// The override constants of the class's variant (`kTile*`).
-    fn constants(self) -> [(&'static str, f64); 5] {
+    fn constants(self, relief: bool) -> [(&'static str, f64); 5] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             ("kTileLineFields", flag(!matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::Fills))),
             ("kTileRoadRibbons", flag(self.is_road())),
             ("kTileRoadBlended", flag(matches!(self, FlatTileClass::RoadBlended | FlatTileClass::RoadEdgeLines))),
-            ("kTileGroundRelief", 0.0),
-            ("kTileReliefLineDepthPull", 0.0),
+            ("kTileGroundRelief", flag(relief)),
+            ("kTileReliefLineDepthPull", if relief && self == FlatTileClass::RoadEdgeLines { TILE_RELIEF_LINE_DEPTH_PULL } else { 0.0 }),
         ]
     }
 
-    /// The class's depth-stencil state (`flatTileDepthStencil`), on the plane.
-    fn depth_stencil(self, format: wgpu::TextureFormat) -> wgpu::DepthStencilState {
+    /// The class's depth-stencil state (`flatTileDepthStencil`), on the plane or relief.
+    fn depth_stencil(self, format: wgpu::TextureFormat, relief: bool) -> wgpu::DepthStencilState {
         let opaque = self == FlatTileClass::OpaqueFills;
+        let biased = relief && !opaque && self != FlatTileClass::RoadEdgeLines;
         let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Keep };
         let read_mask = if opaque { stencil::PRIORITY_MASK } else { stencil::PRIORITY_MASK | stencil::SURFACE_MASK_BIT };
         let writes_rank = matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended);
@@ -151,7 +155,7 @@ impl FlatTileClass {
             depth_write_enabled: Some(writes_rank),
             depth_compare: Some(if opaque { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Less }),
             stencil: wgpu::StencilState { front: face, back: face, read_mask, write_mask: 0 },
-            bias: wgpu::DepthBiasState::default(),
+            bias: if biased { wgpu::DepthBiasState { constant: -1, slope_scale: -1.0, clamp: 0.0 } } else { wgpu::DepthBiasState::default() },
         }
     }
 }
@@ -178,8 +182,16 @@ pub struct FlatTilePipelines {
     pub styles_layout: wgpu::BindGroupLayout,
     pub relief_layout: wgpu::BindGroupLayout,
     classes: Vec<(FlatTileClass, wgpu::RenderPipeline)>,
+    relief_classes: Vec<(FlatTileClass, wgpu::RenderPipeline)>,
     /// The placement prepass on the plane.
     pub placement: wgpu::RenderPipeline,
+    /// The placement prepass on ground relief (placement-relief.wgsl).
+    pub placement_empty_group: wgpu::BindGroup,
+    pub placement_relief_depth: wgpu::RenderPipeline,
+    pub placement_flat_depth: wgpu::RenderPipeline,
+    pub placement_relief_marks: wgpu::RenderPipeline,
+    pub placement_flat_marks_tested: wgpu::RenderPipeline,
+    pub placement_depth_reset: wgpu::RenderPipeline,
     /// The globe's classes, resting and through the unroll.
     sphere_classes: Vec<((SphereTileClass, bool), wgpu::RenderPipeline)>,
     /// The placement marks on the sphere: resting (0) and through the unroll (1).
@@ -247,40 +259,44 @@ impl FlatTilePipelines {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tile"), bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout), Some(&styles_layout), Some(&relief_layout)], immediate_size: 0 });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile"), source: wgpu::ShaderSource::Wgsl(tile_shader().into()) });
-        let classes = FlatTileClass::ALL
-            .iter()
-            .map(|&class| {
-                let constants = class.constants();
-                let options = wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false };
-                let edge_lines = class == FlatTileClass::RoadEdgeLines;
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&format!("tile {class:?}")),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("tileVertex"),
-                        compilation_options: options.clone(),
-                        buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &TILE_VERTEX_ATTRIBUTES })],
-                    },
-                    primitive: if edge_lines {
-                        wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() }
-                    } else {
-                        wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() }
-                    },
-                    depth_stencil: Some(class.depth_stencil(formats.world_depth_stencil)),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some(if class.is_road() { "tileRoadFragment" } else { "tileFragment" }),
-                        compilation_options: options,
-                        targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: class.is_blended().then_some(TILE_BLEND), write_mask: wgpu::ColorWrites::ALL })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                });
-                (class, pipeline)
-            })
-            .collect();
+        let build_classes = |relief: bool| -> Vec<(FlatTileClass, wgpu::RenderPipeline)> {
+            FlatTileClass::ALL
+                .iter()
+                .map(|&class| {
+                    let constants = class.constants(relief);
+                    let options = wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false };
+                    let edge_lines = class == FlatTileClass::RoadEdgeLines;
+                    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(&format!("tile {class:?}{}", if relief { " relief" } else { "" })),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("tileVertex"),
+                            compilation_options: options.clone(),
+                            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &TILE_VERTEX_ATTRIBUTES })],
+                        },
+                        primitive: if edge_lines {
+                            wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() }
+                        } else {
+                            wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() }
+                        },
+                        depth_stencil: Some(class.depth_stencil(formats.world_depth_stencil, relief)),
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some(if class.is_road() { "tileRoadFragment" } else { "tileFragment" }),
+                            compilation_options: options,
+                            targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: class.is_blended().then_some(TILE_BLEND), write_mask: wgpu::ColorWrites::ALL })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                    (class, pipeline)
+                })
+                .collect()
+        };
+        let classes = build_classes(false);
+        let relief_classes = build_classes(true);
 
         // The placement prepass: the depth always passes and is never
         // written, the priority bits are replaced by the source's reference.
@@ -310,6 +326,80 @@ impl FlatTilePipelines {
             cache: None,
         });
 
+        // The placement prepass on ground relief (placement-relief.wgsl).
+        let placement_empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("placement empty"), entries: &[] });
+        let placement_empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("placement empty"), layout: &placement_empty_layout, entries: &[] });
+        let placement_relief_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("placement relief"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout), Some(&placement_empty_layout), Some(&relief_layout)],
+            immediate_size: 0,
+        });
+        let placement_relief_source = map_shaders::module("tile/shaders/placement-relief.wgsl").expect("map-shaders has placement-relief.wgsl");
+        let placement_relief_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement relief"), source: wgpu::ShaderSource::Wgsl(placement_relief_source.into()) });
+        let relief_ground_depth_state = wgpu::DepthStencilState {
+            format: formats.world_depth_stencil,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState { front: wgpu::StencilFaceState::IGNORE, back: wgpu::StencilFaceState::IGNORE, read_mask: 0, write_mask: 0 },
+            bias: wgpu::DepthBiasState { constant: 1, slope_scale: 1.0, clamp: 0.0 },
+        };
+        let relief_marks_state = wgpu::DepthStencilState {
+            format: formats.world_depth_stencil,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState { front: mark, back: mark, read_mask: 0, write_mask: stencil::PRIORITY_MASK },
+            bias: wgpu::DepthBiasState::default(),
+        };
+        let make_placement_relief = |label: &str, entry_point: &str, depth_stencil: wgpu::DepthStencilState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&placement_relief_layout),
+                vertex: wgpu::VertexState {
+                    module: &placement_relief_module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &GRID_VERTEX_ATTRIBUTES })],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(depth_stencil),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &placement_relief_module,
+                    entry_point: Some("placementReliefFragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let placement_relief_depth = make_placement_relief("placement relief depth", "placementReliefVertex", relief_ground_depth_state.clone());
+        let placement_flat_depth = make_placement_relief("placement flat depth", "placementGridVertex", relief_ground_depth_state);
+        let placement_relief_marks = make_placement_relief("placement relief marks", "placementReliefVertex", relief_marks_state.clone());
+        let placement_flat_marks_tested = make_placement_relief("placement flat marks", "placementGridVertex", relief_marks_state);
+        let placement_depth_reset = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("placement depth reset"),
+            layout: Some(&placement_relief_layout),
+            vertex: wgpu::VertexState { module: &placement_relief_module, entry_point: Some("placementDepthResetVertex"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState { front: wgpu::StencilFaceState::IGNORE, back: wgpu::StencilFaceState::IGNORE, read_mask: 0, write_mask: 0 },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &placement_relief_module,
+                entry_point: Some("placementReliefFragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // The globe's classes. Every tile triangle is counter-clockwise and
         // the sphere does not mirror: culling back faces removes the far
         // side of the planet by orientation alone.
@@ -332,7 +422,7 @@ impl FlatTilePipelines {
                         buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &TILE_VERTEX_ATTRIBUTES[..4] })],
                     },
                     primitive: culled,
-                    depth_stencil: Some(class.depth_stencil_class().depth_stencil(formats.world_depth_stencil)),
+                    depth_stencil: Some(class.depth_stencil_class().depth_stencil(formats.world_depth_stencil, false)),
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &sphere_module,
@@ -408,7 +498,24 @@ impl FlatTilePipelines {
             multiview_mask: None,
             cache: None,
         });
-        FlatTilePipelines { frame_layout, draw_layout, styles_layout, relief_layout, classes, placement, sphere_classes, sphere_placement, globe_cap }
+        FlatTilePipelines {
+            frame_layout,
+            draw_layout,
+            styles_layout,
+            relief_layout,
+            classes,
+            relief_classes,
+            placement,
+            placement_empty_group,
+            placement_relief_depth,
+            placement_flat_depth,
+            placement_relief_marks,
+            placement_flat_marks_tested,
+            placement_depth_reset,
+            sphere_classes,
+            sphere_placement,
+            globe_cap,
+        }
     }
 
     /// A globe class, through the unroll when `morph`.
@@ -422,6 +529,11 @@ impl FlatTilePipelines {
     }
 
     pub fn pipeline(&self, class: FlatTileClass) -> &wgpu::RenderPipeline {
-        &self.classes.iter().find(|(c, _)| *c == class).expect("every class is built").1
+        self.pipeline_with_relief(class, false)
+    }
+
+    pub fn pipeline_with_relief(&self, class: FlatTileClass, relief: bool) -> &wgpu::RenderPipeline {
+        let list = if relief { &self.relief_classes } else { &self.classes };
+        &list.iter().find(|(c, _)| *c == class).expect("every class is built").1
     }
 }

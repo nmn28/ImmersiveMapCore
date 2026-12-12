@@ -32,6 +32,24 @@ pub struct GestureSettings {
     pub rotation_gesture_sensitivity: f64,
 }
 
+/// How ground relief (3D terrain elevation + hillshade) is configured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundReliefSettings {
+    pub is_enabled: bool,
+    pub terrain_url_template: String,
+    pub encoding: ground_relief::Encoding,
+    /// Deepest terrain tile zoom served by the terrain URL template.
+    pub max_zoom: u8,
+    pub exaggeration: f64,
+    pub appear_zoom: f64,
+    pub collapse_zoom: f64,
+    pub minimum_source_zoom: i32,
+    pub camera_terrain_zoom: i32,
+    pub displacement_maximum_zoom: i32,
+    pub maximum_concurrent_loads: usize,
+    pub credit: Option<String>,
+}
+
 /// Everything the renderer draws by, as one style file states it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSettings {
@@ -55,6 +73,8 @@ pub struct MapSettings {
     pub maximum_zoom_level: i32,
     /// The overview laid into the tiles (`tiles.overview`).
     pub overview: OverviewSettings,
+    /// Ground relief terrain configuration (`tiles.groundRelief`).
+    pub ground_relief: GroundReliefSettings,
 }
 
 /// Why a style file's settings could not be taken.
@@ -174,10 +194,35 @@ struct PresentationRepr {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TilesRepr {
     coverage: CoverageRepr,
     network: NetworkRepr,
     overview: OverviewRepr,
+    ground_relief: Option<GroundReliefRepr>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroundReliefSourceRepr {
+    #[serde(rename = "tileURLTemplate")]
+    tile_url_template: String,
+    encoding: String,
+    credit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroundReliefRepr {
+    is_enabled: bool,
+    source: GroundReliefSourceRepr,
+    exaggeration: f64,
+    appear_zoom: f64,
+    collapse_zoom: f64,
+    minimum_source_zoom: i32,
+    camera_terrain_zoom: i32,
+    displacement_maximum_zoom: i32,
+    maximum_concurrent_loads: usize,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +308,43 @@ impl MapSettings {
         };
         let presentation = repr.presentation;
         let labels = repr.labels;
+        let ground_relief = match repr.tiles.ground_relief {
+            Some(gr) => {
+                let encoding = match gr.source.encoding.as_str() {
+                    "terrarium" => ground_relief::Encoding::Terrarium,
+                    "mapbox" => ground_relief::Encoding::Mapbox,
+                    other => return Err(SettingsError::Value(format!("unknown terrain encoding {other:?}"))),
+                };
+                GroundReliefSettings {
+                    is_enabled: gr.is_enabled,
+                    terrain_url_template: gr.source.tile_url_template,
+                    encoding,
+                    max_zoom: gr.displacement_maximum_zoom.clamp(0, 15) as u8,
+                    exaggeration: gr.exaggeration.max(0.0),
+                    appear_zoom: gr.appear_zoom,
+                    collapse_zoom: gr.collapse_zoom,
+                    minimum_source_zoom: gr.minimum_source_zoom,
+                    camera_terrain_zoom: gr.camera_terrain_zoom.max(0),
+                    displacement_maximum_zoom: gr.displacement_maximum_zoom.max(0),
+                    maximum_concurrent_loads: gr.maximum_concurrent_loads.clamp(1, 16),
+                    credit: gr.source.credit,
+                }
+            }
+            None => GroundReliefSettings {
+                is_enabled: false,
+                terrain_url_template: String::new(),
+                encoding: ground_relief::Encoding::Terrarium,
+                max_zoom: 12,
+                exaggeration: 1.0,
+                appear_zoom: 10.0,
+                collapse_zoom: f64::INFINITY,
+                minimum_source_zoom: 12,
+                camera_terrain_zoom: 10,
+                displacement_maximum_zoom: 10,
+                maximum_concurrent_loads: 4,
+                credit: None,
+            },
+        };
         Ok(MapSettings {
             style: ProtomapsBasemapMapStyle::new(repr.map_style.theme),
             scene: repr.scene,
@@ -317,7 +399,27 @@ impl MapSettings {
             tile_source,
             maximum_zoom_level: repr.tiles.coverage.maximum_zoom_level.unwrap_or(i32::from(network.tile_url_maximum_zoom)),
             overview: OverviewSettings { is_enabled: repr.tiles.overview.is_enabled, credit_maximum_zoom: repr.tiles.overview.credit_maximum_zoom },
+            ground_relief,
         })
+    }
+
+    /// Overrides the vector tile URL template and its maximum zoom.
+    pub fn with_tile_addresses(mut self, template: impl Into<String>, max_zoom: u8) -> MapSettings {
+        self.tile_source = TileArchiveLocation::Addresses { template: template.into(), max_zoom };
+        self.maximum_zoom_level = i32::from(max_zoom);
+        self
+    }
+
+    /// Configures and enables a Terrarium terrain tile source for ground relief.
+    pub fn with_terrain_source(mut self, template: impl Into<String>, max_zoom: u8) -> MapSettings {
+        self.ground_relief.is_enabled = true;
+        self.ground_relief.terrain_url_template = template.into();
+        self.ground_relief.encoding = ground_relief::Encoding::Terrarium;
+        self.ground_relief.max_zoom = max_zoom;
+        self.ground_relief.displacement_maximum_zoom = i32::from(max_zoom);
+        self.ground_relief.camera_terrain_zoom = self.ground_relief.camera_terrain_zoom.min(i32::from(max_zoom));
+        self.ground_relief.collapse_zoom = f64::INFINITY;
+        self
     }
 
     /// The day the engines ship (`map_style_file::presets::DAY_FILE`), the

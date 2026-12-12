@@ -14,6 +14,7 @@ pub mod cache;
 pub mod gpu;
 pub mod loader;
 pub mod pipelines;
+pub mod relief;
 pub mod source;
 pub mod subsystem;
 pub mod trees;

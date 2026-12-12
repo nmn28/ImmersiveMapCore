@@ -29,6 +29,36 @@ pub struct Heights {
     pub metres: Vec<f32>,
 }
 
+impl Heights {
+    /// Bilinearly samples the terrain height in metres at normalized texture
+    /// coordinates `(u, v)` in `0..=1` (row 0 at the north edge, `v = 0`),
+    /// matching WebGPU's linear clamp-to-edge sampler.
+    pub fn metres_at_uv(&self, u: f32, v: f32) -> f32 {
+        let size = self.size;
+        if size == 0 || self.metres.len() < size * size {
+            return 0.0;
+        }
+        let last = size - 1;
+        let u = if u.is_finite() { u } else { 0.0 };
+        let v = if v.is_finite() { v } else { 0.0 };
+        let tx = (u * size as f32 - 0.5).clamp(0.0, last as f32);
+        let ty = (v * size as f32 - 0.5).clamp(0.0, last as f32);
+        let lower_x = tx.floor() as usize;
+        let lower_y = ty.floor() as usize;
+        let upper_x = (lower_x + 1).min(last);
+        let upper_y = (lower_y + 1).min(last);
+        let blend_x = tx - lower_x as f32;
+        let blend_y = ty - lower_y as f32;
+        let nw = self.metres[lower_y * size + lower_x];
+        let ne = self.metres[lower_y * size + upper_x];
+        let sw = self.metres[upper_y * size + lower_x];
+        let se = self.metres[upper_y * size + upper_x];
+        let north = nw + (ne - nw) * blend_x;
+        let south = sw + (se - sw) * blend_x;
+        north + (south - north) * blend_y
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// Not a PNG or a WebP, or one that does not decode.

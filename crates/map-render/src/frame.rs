@@ -17,6 +17,19 @@ use map_frame::view::View;
 
 use crate::render_layer::{RenderLayer, RenderPassAvailability, pass_layers};
 
+/// Ground relief state resolved for the current frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameRelief {
+    /// True when the flat ground is drawn raised by terrain heights this frame.
+    pub is_active: bool,
+    /// Reference datum elevation in metres (terrain height under the camera center).
+    pub datum_metres: f64,
+    /// Active relief exaggeration factor.
+    pub strength: f64,
+    /// Flat render world units per ground metre at the camera center latitude.
+    pub world_units_per_meter: f64,
+}
+
 /// What every subsystem reads of a frame.
 pub struct FrameContext<'a> {
     pub frame_number: u64,
@@ -49,6 +62,8 @@ pub struct FrameContext<'a> {
     pub ground_fog: crate::ground_fog::GroundFogUniform,
     /// The fog the buildings draw with: the ground's, or none where it does not veil them (`GroundFogSettings::veils_buildings`).
     pub building_fog: crate::ground_fog::GroundFogUniform,
+    /// Ground relief state for this frame.
+    pub relief: FrameRelief,
 }
 
 /// A feature's drawing, the web's `RenderSubsystem`.

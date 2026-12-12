@@ -6,6 +6,7 @@ version.workspace = true
 description = "The native renderer: the core's camera, tiles and style drawn with wgpu on the shaders of map-shaders, the tiles loaded from a PMTiles archive over HTTP or from a file. Not built for the web, which draws with its own TypeScript renderer."
 
 [dependencies]
+ground-relief = { path = "../ground-relief" }
 map-camera = { path = "../map-camera" }
 map-frame = { path = "../map-frame" }
 map-geo = { path = "../map-geo" }
@@ -28,8 +29,10 @@ system-glyphs = { path = "../system-glyphs" }
 flate2 = "1.1"
 ureq = "3"
 wgpu = "30"
-# The label images, lossless WebP.
+# The label images, lossless WebP, plus PNG/JPEG for scene-model textures.
 image-webp = "0.2"
+png = "0.18"
+zune-jpeg = "0.5"
 log = "0.4"
 
 [dev-dependencies]

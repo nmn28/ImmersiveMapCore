@@ -54,7 +54,8 @@ use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
 use crate::labels::screen::{ScreenLabelSubsystem, SharedLabelSources};
 use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
-use crate::settings::{GestureSettings, MapSettings};
+use crate::scene_models::{SceneModelError, SceneModelSubsystem};
+use crate::settings::{GestureSettings, GroundReliefSettings, MapSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit};
@@ -204,15 +205,19 @@ impl TileSettings {
     /// The tiles' loader, reading and parsing as `settings` say, the labels
     /// set with `labels` when there is a layout.
     fn loader(&self, settings: &MapSettings, labels: Option<std::sync::Arc<text_layout::TextLayout>>) -> TileLoader {
-        let source = match &settings.tile_source {
+        self.loader_for(&settings.tile_source, settings.overview.is_enabled, ParseSettings { style: settings.style.clone(), labels: settings.labels.clone(), trees_maximum_per_tile: 0 }, labels)
+    }
+
+    fn loader_for(&self, tile_source: &TileArchiveLocation, overview_enabled: bool, parse: ParseSettings, labels: Option<std::sync::Arc<text_layout::TextLayout>>) -> TileLoader {
+        let source = match tile_source {
             TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
             TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone()))))),
             TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
         };
         // Named by the source's identity alone: made without the network, read offline.
         let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &source.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
-        let overview = self.overview_archive.as_ref().filter(|_| settings.overview.is_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), ParseSettings { style: settings.style.clone(), labels: settings.labels.clone(), trees_maximum_per_tile: 0 }, labels)
+        let overview = self.overview_archive.as_ref().filter(|_| overview_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
+        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), parse, labels)
     }
 }
 /// The style's map colour (`BaseColors::map`, the land's): what shows
@@ -282,6 +287,13 @@ pub struct MapEngine {
     target: Target,
     frame_engine: FrameEngine,
     flat_tiles: FlatTilesSubsystem,
+    /// Skinned 3D scene models rendered in `RenderLayer::SceneModels`.
+    scene_models: SceneModelSubsystem,
+    /// Host tile settings and text layout retained so `set_tile_addresses` / `set_terrain_source` can rebuild loaders.
+    tile_settings: TileSettings,
+    overview_settings: OverviewSettings,
+    ground_relief_settings: GroundReliefSettings,
+    text_layout: Option<std::sync::Arc<text_layout::TextLayout>>,
     /// The screen labels, when the host shipped their images and they decoded.
     screen_labels: Option<ScreenLabelSubsystem>,
     /// The names painted on the map, beside them where the device builds their pipelines.
@@ -408,7 +420,8 @@ impl MapEngine {
         // Images that do not decode leave the map without labels, rather than without a map.
         let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&gpu.device, &gpu.queue, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
-        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), settings);
+        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings);
+        let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances);
         let sources = SharedLabelSources::default();
         if label_atlases.is_some() {
             flat_tiles.share_label_sources(sources.clone());
@@ -437,7 +450,129 @@ impl MapEngine {
         let mut camera = CameraStateController::new(settings.camera);
         // Moscow's centre, as the engine's other ports start.
         camera.set_camera_position(55.751244, 37.618423, 12.0, 0.0, 0.0).expect("a position within the map");
-        MapEngine { gpu, target, frame_engine: FrameEngine::new(formats), flat_tiles, screen_labels, surface_labels, style: settings.style.clone(), palette: crate::tiles::subsystem::style_palette(&settings.style), tile_grid, show_tile_grid: false, uncovered_color: None, starfield, horizon, scene, map_color, started: std::time::Instant::now(), fixed_time: None, frame_number: 0, camera, view: FrameView::new(), settings: view_settings(settings), camera_settings: settings.camera, gestures: settings.gestures, width: width.max(1), height: height.max(1), pixels_per_point: pixels_per_point.max(0.1), flight: CameraFlightAnimator::default(), pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)), attribution: tiles.resolved_attribution(&settings.overview) }
+        MapEngine {
+            gpu,
+            target,
+            frame_engine: FrameEngine::new(formats),
+            flat_tiles,
+            scene_models,
+            tile_settings: tiles.clone(),
+            overview_settings: settings.overview,
+            ground_relief_settings: settings.ground_relief.clone(),
+            text_layout: text,
+            screen_labels,
+            surface_labels,
+            style: settings.style.clone(),
+            palette: crate::tiles::subsystem::style_palette(&settings.style),
+            tile_grid,
+            show_tile_grid: false,
+            uncovered_color: None,
+            starfield,
+            horizon,
+            scene,
+            map_color,
+            started: std::time::Instant::now(),
+            fixed_time: None,
+            frame_number: 0,
+            camera,
+            view: FrameView::new(),
+            settings: view_settings(settings),
+            camera_settings: settings.camera,
+            gestures: settings.gestures,
+            width: width.max(1),
+            height: height.max(1),
+            pixels_per_point: pixels_per_point.max(0.1),
+            flight: CameraFlightAnimator::default(),
+            pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
+            attribution: tiles.resolved_attribution(&settings.overview),
+        }
+    }
+
+    /// Overrides the vector tile URL template (`{z}`, `{x}`, `{y}`) and its maximum zoom at runtime.
+    pub fn set_tile_addresses(&mut self, template: impl Into<String>, max_zoom: u8) {
+        let source = TileArchiveLocation::Addresses { template: template.into(), max_zoom };
+        let trees_max = if self.scene.trees.is_enabled && self.tile_settings.tree_model.is_some() {
+            self.scene.trees.maximum_per_tile.max(0)
+        } else {
+            0
+        };
+        let parse = ParseSettings {
+            style: self.style.clone(),
+            labels: self.flat_tiles.label_settings(),
+            trees_maximum_per_tile: trees_max,
+        };
+        let loader = self.tile_settings.loader_for(&source, self.overview_settings.is_enabled, parse, self.text_layout.clone());
+        self.flat_tiles.set_loader(loader);
+        self.settings.maximum_zoom_level = i32::from(max_zoom);
+    }
+
+    /// Configures and enables a Terrarium terrain tile source (`{z}`, `{x}`, `{y}`) for 3D ground relief.
+    pub fn set_terrain_source(&mut self, template: impl Into<String>, max_zoom: u8) {
+        self.set_terrain_source_with_encoding(template, max_zoom, ground_relief::Encoding::Terrarium);
+    }
+
+    /// Configures and enables a terrain tile source with an explicit height encoding.
+    pub fn set_terrain_source_with_encoding(&mut self, template: impl Into<String>, max_zoom: u8, encoding: ground_relief::Encoding) {
+        self.ground_relief_settings.is_enabled = true;
+        self.ground_relief_settings.terrain_url_template = template.into();
+        self.ground_relief_settings.encoding = encoding;
+        self.ground_relief_settings.max_zoom = max_zoom;
+        self.ground_relief_settings.displacement_maximum_zoom = i32::from(max_zoom);
+        self.ground_relief_settings.camera_terrain_zoom = self.ground_relief_settings.camera_terrain_zoom.min(i32::from(max_zoom));
+        self.ground_relief_settings.collapse_zoom = f64::INFINITY;
+        self.flat_tiles.set_terrain_source(self.ground_relief_settings.clone(), self.tile_settings.cache_dir.as_deref());
+    }
+
+    /// Enables or disables ground relief rendering.
+    pub fn set_ground_relief_enabled(&mut self, enabled: bool) {
+        self.ground_relief_settings.is_enabled = enabled;
+        self.flat_tiles.set_terrain_source(self.ground_relief_settings.clone(), self.tile_settings.cache_dir.as_deref());
+    }
+
+    /// Bilinearly samples terrain elevation in metres at `(longitude_deg, latitude_deg)`
+    /// from the finest loaded relief tile, or `None` if no relief tile covers the point yet.
+    pub fn elevation(&self, longitude_deg: f64, latitude_deg: f64) -> Option<f32> {
+        self.flat_tiles.elevation(longitude_deg, latitude_deg)
+    }
+
+    /// Monotonically incremented whenever any new ground relief tile finishes loading.
+    pub fn relief_revision(&self) -> u64 {
+        self.flat_tiles.relief_revision()
+    }
+
+    /// Registers or replaces a skinned GLB scene model anchored at `(lng, lat, altitude_m)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_skinned_model_from_glb(
+        &mut self,
+        id: impl Into<String>,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+    ) -> Result<(), SceneModelError> {
+        self.scene_models.set_skinned_model_from_glb(id, glb_bytes, lng, lat, altitude_m, bearing_deg, scale)
+    }
+
+    /// Updates a registered skinned model's placement and skeletal joint matrices (`16 * N` column-major `f32` values).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_skinned_model_pose(
+        &mut self,
+        id: &str,
+        lng: f64,
+        lat: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        scale: f32,
+        joint_matrices: &[f32],
+    ) -> bool {
+        self.scene_models.update_skinned_model_pose(id, lng, lat, altitude_m, bearing_deg, scale, joint_matrices)
+    }
+
+    /// Removes a skinned scene model by ID.
+    pub fn remove_skinned_model(&mut self, id: &str) -> bool {
+        self.scene_models.remove_skinned_model(id)
     }
 
     /// Whether the map has its labels: the host shipped their images and
@@ -773,7 +908,12 @@ impl MapEngine {
 
     /// Draws a frame and shows it.
     pub fn render(&mut self) -> Result<FrameStats, EngineError> {
-        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None };
+        // Ingest newly decoded relief tiles before resolving view coverage & datum.
+        self.flat_tiles.poll_relief(&self.gpu.queue);
+        let camera_state = self.camera.camera_state();
+        let planning_zoom = self.camera.planning_zoom();
+        let relief_heights = self.flat_tiles.relief_coverage_heights(&camera_state, &self.settings.presentation, planning_zoom);
+        let input = ViewInput { camera_state, planning_zoom, draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights };
         let Some(view) = self.view.resolve(&self.settings, &input) else {
             return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0, tile_stats: TileStats::default(), spherical: false, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0 });
         };
@@ -807,17 +947,18 @@ impl MapEngine {
             surface: view.presentation.surface_mode,
             eye: view.camera.eye,
             world_units_per_meter: map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size),
-            zoom: self.camera.planning_zoom(),
+            zoom: planning_zoom,
         });
         let building_fog = if self.scene.ground_fog.veils_buildings { ground_fog } else { ground_fog::GroundFogUniform::DISABLED };
+        let relief = self.flat_tiles.settle_relief(&view, planning_zoom);
         // The palette: the globe's look handed over to the plane's (1 on the
         // plane), a look switched at a camera zoom read at the planning zoom.
-        let palette = self.palette.resolve_frame(ground_handover as f32, self.camera.planning_zoom() as f32);
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, ground_handover, palette: &palette, time_seconds, ground_fog, building_fog };
+        let palette = self.palette.resolve_frame(ground_handover as f32, planning_zoom as f32);
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom, view: &view, projection_view, globe_handover, ground_handover, palette: &palette, time_seconds, ground_fog, building_fog, relief };
         let setup = FrameSetup { availability: availability(view.presentation.surface_mode), clear_color: frame_clear_color(globe_handover, &self.scene.space, self.uncovered_color.unwrap_or(self.map_color)) };
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.scene_models, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);

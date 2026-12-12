@@ -376,6 +376,7 @@ impl DirectoryCache {
 
 /// One tile for [`write_archive`]: its bytes as they are to be stored
 /// (already compressed by the archive's tile compression).
+#[derive(Debug, Clone)]
 pub struct WriterTile {
     pub z: u8,
     pub x: u32,
@@ -385,6 +386,58 @@ pub struct WriterTile {
 
 /// The largest root directory a reader finds in its first 16 KiB fetch with the header.
 pub const INITIAL_FETCH_BYTES: usize = 16_384;
+
+/// The largest uncompressed tile a reader accepts (matches Swift `PMTilesWriter.maximumTileByteCount`).
+pub const MAXIMUM_TILE_BYTE_COUNT: usize = 120 * 1024 * 1024;
+
+/// Geographic bounds and center written into a PMTiles v3 header, in `1e-7` degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveBounds {
+    pub min_lon_e7: i32,
+    pub min_lat_e7: i32,
+    pub max_lon_e7: i32,
+    pub max_lat_e7: i32,
+    pub center_zoom: u8,
+    pub center_lon_e7: i32,
+    pub center_lat_e7: i32,
+}
+
+impl ArchiveBounds {
+    /// Computes bounds and center from the given tiles, matching Swift `PMTilesWriter`.
+    pub fn from_tiles(tiles: &[WriterTile]) -> Self {
+        let mut west = 180.0_f64;
+        let mut south = 90.0_f64;
+        let mut east = -180.0_f64;
+        let mut north = -90.0_f64;
+        let mut max_zoom = 0u8;
+        for t in tiles {
+            max_zoom = max_zoom.max(t.z);
+            let (tw, ts, te, tn) = tile_bounds_deg(t.z, t.x, t.y);
+            west = west.min(tw);
+            south = south.min(ts);
+            east = east.max(te);
+            north = north.max(tn);
+        }
+        let fixed = |deg: f64| (deg * 10_000_000.0).round() as i32;
+        Self {
+            min_lon_e7: fixed(west),
+            min_lat_e7: fixed(south),
+            max_lon_e7: fixed(east),
+            max_lat_e7: fixed(north),
+            center_zoom: max_zoom,
+            center_lon_e7: fixed((west + east) * 0.5),
+            center_lat_e7: fixed((south + north) * 0.5),
+        }
+    }
+}
+
+/// The geographic edges `(west, south, east, north)` of tile `z/x/y` in degrees.
+pub fn tile_bounds_deg(z: u8, x: u32, y: u32) -> (f64, f64, f64, f64) {
+    let tiles_across = (1u64 << z) as f64;
+    let lon = |col: u64| col as f64 / tiles_across * 360.0 - 180.0;
+    let lat = |row: u64| (std::f64::consts::PI * (1.0 - 2.0 * row as f64 / tiles_across)).sinh().atan().to_degrees();
+    (lon(x as u64), lat(y as u64 + 1), lon(x as u64 + 1), lat(y as u64))
+}
 
 fn append_varint(mut value: u64, out: &mut Vec<u8>) {
     while value >= 0x80 {
@@ -398,7 +451,45 @@ fn append_varint(mut value: u64, out: &mut Vec<u8>) {
 /// directories, uncompressed directories and empty metadata. For fixtures
 /// and tools, the counterpart of the Swift `PMTilesWriter`, except that the
 /// tiles arrive already compressed (`tile_compression` names how).
-pub fn write_archive(mut tiles: Vec<WriterTile>, tile_compression: Compression, tile_type: TileType) -> Result<Vec<u8>, String> {
+pub fn write_archive(tiles: Vec<WriterTile>, tile_compression: Compression, tile_type: TileType) -> Result<Vec<u8>, String> {
+    let min_zoom = tiles.iter().map(|t| t.z).min().unwrap_or(0);
+    let bounds = ArchiveBounds {
+        min_lon_e7: -1_800_000_000,
+        min_lat_e7: -850_511_287,
+        max_lon_e7: 1_800_000_000,
+        max_lat_e7: 850_511_287,
+        center_zoom: min_zoom,
+        center_lon_e7: 0,
+        center_lat_e7: 0,
+    };
+    write_archive_with_options(
+        tiles,
+        Compression::None,
+        tile_compression,
+        tile_type,
+        b"{}",
+        Some(bounds),
+        |bytes| Ok(bytes.to_vec()),
+    )
+}
+
+/// Serializes a clustered PMTiles v3 archive with one root directory and no
+/// leaf directories, calling `compress_internal` to compress the root directory
+/// and metadata bytes according to `internal_compression` (keeping this crate
+/// free of compression dependencies). Tiles must arrive already compressed with
+/// `tile_compression`.
+pub fn write_archive_with_options<F>(
+    mut tiles: Vec<WriterTile>,
+    internal_compression: Compression,
+    tile_compression: Compression,
+    tile_type: TileType,
+    metadata: &[u8],
+    bounds: Option<ArchiveBounds>,
+    mut compress_internal: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+{
     if tiles.is_empty() {
         return Err("no tiles to write".into());
     }
@@ -409,37 +500,50 @@ pub fn write_archive(mut tiles: Vec<WriterTile>, tile_compression: Compression, 
     let mut order: Vec<usize> = (0..tiles.len()).collect();
     order.sort_by_key(|&i| ids[i]);
 
-    let mut directory = Vec::new();
-    append_varint(tiles.len() as u64, &mut directory);
+    for pair in order.windows(2) {
+        if ids[pair[0]] == ids[pair[1]] {
+            let t = &tiles[pair[0]];
+            return Err(format!("duplicate tile {}/{}/{}", t.z, t.x, t.y));
+        }
+    }
+
+    let mut raw_directory = Vec::new();
+    append_varint(tiles.len() as u64, &mut raw_directory);
     let mut last = 0u64;
     for &i in &order {
-        append_varint(ids[i] - last, &mut directory);
+        append_varint(ids[i] - last, &mut raw_directory);
         last = ids[i];
     }
     for _ in &order {
-        append_varint(1, &mut directory);
+        append_varint(1, &mut raw_directory);
     }
     for &i in &order {
-        append_varint(tiles[i].data.len() as u64, &mut directory);
+        append_varint(tiles[i].data.len() as u64, &mut raw_directory);
     }
     for (n, _) in order.iter().enumerate() {
         // Zero: the tile follows the one before it. Otherwise the offset plus one.
-        append_varint(if n == 0 { 1 } else { 0 }, &mut directory);
+        append_varint(if n == 0 { 1 } else { 0 }, &mut raw_directory);
     }
+
+    let directory = compress_internal(&raw_directory)?;
     if HEADER_LENGTH + directory.len() > INITIAL_FETCH_BYTES {
         return Err(format!("the root directory is {} bytes and leaf directories are not written", directory.len()));
     }
-    let metadata = b"{}".to_vec();
-    let mut data = Vec::new();
+    let metadata_bytes = compress_internal(metadata)?;
+
+    let min_zoom = tiles.iter().map(|t| t.z).min().unwrap();
+    let max_zoom = tiles.iter().map(|t| t.z).max().unwrap();
+    let bounds = bounds.unwrap_or_else(|| ArchiveBounds::from_tiles(&tiles));
+
+    let total_data_len: usize = tiles.iter().map(|t| t.data.len()).sum();
+    let mut data = Vec::with_capacity(total_data_len);
     for &i in &order {
         data.append(&mut tiles[i].data);
     }
-    let min_zoom = tiles.iter().map(|t| t.z).min().unwrap();
-    let max_zoom = tiles.iter().map(|t| t.z).max().unwrap();
 
     let root_offset = HEADER_LENGTH as u64;
     let metadata_offset = root_offset + directory.len() as u64;
-    let leaf_offset = metadata_offset + metadata.len() as u64;
+    let leaf_offset = metadata_offset + metadata_bytes.len() as u64;
     let data_offset = leaf_offset;
     let mut out = Vec::with_capacity(data_offset as usize + data.len());
     out.extend_from_slice(Header::MAGIC);
@@ -448,7 +552,7 @@ pub fn write_archive(mut tiles: Vec<WriterTile>, tile_compression: Compression, 
         root_offset,
         directory.len() as u64,
         metadata_offset,
-        metadata.len() as u64,
+        metadata_bytes.len() as u64,
         leaf_offset,
         0,
         data_offset,
@@ -459,16 +563,16 @@ pub fn write_archive(mut tiles: Vec<WriterTile>, tile_compression: Compression, 
     ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    out.extend_from_slice(&[1, Compression::None as u8, tile_compression as u8, tile_type as u8, min_zoom, max_zoom]);
-    for v in [-1_800_000_000i32, -850_511_287, 1_800_000_000, 850_511_287] {
+    out.extend_from_slice(&[1, internal_compression as u8, tile_compression as u8, tile_type as u8, min_zoom, max_zoom]);
+    for v in [bounds.min_lon_e7, bounds.min_lat_e7, bounds.max_lon_e7, bounds.max_lat_e7] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    out.push(min_zoom);
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
+    out.push(bounds.center_zoom);
+    out.extend_from_slice(&bounds.center_lon_e7.to_le_bytes());
+    out.extend_from_slice(&bounds.center_lat_e7.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LENGTH);
     out.extend_from_slice(&directory);
-    out.extend_from_slice(&metadata);
+    out.extend_from_slice(&metadata_bytes);
     out.extend_from_slice(&data);
     Ok(out)
 }
@@ -549,5 +653,39 @@ mod tests {
         cache.insert(4, Directory::default(), 101);
         assert!(cache.get(4).is_none(), "costlier than the limit");
         assert_eq!(cache.total_cost(), 80);
+    }
+
+    #[test]
+    fn write_archive_with_options_sets_compression_metadata_and_bounds() {
+        let tiles = vec![
+            WriterTile { z: 14, x: 8188, y: 5447, data: vec![1, 2, 3, 4] },
+            WriterTile { z: 16, x: 32752, y: 21788, data: vec![5, 6] },
+        ];
+        // Simulate a reversible internal transform to test the compressor callback without extra deps.
+        let bytes = write_archive_with_options(
+            tiles,
+            Compression::Gzip,
+            Compression::Gzip,
+            TileType::Unknown,
+            br#"{"name":"models"}"#,
+            None,
+            |raw| Ok(raw.iter().map(|b| b ^ 0x5A).collect()),
+        )
+        .unwrap();
+        let header = Header::decode(&bytes).unwrap();
+        assert_eq!(header.internal_compression, Compression::Gzip);
+        assert_eq!(header.tile_compression, Compression::Gzip);
+        assert_eq!(header.tile_type, TileType::Unknown);
+        assert_eq!((header.min_zoom, header.max_zoom, header.center_zoom), (14, 16, 16));
+        assert!(header.min_lon_e7 < header.max_lon_e7);
+        assert!(header.min_lat_e7 < header.max_lat_e7);
+        let root_xored = &bytes[header.root_directory_offset as usize..][..header.root_directory_length as usize];
+        let root_raw: Vec<u8> = root_xored.iter().map(|b| b ^ 0x5A).collect();
+        let dir = Directory::decode(&root_raw).unwrap();
+        assert_eq!(dir.entries.len(), 2);
+        let meta_xored = &bytes[header.metadata_offset as usize..][..header.metadata_length as usize];
+        let meta_raw: Vec<u8> = meta_xored.iter().map(|b| b ^ 0x5A).collect();
+        assert_eq!(meta_raw, br#"{"name":"models"}"#);
+        assert_eq!(MAXIMUM_TILE_BYTE_COUNT, 120 * 1024 * 1024);
     }
 }

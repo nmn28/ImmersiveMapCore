@@ -1,0 +1,524 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use ctt_astcenc::Preset;
+use model_tile::ModelTileElement;
+use pmtiles::{Compression, TileType, write_archive_with_options};
+use rayon::prelude::*;
+use serde::Serialize;
+
+use model_archive_baker::glb::load_glb_from_path_or_url;
+use model_archive_baker::manifest::{Manifest, ReplacedBuildingsSpec, generate_endure_manifest};
+use model_archive_baker::merger::{PreparedEndureModel, bake_single_tile, gzip_bytes};
+use model_archive_baker::mvt_buildings::PlanetTileFetcher;
+use model_archive_baker::tile_math::lat_lon_to_tile_and_local;
+use model_archive_baker::upstream::{ConflictRecord, UpstreamArchive, format_element};
+
+#[derive(Parser)]
+#[command(name = "bake-models", about = "Bake glTF/GLB 3D landmarks and upstream CC0 model tiles into a v6 ImmersiveMap PMTiles archive.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AstcPresetArg {
+    Fastest,
+    Fast,
+    Medium,
+    Thorough,
+}
+
+impl From<AstcPresetArg> for Preset {
+    fn from(arg: AstcPresetArg) -> Self {
+        match arg {
+            AstcPresetArg::Fastest => Preset::Fastest,
+            AstcPresetArg::Fast => Preset::Fast,
+            AstcPresetArg::Medium => Preset::Medium,
+            AstcPresetArg::Thorough => Preset::Thorough,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Generate a baker manifest JSON from Endure's landmarks.json + v2.6 GLB staging directory.
+    GenerateEndureManifest {
+        #[arg(long, default_value = "/Users/nicknelson/Desktop/endureworkspace/endureapigo/internal/routeprops/landmarks.json")]
+        landmarks_json: PathBuf,
+        #[arg(long, default_value = "/Volumes/EndureUE/kit_staging/release_v2.6_20261202_231113")]
+        glb_dir: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Include all 85 raw entries instead of deduplicating matching routeprops/landmarks.go (66 unique).
+        #[arg(long, default_value_t = false)]
+        include_duplicates: bool,
+    },
+    /// Bake manifest models (optionally merged with an upstream CC0 models.pmtiles) into a v6 PMTiles archive.
+    Bake {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        upstream_archive: Option<PathBuf>,
+        #[arg(long, default_value = "https://assets.endure.health/tiles/planet/{z}/{x}/{y}.mvt")]
+        planet_tiles_url: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        #[arg(long)]
+        tile_cache_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = AstcPresetArg::Medium)]
+        astc_preset: AstcPresetArg,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct LodModelReport {
+    id: String,
+    source: String,
+    pack: Option<String>,
+    z16_tris: usize,
+    z15_tris: usize,
+    z15_ratio: f32,
+    z14_tris: usize,
+    z14_ratio: f32,
+    replaced_buildings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BakeReport {
+    output_path: String,
+    archive_bytes: usize,
+    models_per_source: BTreeMap<String, usize>,
+    endure_counts_per_pack: BTreeMap<String, usize>,
+    upstream_unique_models: usize,
+    upstream_dropped_models: Vec<String>,
+    conflicts: Vec<ConflictRecord>,
+    tiles_per_zoom: BTreeMap<u32, usize>,
+    total_tiles: usize,
+    passthrough_tiles: usize,
+    baked_or_merged_tiles: usize,
+    oversized_adjusted_tiles: Vec<String>,
+    max_uncompressed_tile_bytes: usize,
+    endure_models: Vec<LodModelReport>,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("ERROR: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::GenerateEndureManifest {
+            landmarks_json,
+            glb_dir,
+            output,
+            include_duplicates,
+        } => {
+            let (manifest, summary) =
+                generate_endure_manifest(&landmarks_json, &glb_dir, include_duplicates)?;
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+                }
+            }
+            let json = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| format!("serializing manifest: {e}"))?;
+            std::fs::write(&output, json)
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+
+            println!("Generated Endure manifest -> {}", output.display());
+            println!("  Raw landmarks.json entries: {}", summary.raw_entry_count);
+            for (pack, count) in &summary.raw_counts_per_pack {
+                println!("    raw pack '{pack}': {count}");
+            }
+            println!("  Emitted models: {}", summary.emitted_count);
+            for (pack, count) in &summary.emitted_counts_per_pack {
+                println!("    emitted pack '{pack}': {count}");
+            }
+            if !summary.deprecated_skipped.is_empty() {
+                println!("  Deprecated skipped: {:?}", summary.deprecated_skipped);
+            }
+            if !summary.internal_overlap_skipped.is_empty() {
+                println!(
+                    "  Internal overlaps skipped ({}):",
+                    summary.internal_overlap_skipped.len()
+                );
+                for (skipped, kept) in &summary.internal_overlap_skipped {
+                    println!("    {skipped} (overlapsWith {kept})");
+                }
+            }
+            if !summary.missing_glbs.is_empty() {
+                println!("  WARNING missing GLBs: {:?}", summary.missing_glbs);
+            }
+            Ok(())
+        }
+        Commands::Bake {
+            manifest: manifest_path,
+            upstream_archive,
+            planet_tiles_url,
+            output,
+            report_json,
+            tile_cache_dir,
+            astc_preset,
+        } => {
+            let started = Instant::now();
+            let raw_manifest = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("reading manifest {}: {e}", manifest_path.display()))?;
+            let manifest: Manifest = serde_json::from_str(&raw_manifest)
+                .map_err(|e| format!("parsing manifest {}: {e}", manifest_path.display()))?;
+
+            println!(
+                "Loaded manifest {} ({} models)",
+                manifest_path.display(),
+                manifest.models.len()
+            );
+
+            // 1. Load upstream archive (if supplied).
+            let upstream = if let Some(up_path) = &upstream_archive {
+                println!("Loading upstream archive {}...", up_path.display());
+                let arc = UpstreamArchive::load(up_path)?;
+                println!(
+                    "  Upstream tiles: {} ({:?}), unique models: {} ({:?})",
+                    arc.tiles.len(),
+                    arc.tiles_by_zoom,
+                    arc.unique_model_ids.len(),
+                    arc.models_by_zoom
+                );
+                Some(arc)
+            } else {
+                None
+            };
+
+            // 2. Load GLBs, generate z16/z15/z14 LODs, and resolve replaced_buildings in parallel.
+            let fetcher = PlanetTileFetcher::new(planet_tiles_url.clone(), tile_cache_dir)?;
+
+            println!("Decoding GLBs, computing LODs (z16=1.0, z15=0.35, z14=0.12), and resolving replaced buildings...");
+            let prepared_results: Vec<Result<(PreparedEndureModel, LodModelReport), String>> = manifest
+                .models
+                .par_iter()
+                .map(|m| {
+                    let base = load_glb_from_path_or_url(
+                        &m.glb_path_or_url,
+                        m.scale,
+                        m.heading_deg,
+                        m.altitude_m,
+                    )
+                    .map_err(|e| format!("model '{}': {e}", m.id))?;
+
+                    let z16_tris = base.triangle_count();
+                    let (lod15, _t15) = base.simplify_for_zoom(15);
+                    let z15_tris = lod15.triangle_count();
+                    let (lod14, _t14) = base.simplify_for_zoom(14);
+                    let z14_tris = lod14.triangle_count();
+
+                    let replaced = match &m.replaced_buildings {
+                        ReplacedBuildingsSpec::Mode(mode) if mode.eq_ignore_ascii_case("auto") => {
+                            fetcher.resolve_replaced_buildings(
+                                &base,
+                                m.origin.lat,
+                                m.origin.lng,
+                                &m.osm_id_hint,
+                            )?
+                        }
+                        ReplacedBuildingsSpec::Mode(other) => {
+                            return Err(format!(
+                                "model '{}': unsupported replaced_buildings mode '{other}'",
+                                m.id
+                            ));
+                        }
+                        ReplacedBuildingsSpec::Explicit(list) => list
+                            .iter()
+                            .map(|item| item.to_replaced_building())
+                            .collect::<Result<Vec<_>, _>>()?,
+                    };
+
+                    let mut lods = BTreeMap::new();
+                    lods.insert(16, base);
+                    lods.insert(15, lod15);
+                    lods.insert(14, lod14);
+
+                    let replaced_labels: Vec<String> = replaced
+                        .iter()
+                        .map(|rb| format!("{}@z{}", format_element(rb.element), rb.map_tile_zoom))
+                        .collect();
+
+                    let report = LodModelReport {
+                        id: m.id.clone(),
+                        source: m.source.clone(),
+                        pack: m.pack.clone(),
+                        z16_tris,
+                        z15_tris,
+                        z15_ratio: if z16_tris > 0 { z15_tris as f32 / z16_tris as f32 } else { 1.0 },
+                        z14_tris,
+                        z14_ratio: if z16_tris > 0 { z14_tris as f32 / z16_tris as f32 } else { 1.0 },
+                        replaced_buildings: replaced_labels,
+                    };
+
+                    let prepared = PreparedEndureModel {
+                        id: m.id.clone(),
+                        source: m.source.clone(),
+                        pack: m.pack.clone(),
+                        lat: m.origin.lat,
+                        lng: m.origin.lng,
+                        altitude_m: m.altitude_m,
+                        replaced_buildings: replaced,
+                        lods,
+                    };
+                    Ok((prepared, report))
+                })
+                .collect();
+
+            let mut prepared_models = Vec::with_capacity(prepared_results.len());
+            let mut lod_reports = Vec::with_capacity(prepared_results.len());
+            for res in prepared_results {
+                let (p, r) = res?;
+                prepared_models.push(p);
+                lod_reports.push(r);
+            }
+
+            let sum_z16: usize = lod_reports.iter().map(|r| r.z16_tris).sum();
+            let sum_z15: usize = lod_reports.iter().map(|r| r.z15_tris).sum();
+            let sum_z14: usize = lod_reports.iter().map(|r| r.z14_tris).sum();
+            println!(
+                "LOD totals across {} Endure models: z16={} tris (1.00), z15={} tris ({:.3}, target 0.35), z14={} tris ({:.3}, target 0.12)",
+                lod_reports.len(),
+                sum_z16,
+                sum_z15,
+                if sum_z16 > 0 { sum_z15 as f64 / sum_z16 as f64 } else { 1.0 },
+                sum_z14,
+                if sum_z16 > 0 { sum_z14 as f64 / sum_z16 as f64 } else { 1.0 },
+            );
+            for r in &lod_reports {
+                println!(
+                    "  {:<42} tris z16={:>6} z15={:>6} ({:.2}) z14={:>5} ({:.2})  replaced({})={:?}",
+                    r.id,
+                    r.z16_tris,
+                    r.z15_tris,
+                    r.z15_ratio,
+                    r.z14_tris,
+                    r.z14_ratio,
+                    r.replaced_buildings.len(),
+                    r.replaced_buildings
+                );
+            }
+
+            // 3. Conflict detection: endure-* wins on any shared OSM ModelTileElement (any zoom).
+            let mut endure_elements: HashMap<ModelTileElement, Vec<String>> = HashMap::new();
+            for em in &prepared_models {
+                if em.source.starts_with("endure-") {
+                    for rb in &em.replaced_buildings {
+                        endure_elements
+                            .entry(rb.element)
+                            .or_default()
+                            .push(em.id.clone());
+                    }
+                }
+            }
+            let (dropped_upstream_ids, conflicts) = match &upstream {
+                Some(arc) => arc.find_conflicts(&endure_elements),
+                None => (HashSet::new(), Vec::new()),
+            };
+            if conflicts.is_empty() {
+                println!("Conflicts with upstream archive: 0");
+            } else {
+                println!(
+                    "Conflicts with upstream archive: {} element overlaps, dropping {} upstream models across all zooms:",
+                    conflicts.len(),
+                    dropped_upstream_ids.len()
+                );
+                for c in &conflicts {
+                    println!(
+                        "  CONFLICT endure={} vs upstream={} on {}",
+                        c.endure_id, c.upstream_id, c.osm_element
+                    );
+                }
+            }
+
+            // 4. Bucket Endure models into (z, x, y) tiles for z14, z15, z16.
+            let mut endure_by_tile: BTreeMap<(u32, u32, u32), Vec<usize>> = BTreeMap::new();
+            for (idx, em) in prepared_models.iter().enumerate() {
+                for z in [14u32, 15, 16] {
+                    let (tx, ty, _, _) = lat_lon_to_tile_and_local(em.lat, em.lng, z);
+                    endure_by_tile.entry((z, tx, ty)).or_default().push(idx);
+                }
+            }
+
+            // Union of all tile coordinates across upstream + Endure.
+            let mut all_tile_keys: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+            if let Some(arc) = &upstream {
+                for &k in arc.tiles.keys() {
+                    all_tile_keys.insert(k);
+                }
+            }
+            for &k in endure_by_tile.keys() {
+                all_tile_keys.insert(k);
+            }
+            let tile_keys: Vec<(u32, u32, u32)> = all_tile_keys.into_iter().collect();
+
+            println!("Baking/merging {} candidate tiles in parallel...", tile_keys.len());
+            let preset: Preset = astc_preset.into();
+            let tile_results: Vec<Result<Option<model_archive_baker::merger::BakedTileOutcome>, String>> =
+                tile_keys
+                    .par_iter()
+                    .map(|&(z, x, y)| {
+                        let up_tile = upstream.as_ref().and_then(|arc| arc.tiles.get(&(z, x, y)));
+                        let endure_refs: Vec<&PreparedEndureModel> = endure_by_tile
+                            .get(&(z, x, y))
+                            .map(|indices| indices.iter().map(|&i| &prepared_models[i]).collect())
+                            .unwrap_or_default();
+                        bake_single_tile(
+                            z,
+                            x,
+                            y,
+                            up_tile,
+                            &dropped_upstream_ids,
+                            &endure_refs,
+                            preset,
+                        )
+                    })
+                    .collect();
+
+            let mut writer_tiles = Vec::with_capacity(tile_results.len());
+            let mut tiles_per_zoom: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut passthrough_tiles = 0usize;
+            let mut baked_or_merged_tiles = 0usize;
+            let mut oversized_adjusted_tiles: Vec<String> = Vec::new();
+            let mut max_uncompressed_tile_bytes = 0usize;
+
+            for res in tile_results {
+                if let Some(outcome) = res? {
+                    let z = outcome.writer_tile.z as u32;
+                    *tiles_per_zoom.entry(z).or_insert(0) += 1;
+                    if outcome.passthrough {
+                        passthrough_tiles += 1;
+                    } else {
+                        baked_or_merged_tiles += 1;
+                    }
+                    if outcome.oversized_adjusted {
+                        oversized_adjusted_tiles.push(format!(
+                            "{}/{}/{}",
+                            outcome.writer_tile.z, outcome.writer_tile.x, outcome.writer_tile.y
+                        ));
+                    }
+                    max_uncompressed_tile_bytes =
+                        max_uncompressed_tile_bytes.max(outcome.uncompressed_bytes);
+                    writer_tiles.push(outcome.writer_tile);
+                }
+            }
+
+            // 5. Serialize final PMTiles archive (gzip internal + gzip tiles + TileType::Unknown).
+            let mut models_per_source: BTreeMap<String, usize> = BTreeMap::new();
+            let mut endure_counts_per_pack: BTreeMap<String, usize> = BTreeMap::new();
+            for em in &prepared_models {
+                *models_per_source.entry(em.source.clone()).or_insert(0) += 1;
+                if let Some(pack) = &em.pack {
+                    *endure_counts_per_pack.entry(pack.clone()).or_insert(0) += 1;
+                }
+            }
+            let upstream_unique_models = upstream
+                .as_ref()
+                .map(|arc| arc.unique_model_ids.len())
+                .unwrap_or(0);
+            let surviving_upstream_models = upstream_unique_models.saturating_sub(dropped_upstream_ids.len());
+            if surviving_upstream_models > 0 {
+                *models_per_source.entry("upstream-cc0".to_string()).or_insert(0) +=
+                    surviving_upstream_models;
+            }
+
+            let meta_json = serde_json::json!({
+                "name": "Endure ImmersiveMap 3D Models",
+                "format": "IMMT",
+                "version": 6,
+                "sources": models_per_source,
+            });
+            let meta_bytes = serde_json::to_vec(&meta_json)
+                .map_err(|e| format!("serializing PMTiles metadata: {e}"))?;
+
+            let total_tiles = writer_tiles.len();
+            let archive_bytes = write_archive_with_options(
+                writer_tiles,
+                Compression::Gzip,
+                Compression::Gzip,
+                TileType::Unknown,
+                &meta_bytes,
+                None,
+                gzip_bytes,
+            )?;
+
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+                }
+            }
+            std::fs::write(&output, &archive_bytes)
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+
+            let mut dropped_sorted: Vec<String> = dropped_upstream_ids.into_iter().collect();
+            dropped_sorted.sort();
+
+            let report = BakeReport {
+                output_path: output.to_string_lossy().into_owned(),
+                archive_bytes: archive_bytes.len(),
+                models_per_source,
+                endure_counts_per_pack,
+                upstream_unique_models,
+                upstream_dropped_models: dropped_sorted,
+                conflicts,
+                tiles_per_zoom,
+                total_tiles,
+                passthrough_tiles,
+                baked_or_merged_tiles,
+                oversized_adjusted_tiles,
+                max_uncompressed_tile_bytes,
+                endure_models: lod_reports,
+            };
+
+            if let Some(rpath) = &report_json {
+                if let Some(parent) = rpath.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+                    }
+                }
+                let rjson = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serializing report: {e}"))?;
+                std::fs::write(rpath, rjson)
+                    .map_err(|e| format!("writing {}: {e}", rpath.display()))?;
+            }
+
+            println!(
+                "\nDone in {:.2}s -> {} ({} bytes / {:.2} MiB)",
+                started.elapsed().as_secs_f64(),
+                output.display(),
+                report.archive_bytes,
+                report.archive_bytes as f64 / 1_048_576.0
+            );
+            println!("  Models per source: {:?}", report.models_per_source);
+            println!("  Endure counts per pack: {:?}", report.endure_counts_per_pack);
+            println!(
+                "  Tiles: {} total ({:?}), passthrough={}, baked_or_merged={}",
+                report.total_tiles,
+                report.tiles_per_zoom,
+                report.passthrough_tiles,
+                report.baked_or_merged_tiles
+            );
+            println!(
+                "  Max uncompressed tile: {} bytes ({:.2} MiB), oversized adjusted: {:?}",
+                report.max_uncompressed_tile_bytes,
+                report.max_uncompressed_tile_bytes as f64 / 1_048_576.0,
+                report.oversized_adjusted_tiles
+            );
+            Ok(())
+        }
+    }
+}

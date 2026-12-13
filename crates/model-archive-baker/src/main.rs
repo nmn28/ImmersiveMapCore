@@ -72,6 +72,9 @@ enum Commands {
         tile_cache_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = AstcPresetArg::Medium)]
         astc_preset: AstcPresetArg,
+        /// Comma-separated zoom levels to bake (subset of 14,15,16; e.g. `--zooms 14`).
+        #[arg(long, value_delimiter = ',', default_values_t = vec![14u32, 15, 16])]
+        zooms: Vec<u32>,
     },
 }
 
@@ -169,17 +172,29 @@ fn run() -> Result<(), String> {
             report_json,
             tile_cache_dir,
             astc_preset,
+            zooms,
         } => {
             let started = Instant::now();
+            let zoom_set: BTreeSet<u32> = zooms.into_iter().collect();
+            if zoom_set.is_empty() {
+                return Err("--zooms must specify at least one zoom level from {14, 15, 16}".into());
+            }
+            for &z in &zoom_set {
+                if !matches!(z, 14 | 15 | 16) {
+                    return Err(format!("unsupported zoom level {z} in --zooms (supported: 14, 15, 16)"));
+                }
+            }
+
             let raw_manifest = std::fs::read_to_string(&manifest_path)
                 .map_err(|e| format!("reading manifest {}: {e}", manifest_path.display()))?;
             let manifest: Manifest = serde_json::from_str(&raw_manifest)
                 .map_err(|e| format!("parsing manifest {}: {e}", manifest_path.display()))?;
 
             println!(
-                "Loaded manifest {} ({} models)",
+                "Loaded manifest {} ({} models, zooms={:?})",
                 manifest_path.display(),
-                manifest.models.len()
+                manifest.models.len(),
+                zoom_set
             );
 
             // 1. Load upstream archive (if supplied).
@@ -215,10 +230,18 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("model '{}': {e}", m.id))?;
 
                     let z16_tris = base.triangle_count();
-                    let (lod15, _t15) = base.simplify_for_zoom(15);
-                    let z15_tris = lod15.triangle_count();
-                    let (lod14, _t14) = base.simplify_for_zoom(14);
-                    let z14_tris = lod14.triangle_count();
+                    let lod15 = if zoom_set.contains(&15) {
+                        Some(base.simplify_for_zoom(15).0)
+                    } else {
+                        None
+                    };
+                    let z15_tris = lod15.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
+                    let lod14 = if zoom_set.contains(&14) {
+                        Some(base.simplify_for_zoom(14).0)
+                    } else {
+                        None
+                    };
+                    let z14_tris = lod14.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
 
                     let replaced = match &m.replaced_buildings {
                         ReplacedBuildingsSpec::Mode(mode) if mode.eq_ignore_ascii_case("auto") => {
@@ -242,9 +265,15 @@ fn run() -> Result<(), String> {
                     };
 
                     let mut lods = BTreeMap::new();
-                    lods.insert(16, base);
-                    lods.insert(15, lod15);
-                    lods.insert(14, lod14);
+                    if zoom_set.contains(&16) {
+                        lods.insert(16, base);
+                    }
+                    if let Some(m15) = lod15 {
+                        lods.insert(15, m15);
+                    }
+                    if let Some(m14) = lod14 {
+                        lods.insert(14, m14);
+                    }
 
                     let replaced_labels: Vec<String> = replaced
                         .iter()
@@ -343,20 +372,22 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            // 4. Bucket Endure models into (z, x, y) tiles for z14, z15, z16.
+            // 4. Bucket Endure models into (z, x, y) tiles for requested zoom levels.
             let mut endure_by_tile: BTreeMap<(u32, u32, u32), Vec<usize>> = BTreeMap::new();
             for (idx, em) in prepared_models.iter().enumerate() {
-                for z in [14u32, 15, 16] {
+                for &z in &zoom_set {
                     let (tx, ty, _, _) = lat_lon_to_tile_and_local(em.lat, em.lng, z);
                     endure_by_tile.entry((z, tx, ty)).or_default().push(idx);
                 }
             }
 
-            // Union of all tile coordinates across upstream + Endure.
+            // Union of all tile coordinates across upstream + Endure for requested zoom levels.
             let mut all_tile_keys: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
             if let Some(arc) = &upstream {
                 for &k in arc.tiles.keys() {
-                    all_tile_keys.insert(k);
+                    if zoom_set.contains(&k.0) {
+                        all_tile_keys.insert(k);
+                    }
                 }
             }
             for &k in endure_by_tile.keys() {

@@ -1,0 +1,481 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+
+import {
+  ENDURE_CLUSTER_OUTPUT_STRIDE,
+  ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+  ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+  type EndureClusterInputPoint,
+  type EndureClusterItem,
+  type EndureStylePreset,
+  type Rgba,
+} from './types.js';
+
+/** Raw frame telemetry returned by `MapWebEngine.render()`. */
+export interface WasmRenderStats {
+  readonly drawnTiles: number;
+  readonly visibleTiles: number;
+  readonly frameMs: number;
+  readonly backend: string;
+  readonly isLoading: boolean;
+  readonly isFading: boolean;
+  readonly needsContinuousRedraw: boolean;
+  readonly spherical: boolean;
+  readonly targetZoom: number;
+  readonly reliefRevision: number;
+}
+
+/** Typed interface matching the `wasm-pack` generated `MapWebEngine` class. */
+export interface WasmMapEngine {
+  render(): WasmRenderStats;
+  resize(w: number, h: number, dpr: number): void;
+  backend_name(): string;
+  destroy(): void;
+  advance_animations(now_sec: number): boolean;
+
+  set_style_bytes(bytes: Uint8Array): void;
+  set_endure_style_preset(preset: string): void;
+  set_tile_addresses(template: string, max_zoom: number): void;
+  set_terrain_source(template: string, max_zoom: number, encoding: string): void;
+  set_ground_relief(enabled: boolean, exaggeration: number): void;
+  set_model_archive(url: string | undefined): void;
+  set_labels_enabled(enabled: boolean): void;
+  set_buildings_minimum_zoom(min_zoom: number): void;
+  elevation(lng: number, lat: number): number | undefined;
+  relief_revision(): number;
+
+  camera_state(): Float64Array;
+  set_camera_position(
+    lat: number,
+    lon: number,
+    zoom: number,
+    bearing_rad: number,
+    pitch_rad: number,
+  ): void;
+  fly_to(
+    lat: number,
+    lon: number,
+    zoom: number,
+    bearing_rad: number,
+    pitch_rad: number,
+    duration_sec: number,
+  ): boolean;
+  fit_bounds(
+    south: number,
+    west: number,
+    north: number,
+    east: number,
+    pad_top: number,
+    pad_left: number,
+    pad_bottom: number,
+    pad_right: number,
+    max_zoom: number,
+    duration_sec: number,
+  ): void;
+  project(lng: number, lat: number): Float32Array | undefined;
+  unproject(x: number, y: number): Float64Array | undefined;
+  pan(dx: number, dy: number): void;
+  end_pan_with_velocity(vx: number, vy: number): boolean;
+  zoom_about(scale: number, cx: number, cy: number): void;
+  rotate(delta_rad: number, cx: number, cy: number): void;
+  tilt(delta_rad: number): void;
+  double_tap_zoom(cx: number, cy: number): boolean;
+  cancel_animations(): void;
+  set_globe_enabled(enabled: boolean): void;
+
+  set_scene_model_from_glb(
+    id: number,
+    glb_bytes: Uint8Array,
+    lng: number,
+    lat: number,
+    elev_m: number,
+    bearing_deg: number,
+    pitch_deg: number,
+    roll_deg: number,
+    scale: number,
+    visible: boolean,
+  ): void;
+  update_scene_model(
+    id: number,
+    lng: number,
+    lat: number,
+    elev_m: number,
+    bearing_deg: number,
+    pitch_deg: number,
+    roll_deg: number,
+    scale: number,
+    visible: boolean,
+    joint_matrices: Float32Array | undefined,
+  ): boolean;
+  set_scene_model_visible(id: number, visible: boolean): boolean;
+  remove_scene_model(id: number): boolean;
+
+  set_hidden_building_ids(ids: Float64Array): void;
+  set_procedural_covered_tiles(tiles_json: string): void;
+  model_archive_replaced_osm_ids(): Float64Array;
+  set_shadows_enabled(enabled: boolean): void;
+  set_endure_environment_json(json: string): void;
+  set_procedural_building_textures(
+    pal_rgba: Uint8Array,
+    pal_w: number,
+    pal_h: number,
+    fac_rgba: Uint8Array,
+    fac_w: number,
+    fac_h: number,
+  ): void;
+  upsert_procedural_building_tile(
+    key: string,
+    lat: number,
+    lng: number,
+    verts: Float32Array,
+    opaque_idx: Uint32Array,
+    contact_idx: Uint32Array,
+    byte_budget: number,
+  ): void;
+  remove_procedural_building_tile(key: string): boolean;
+  upsert_ground_water_tile(
+    key: string,
+    lat: number,
+    lng: number,
+    verts: Float32Array,
+    idx: Uint32Array,
+  ): void;
+  remove_ground_water_tile(key: string): boolean;
+  register_instanced_mesh(
+    asset_id: string,
+    verts: Float32Array,
+    idx: Uint32Array,
+    tex_rgba: Uint8Array | undefined,
+    tex_w: number,
+    tex_h: number,
+  ): void;
+  set_instanced_batch_json(batch_key: string, asset_id: string, instances_json: string): void;
+  remove_instanced_batch(batch_key: string): boolean;
+  set_weather_state_json(json: string): void;
+  set_draped_routes_json(json: string): void;
+  set_overlay_volumes_json(json: string): void;
+  pick_json(x: number, y: number): string | undefined;
+  set_highlighted_building_seed(seed: number): void;
+  endure_gpu_bytes(): number;
+  needs_continuous_redraw(): boolean;
+
+  set_pins_2d_json(json: string): void;
+  pick_pin_2d_json(x: number, y: number): string | undefined;
+  set_user_location(
+    lng: number,
+    lat: number,
+    accuracy_m: number,
+    heading_deg: number | undefined,
+    visible: boolean,
+  ): void;
+  set_geojson_polygons_2d_json(layer_id: string, json: string): void;
+  set_polylines_2d_json(layer_id: string, json: string): void;
+  set_circles_2d_json(layer_id: string, json: string): void;
+  remove_vector_layer_2d(layer_id: string): boolean;
+  pick_vector_layer_2d_json(x: number, y: number, radius_px: number): string | undefined;
+  set_raster_overlay(
+    id: string,
+    url_template: string,
+    min_zoom: number,
+    max_zoom: number,
+    opacity: number,
+    fade_start: number,
+    fade_end: number,
+    visible: boolean,
+  ): void;
+  remove_raster_overlay(id: string): boolean;
+  set_mvt_route_overlay_json(json: string): void;
+  refresh_mvt_route_overlay(id: string): boolean;
+  remove_mvt_route_overlay(id: string): boolean;
+  pick_mvt_routes_json(x: number, y: number, radius_px: number): string;
+}
+
+export interface WasmMapWebModule {
+  default: (moduleOrPath?: unknown) => Promise<unknown>;
+  MapWebEngine: {
+    create(
+      canvas: HTMLCanvasElement,
+      width: number,
+      height: number,
+      dpr: number,
+      style_bytes: Uint8Array,
+      tile_url_template: string,
+      max_zoom: number,
+    ): Promise<WasmMapEngine>;
+  };
+  endure_style_bytes(preset: string): Uint8Array;
+  cluster_points_flat(
+    lngs_lats_ids: Float64Array,
+    zoom: number,
+    radius_px: number,
+    max_zoom: number,
+  ): Float64Array;
+  route_activity_color_rgba(activity_type: string): Float32Array;
+}
+
+let loadedWasm: WasmMapWebModule | null = null;
+let loadPromise: Promise<WasmMapWebModule> | null = null;
+
+/**
+ * Loads and initializes the `map-web` WebAssembly module once.
+ * Uses `new URL('./map_web_bg.wasm', import.meta.url)` so Webpack 5, Turbopack,
+ * Vite, and native ESM browsers all resolve the adjacent `.wasm` asset cleanly.
+ */
+export async function ensureWasmLoaded(customWasmUrl?: string | URL): Promise<WasmMapWebModule> {
+  if (loadedWasm) return loadedWasm;
+  if (!loadPromise) {
+    loadPromise = (async () => {
+      // @ts-ignore: ./map_web.js is copied alongside the compiled dist output by build.sh
+      const mod = (await import('./map_web.js')) as unknown as WasmMapWebModule;
+      const wasmUrl = customWasmUrl ?? new URL('./map_web_bg.wasm', import.meta.url);
+      await mod.default({ module_or_path: wasmUrl });
+      loadedWasm = mod;
+      return mod;
+    })().catch((err) => {
+      loadPromise = null;
+      throw err;
+    });
+  }
+  return loadPromise;
+}
+
+/** Synchronous peek at the initialized WASM module (`null` before `ensureWasmLoaded()`). */
+export function getLoadedWasm(): WasmMapWebModule | null {
+  return loadedWasm;
+}
+
+const PRESET_SENTINEL_PREFIX = 'ENPR:';
+const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+
+function encodeAscii(str: string): Uint8Array {
+  if (textEncoder) return textEncoder.encode(str);
+  const out = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+  return out;
+}
+
+/** Extracts the preset name if `bytes` is a deferred `ENPR:<preset>` sentinel. */
+export function parsePresetSentinel(bytes: Uint8Array): EndureStylePreset | null {
+  if (bytes.length < PRESET_SENTINEL_PREFIX.length + 1) return null;
+  if (
+    bytes[0] !== 0x45 || // E
+    bytes[1] !== 0x4e || // N
+    bytes[2] !== 0x50 || // P
+    bytes[3] !== 0x52 || // R
+    bytes[4] !== 0x3a // :
+  ) {
+    return null;
+  }
+  const rest = textDecoder
+    ? textDecoder.decode(bytes.subarray(5))
+    : String.fromCharCode(...bytes.subarray(5));
+  if (rest === 'light' || rest === 'dark' || rest === 'ancient-light' || rest === 'ancient-dark') {
+    return rest;
+  }
+  return null;
+}
+
+/**
+ * Returns validated `.imstyle` bytes for an Endure preset (`light`, `dark`,
+ * `ancient-light`, `ancient-dark`).
+ *
+ * When WASM is already initialized, returns the exact Rust-generated `.imstyle` bytes;
+ * when called synchronously before `ImmersiveMap.create()` finishes loading WASM,
+ * returns a lightweight `ENPR:<preset>` sentinel automatically expanded by
+ * `ImmersiveMap.create()`, `map.setSettings()`, and Rust's `MapWebEngine`.
+ */
+export function endureStyleBytes(preset: EndureStylePreset): Uint8Array {
+  if (loadedWasm) {
+    return loadedWasm.endure_style_bytes(preset);
+  }
+  return encodeAscii(`${PRESET_SENTINEL_PREFIX}${preset}`);
+}
+
+/** Maps an Endure `activity_type` to its crisp route palette RGBA tuple in `[0, 1]`. */
+export function routeActivityColor(activityType: string): Rgba {
+  if (loadedWasm) {
+    const arr = loadedWasm.route_activity_color_rgba(activityType);
+    if (arr.length >= 4) return [arr[0], arr[1], arr[2], arr[3]];
+  }
+  switch (activityType.toLowerCase()) {
+    case 'run':
+    case 'running':
+    case 'trail_run':
+      return [0.98, 0.34, 0.14, 0.92];
+    case 'hike':
+    case 'hiking':
+    case 'trek':
+      return [0.22, 0.72, 0.36, 0.92];
+    case 'bike':
+    case 'ride':
+    case 'cycling':
+    case 'mtb':
+    case 'gravel':
+      return [0.14, 0.56, 0.96, 0.92];
+    case 'ski':
+    case 'skiing':
+    case 'backcountry_ski':
+    case 'nordic_ski':
+      return [0.05, 0.76, 0.88, 0.92];
+    case 'walk':
+    case 'walking':
+      return [0.64, 0.32, 0.88, 0.92];
+    case 'swim':
+    case 'paddle':
+    case 'kayak':
+      return [0.08, 0.62, 0.82, 0.92];
+    default:
+      return [0.96, 0.45, 0.22, 0.9];
+  }
+}
+
+/** Zoom-interpolated raster overlay opacity matching `map_render::compute_raster_zoom_opacity`. */
+export function computeRasterZoomOpacity(
+  baseOpacity: number,
+  zoom: number,
+  fadeStartZoom: number,
+  fadeEndZoom: number,
+): number {
+  const clamped = Math.max(0, Math.min(1, baseOpacity));
+  if (fadeStartZoom === fadeEndZoom || fadeEndZoom <= fadeStartZoom) {
+    return clamped;
+  }
+  if (zoom <= fadeStartZoom) return clamped;
+  if (zoom >= fadeEndZoom) return 0;
+  const t = (zoom - fadeStartZoom) / (fadeEndZoom - fadeStartZoom);
+  return clamped * (1 - t);
+}
+
+/**
+ * Zero-JSON flat-buffer spatial clustering backed by `ImmersiveMapCore`'s
+ * `map_frame::cluster::cluster_points_flat`.
+ */
+export function clusterPointsFlat(
+  lngsLatsIds: Float64Array | readonly number[],
+  zoom: number,
+  radiusPx: number = ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+  maxZoom: number = ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+): Float64Array {
+  const input = lngsLatsIds instanceof Float64Array ? lngsLatsIds : Float64Array.from(lngsLatsIds);
+  if (loadedWasm) {
+    return loadedWasm.cluster_points_flat(input, zoom, radiusPx, maxZoom);
+  }
+  // Exact fallback if called before WASM finishes initializing (e.g. during SSR/pre-init).
+  const count = Math.floor(input.length / 3);
+  if (count === 0) return new Float64Array(0);
+  if (zoom > maxZoom || radiusPx <= 0) {
+    const out = new Float64Array(count * ENDURE_CLUSTER_OUTPUT_STRIDE);
+    for (let i = 0; i < count; i++) {
+      const o = i * ENDURE_CLUSTER_OUTPUT_STRIDE;
+      out[o] = input[i * 3 + 2];
+      out[o + 1] = input[i * 3];
+      out[o + 2] = input[i * 3 + 1];
+      out[o + 3] = 1;
+      out[o + 4] = 0;
+      out[o + 5] = zoom;
+      out[o + 6] = input[i * 3 + 2];
+    }
+    return out;
+  }
+  const worldPx = 512 * Math.pow(2, Math.max(0, Math.min(24, zoom)));
+  const pxX = new Float64Array(count);
+  const pxY = new Float64Array(count);
+  for (let i = 0; i < count; i++) {
+    const lng = input[i * 3];
+    const lat = Math.max(-85.05112878, Math.min(85.05112878, input[i * 3 + 1]));
+    const sinLat = Math.sin((lat * Math.PI) / 180);
+    pxX[i] = ((lng + 180) / 360) * worldPx;
+    pxY[i] = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * worldPx;
+  }
+  const visited = new Uint8Array(count);
+  const rSq = radiusPx * radiusPx;
+  const rows: number[] = [];
+  for (let i = 0; i < count; i++) {
+    if (visited[i]) continue;
+    visited[i] = 1;
+    let sumX = pxX[i];
+    let sumY = pxY[i];
+    let members = 1;
+    let maxDist = 0;
+    const firstId = input[i * 3 + 2];
+    for (let j = i + 1; j < count; j++) {
+      if (visited[j]) continue;
+      const dx = pxX[j] - pxX[i];
+      const dy = pxY[j] - pxY[i];
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= rSq) {
+        visited[j] = 1;
+        sumX += pxX[j];
+        sumY += pxY[j];
+        members++;
+        const d = Math.sqrt(d2);
+        if (d > maxDist) maxDist = d;
+      }
+    }
+    if (members === 1) {
+      rows.push(firstId, input[i * 3], input[i * 3 + 1], 1, 0, zoom, firstId);
+    } else {
+      const mx = sumX / members;
+      const my = sumY / members;
+      const lng = (mx / worldPx) * 360 - 180;
+      const n = Math.PI - (2 * Math.PI * my) / worldPx;
+      const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      const expZ =
+        maxDist <= 1e-9
+          ? Math.max(maxZoom + 1, Math.floor(zoom) + 1)
+          : Math.min(
+              maxZoom + 1,
+              Math.max(Math.floor(zoom) + 1, Math.ceil(zoom + Math.log2(radiusPx / maxDist))),
+            );
+      rows.push(0x8000000000000 + i, lng, lat, members, 1, expZ, firstId);
+    }
+  }
+  return Float64Array.from(rows);
+}
+
+/**
+ * Deterministic Mercator pixel-grid spatial clustering powered by Rust/WASM
+ * (`map_frame::cluster::cluster_points_flat`), matching MapLibre and native Android/iOS.
+ */
+export function clusterPoints<TId extends number | string = number>(
+  points: readonly EndureClusterInputPoint<TId>[],
+  zoom: number,
+  radiusPx: number = ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+  maxZoom: number = ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+): EndureClusterItem<TId>[] {
+  if (points.length === 0) return [];
+  const flatIn = new Float64Array(points.length * 3);
+  const idByIndex: TId[] = new Array(points.length);
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    flatIn[i * 3] = p.lng;
+    flatIn[i * 3 + 1] = p.lat;
+    flatIn[i * 3 + 2] = i;
+    idByIndex[i] = p.id;
+  }
+  const flatOut = clusterPointsFlat(flatIn, zoom, radiusPx, maxZoom);
+  const itemCount = Math.floor(flatOut.length / ENDURE_CLUSTER_OUTPUT_STRIDE);
+  const out: EndureClusterItem<TId>[] = new Array(itemCount);
+  for (let i = 0; i < itemCount; i++) {
+    const o = i * ENDURE_CLUSTER_OUTPUT_STRIDE;
+    const rawId = flatOut[o];
+    const lng = flatOut[o + 1];
+    const lat = flatOut[o + 2];
+    const count = Math.round(flatOut[o + 3]);
+    const isCluster = flatOut[o + 4] >= 0.5;
+    const expansionZoom = flatOut[o + 5];
+    const firstIdx = Math.max(0, Math.min(points.length - 1, Math.round(flatOut[o + 6])));
+    const firstMemberId = idByIndex[firstIdx];
+    out[i] = {
+      id: isCluster ? rawId : firstMemberId,
+      lng,
+      lat,
+      count,
+      isCluster,
+      expansionZoom,
+      firstMemberId,
+    };
+  }
+  return out;
+}

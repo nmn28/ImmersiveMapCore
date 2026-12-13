@@ -720,6 +720,15 @@ impl MapEngine {
         self.flat_tiles.set_terrain_source(self.ground_relief_settings.clone(), self.tile_settings.cache_dir.as_deref());
     }
 
+    /// Enables or disables ground relief rendering and updates its vertical exaggeration factor.
+    pub fn set_ground_relief(&mut self, enabled: bool, exaggeration: f64) {
+        self.ground_relief_settings.is_enabled = enabled;
+        if exaggeration.is_finite() {
+            self.ground_relief_settings.exaggeration = exaggeration.max(0.0);
+        }
+        self.flat_tiles.set_terrain_source(self.ground_relief_settings.clone(), self.tile_settings.cache_dir.as_deref());
+    }
+
     /// Bilinearly samples terrain elevation in metres at `(longitude_deg, latitude_deg)`
     /// from the finest loaded relief tile, or `None` if no relief tile covers the point yet.
     pub fn elevation(&self, longitude_deg: f64, latitude_deg: f64) -> Option<f32> {
@@ -1641,6 +1650,13 @@ impl MapEngine {
         if let Target::Texture(texture) = &mut self.target {
             // The texture is made again at the new size, as a surface is configured again.
             *texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor { label: Some("frame"), size: wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: texture.format(), usage: texture.usage(), view_formats: &[] });
+        }
+    }
+
+    /// Updates the display scale factor (device pixels per CSS/logical point).
+    pub fn set_pixels_per_point(&mut self, pixels_per_point: f64) {
+        if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            self.pixels_per_point = pixels_per_point.max(0.1);
         }
     }
 

@@ -1,0 +1,34 @@
+[package]
+name = "map-web"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Unified WebAssembly (WebGPU with automatic WebGL2 fallback) bindings for ImmersiveMapCore's map-render engine."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+map-assets = { path = "../map-assets" }
+map-frame = { path = "../map-frame" }
+map-render = { path = "../map-render" }
+map-style-file = { path = "../map-style-file" }
+mvt = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", features = ["webgpu", "webgl"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "Window",
+  "Document",
+  "HtmlCanvasElement",
+  "console",
+  "Performance",
+] }
+console_error_panic_hook = "0.1"
+web-time = "1"

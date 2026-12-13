@@ -1,0 +1,27 @@
+{
+  "name": "@endure/immersive-map-core-web",
+  "version": "0.1.0",
+  "description": "Unified Rust map-render WebAssembly package (WebGPU with automatic WebGL2 fallback) and drop-in TypeScript adapter for Endure.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./map_web.js": "./dist/map_web.js",
+    "./map_web_bg.wasm": "./dist/map_web_bg.wasm"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "./build.sh",
+    "typecheck": "tsc --noEmit"
+  }
+}

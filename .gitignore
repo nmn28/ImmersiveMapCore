@@ -1,3 +1,6 @@
 /target
 /fixtures
 .DS_Store
+/crates/map-web/pkg
+/crates/map-web/dist
+/crates/map-web/node_modules

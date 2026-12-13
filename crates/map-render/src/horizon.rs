@@ -190,13 +190,13 @@ pub fn resolve(input: &HorizonInput) -> HorizonHaze {
     let atmosphere_fade = atmosphere_fade(input.transition, input.presentation, input.surface);
     let fog_fade = fog_fade(input.transition, input.presentation, input.surface);
     // Floored: a shell of nothing would put the feather and the rim at one angle.
-    let thickness = f64::from(atmosphere.thickness.value(input.zoom)).max(0.05);
-    let intensity = atmosphere.intensity.max(0.0);
+    let thickness = atmosphere.thickness.value_f64(input.zoom).max(0.05);
+    let intensity = atmosphere.intensity.value_f64(input.zoom).max(0.0);
     // A shell of `radii` planet radii subtends `radii * R / limbDistance` at the limb: zero on the plane.
     let halo_radians = |radii: f64| (radii * radius * thickness / edge.limb_distance).clamp(MINIMUM_RADIANS, MAXIMUM_HALO_RADIANS);
 
-    let plane_tint = if fog.is_enabled { fog.horizon_color } else { input.map_color };
-    let globe_tint = if is_on { atmosphere.color } else { input.map_color };
+    let plane_tint = if fog.is_enabled { fog.horizon_color.value_f64(input.zoom) } else { input.map_color };
+    let globe_tint = if is_on { atmosphere.color.value_f64(input.zoom) } else { input.map_color };
     // The halo's colour turns into the sky's at the line through the handover.
     let tint = [0, 1, 2].map(|i| globe_tint[i] + (plane_tint[i] - globe_tint[i]) * fog_fade);
 
@@ -228,7 +228,7 @@ pub fn resolve(input: &HorizonInput) -> HorizonHaze {
         edge,
         center: if curvature > 0.0 { [0.0, 0.0, -1.0 / curvature] } else { [0.0, 0.0, -1e6] },
         light,
-        sun_influence: if is_on { atmosphere.sun_influence.clamp(0.0, 1.0) * halo_share } else { 0.0 },
+        sun_influence: if is_on { atmosphere.sun_influence.value_f64(input.zoom).clamp(0.0, 1.0) * halo_share } else { 0.0 },
         sky_strength: if is_on { intensity * halo_share } else { 0.0 },
         tint,
         whiten_weight: if is_on { HALO_WHITEN_WEIGHT * atmosphere_fade } else { 0.0 },
@@ -241,7 +241,7 @@ pub fn resolve(input: &HorizonInput) -> HorizonHaze {
         ground_gain,
         cutoff_start_radians,
         cutoff_end_radians,
-        sky_color: fog.sky_color,
+        sky_color: fog.sky_color.value_f64(input.zoom),
         sky_opacity,
         sky_gradient_radians: SKY_GRADIENT_RADIANS,
         draws_sky: edge_within_reach && (draws_halo || sky_opacity > 0.0),
@@ -321,12 +321,11 @@ pub struct HorizonSubsystem {
     bind_group: wgpu::BindGroup,
     scene: SceneSettings,
     presentation: PresentationSettings,
-    map_color: [f64; 3],
     haze: Option<HorizonHaze>,
 }
 
 impl HorizonSubsystem {
-    pub fn new(device: &wgpu::Device, formats: FrameFormats, scene: &SceneSettings, presentation: PresentationSettings, map_color: [f64; 3]) -> HorizonSubsystem {
+    pub fn new(device: &wgpu::Device, formats: FrameFormats, scene: &SceneSettings, presentation: PresentationSettings) -> HorizonSubsystem {
         use wgpu::util::DeviceExt;
         let source = map_shaders::source("horizon/shaders/horizon.wgsl").expect("map-shaders has the horizon shader");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("horizon"), source: wgpu::ShaderSource::Wgsl(source.into()) });
@@ -373,13 +372,11 @@ impl HorizonSubsystem {
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("horizon band indices"), contents: &mesh_indices.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>(), usage: wgpu::BufferUsages::INDEX });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("horizon"), size: HORIZON_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("horizon"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
-        HorizonSubsystem { sky, ground, vertices, indices, index_count: mesh_indices.len() as u32, uniform, bind_group, scene: scene.clone(), presentation, map_color, haze: None }
+        HorizonSubsystem { sky, ground, vertices, indices, index_count: mesh_indices.len() as u32, uniform, bind_group, scene: scene.clone(), presentation, haze: None }
     }
 
-    /// New settings, and the style's map colour.
-    pub fn set_settings(&mut self, scene: &SceneSettings, map_color: [f64; 3]) {
+    pub fn set_settings(&mut self, scene: &SceneSettings) {
         self.scene = scene.clone();
-        self.map_color = map_color;
     }
 
     /// Where the globe hands its air over to the plane's.
@@ -408,7 +405,7 @@ impl RenderSubsystem for HorizonSubsystem {
         let haze = resolve(&HorizonInput {
             scene: &self.scene,
             presentation: &self.presentation,
-            map_color: self.map_color,
+            map_color: [0, 1, 2].map(|i| f64::from(context.base_colors.map[i])),
             transition: presentation.transition,
             zoom: presentation.camera_state.zoom,
             globe: presentation.globe,
@@ -532,6 +529,26 @@ mod tests {
         matrix::multiply(&matrix::perspective(RenderCamera::VERTICAL_FOV_RADIANS, 1.0, 0.01, 200.0), &matrix::look_at(eye, center, up))
     }
 
+    /// The air's colours and strengths are curves of the zoom, read by the
+    /// frame on either surface.
+    #[test]
+    fn the_air_follows_the_zoom() {
+        use map_style::support::{Curve, ZoomCurveInterpolation::Step};
+        let mut scene = crate::settings::day().scene;
+        scene.fog.horizon_color = Curve::new([(0.0, [1.0, 0.0, 0.0]), (3.0, [0.0, 0.0, 1.0])]).with_interpolation(Step);
+        scene.atmosphere.color = Curve::new([(0.0, [0.0; 3]), (4.0, [1.0; 3])]);
+        scene.atmosphere.intensity = Curve::new([(2.0, 0.0), (4.0, 1.0)]);
+        let presentation = crate::settings::day().presentation;
+        let eye = [0.0, 0.0, 4.0];
+        let view = looking_at(eye, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+        let at = |surface: SurfaceMode, transition: f64, zoom: f64| resolve(&HorizonInput { zoom, ..input(&scene, &presentation, surface, transition, eye, view) });
+        assert_eq!(at(SurfaceMode::Flat, 1.0, 2.9).tint, [1.0, 0.0, 0.0]);
+        assert_eq!(at(SurfaceMode::Flat, 1.0, 3.0).tint, [0.0, 0.0, 1.0]);
+        assert_eq!(at(SurfaceMode::Spherical, 0.0, 2.0).tint, [0.5; 3]);
+        assert_eq!(at(SurfaceMode::Spherical, 0.0, 2.0).sky_strength, 0.0);
+        assert_eq!(at(SurfaceMode::Spherical, 0.0, 3.0).sky_strength, 0.5);
+    }
+
     #[test]
     fn the_globe_wears_the_atmosphere_and_the_plane_the_sky() {
         let scene = crate::settings::day().scene;
@@ -541,14 +558,14 @@ mod tests {
         let globe = resolve(&input(&scene, &presentation, SurfaceMode::Spherical, 0.0, eye, looking_at(eye, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])));
         assert!(globe.draws_sky && globe.draws_ground);
         assert_eq!(globe.sky_opacity, 0.0);
-        assert_eq!(globe.tint, scene.atmosphere.color);
+        assert_eq!(globe.tint, scene.atmosphere.color.value_f64(3.0));
         assert!(globe.sky_strength > 0.0 && globe.feather_strength > 0.0);
         // A tilted plane: the line in view, the sky opaque above it in the horizon's colour, no halo.
         let eye = [0.0, 0.0, 0.1];
         let plane = resolve(&input(&scene, &presentation, SurfaceMode::Flat, 1.0, eye, looking_at(eye, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])));
         assert!(plane.draws_sky && !plane.draws_ground);
         assert_eq!(plane.sky_opacity, 1.0);
-        assert_eq!(plane.tint, scene.fog.horizon_color);
+        assert_eq!(plane.tint, scene.fog.horizon_color.value_f64(3.0));
         assert_eq!((plane.sky_strength, plane.feather_strength), (0.0, 0.0));
         // Straight down on the plane the line is far out of view: nothing.
         let eye = [0.0, 0.0, 0.1];

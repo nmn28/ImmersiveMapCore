@@ -37,6 +37,8 @@ pub const FLAG_EVENT: u32 = 2;
 pub mod math {
     use std::sync::OnceLock;
 
+    use map_geo::ease::smoothstep;
+
     /// The transcendental functions. In Wasm with the `js-math` feature
     /// they are the JS engine's own (`Math`), so the layout matches a
     /// TypeScript solver bit for bit in every browser (engines differ in
@@ -126,11 +128,6 @@ pub mod math {
         value.max(low).min(high)
     }
 
-    pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-        let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
-
     /// Fraction of the path toward the target per frame, normalized to the frame duration.
     pub fn smoothing_factor(smoothing: f64, delta_seconds: f64) -> f64 {
         let clamped = clamp(smoothing, 0.0, 1.0);
@@ -213,6 +210,7 @@ pub mod math {
     }
 }
 
+use map_geo::ease::smooth;
 use math::*;
 
 /// The length of a vector, as `simd_length`: the square root of the dot product.
@@ -1285,7 +1283,7 @@ impl PinCollisionSolver {
             if state.cluster_blend > 0.0 {
                 match state.last_cluster_key.and_then(center_of) {
                     Some((cx, cy)) => {
-                        let ease = smoothstep(0.0, 1.0, state.cluster_blend);
+                        let ease = smooth(state.cluster_blend);
                         x += (cx - x) * ease;
                         y += (cy - y) * ease;
                         alpha_factor = 1.0 - state.cluster_blend;
@@ -1543,7 +1541,7 @@ impl PinCollisionSolver {
         if !(state.cluster_blend < 0.999) {
             return active;
         }
-        let ease = smoothstep(0.0, 1.0, state.cluster_blend);
+        let ease = smooth(state.cluster_blend);
         let base_x = self.input.px[index] + state.offset_x;
         let base_y = self.input.py[index] + state.offset_y;
         let alpha = self.input.alpha[index] * (1.0 - state.cluster_blend);

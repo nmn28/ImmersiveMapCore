@@ -13,7 +13,8 @@
 // - A union of the engine (`kind`) is a message holding the oneof `kind`
 //   (option `union`): one variant, written whole.
 // - A list is a message of `items`, a curve or a map one of stops or
-//   entries.
+//   entries. A curve also says how it runs between its stops
+//   (`CurveInterpolation`).
 // - A field's name is the engine's in snake case; `json_name` (or the
 //   oneof's `key`) gives the engine's where lower camel case does not.
 // - A number's `range`, where it has one, is checked when a file is read.
@@ -400,43 +401,27 @@ message ProtomapsBasemapMapStyle {
 // })));
 // ```
 //
-// Colours are RGBA in 0...1. They are the style's palette, which the frame
-// reads, so a recolour draws from the prepared tiles already made, the
-// night over the day included. Only a colour that turns opaque or
-// translucent prepares the tiles again. The rest of the theme (the sizes,
+// Colours are RGBA in 0...1, each a curve of the camera zoom (`RgbaCurve`,
+// `RgbCurve`): one colour at every zoom, or stops the colour runs between.
+// A colour follows the zoom alone and knows nothing of the globe, so a look
+// that parts the planet from the map in it (the night's) puts its stops
+// where its own `PresentationSettings` unroll the globe. They are the
+// style's palette, which the frame reads, so a recolour draws from the
+// prepared tiles already made, the night over the day included. Only a
+// colour that turns opaque or translucent prepares the tiles again, and a
+// colour translucent at one of its stops is translucent. The rest of the theme (the sizes,
 // the zooms, which labels show) is part of the prepared tiles' identity,
 // and a change rebakes them by itself, but the values drawn at frame time
 // (the hillshade, the terrain occlusion, the labels' opacity and the
 // trees' palette), which are baked into nothing.
 message ProtomapsBasemapTheme {
   optional LabelStyles labels = 1;
-  // The labels the globe wears, null for `labels`: the fill and the halo of
-  // a name on the globe's view, the unroll into the plane included, come
-  // from here and the plane's from `labels`, handed over with the globe's
-  // air at the end of the unroll. The size, the weight, the halo's width and
-  // the opacity are always those of `labels`. The night palette sets the
-  // day's here, with `globeLayers`. Colours of the palette, read by the
-  // frame: a change re-parses nothing.
-  oneof globe_labels {
-    option (nullable) = true;
-    google.protobuf.NullValue globe_labels_null = 2;
-    LabelStyles globe_labels_value = 3 [(apply) = APPLY_FRAME];
-  }
+  // globe_labels: the colours of `labels` are curves of the zoom.
+  reserved 2, 3;
   optional LabelVisibility label_visibility = 4;
   optional LayerStyles layers = 5 [(apply) = APPLY_FRAME];
-  // The palette the globe wears, null for `layers`: the ground of the
-  // globe's view, the unroll into the plane included, takes its colours
-  // from here and the plane from `layers`, handed over with the globe's air
-  // at the end of the unroll. The night palette sets the day's here, so the
-  // planet keeps its daylight and its sun while the map in it is dark. The
-  // caps past the poles follow it. Colours of the palette, read by the
-  // frame: a change re-parses nothing, but a colour that turns opaque or
-  // translucent.
-  oneof globe_layers {
-    option (nullable) = true;
-    google.protobuf.NullValue globe_layers_null = 6;
-    LayerStyles globe_layers_value = 7 [(apply) = APPLY_FRAME];
-  }
+  // globe_layers: the colours of `layers` are curves of the zoom.
+  reserved 6, 7;
   optional FeatureStyles features = 8;
   optional RoadMetrics road_metrics = 9;
   optional RouteShields route_shields = 10;
@@ -473,12 +458,12 @@ message LabelStyles {
   // The fill of a house number: `poi`'s appearance otherwise, two points
   // smaller and thin, in this grey, so a number reads as a detail of the
   // street and not as a place.
-  optional Rgb address_fill_color = 10 [(apply) = APPLY_FRAME];
+  optional RgbCurve address_fill_color = 10 [(apply) = APPLY_FRAME];
 }
 
 message LabelAppearance {
-  optional Rgb fill_color = 1 [(apply) = APPLY_FRAME];
-  optional Rgb stroke_color = 2 [(apply) = APPLY_FRAME];
+  optional RgbCurve fill_color = 1 [(apply) = APPLY_FRAME];
+  optional RgbCurve stroke_color = 2 [(apply) = APPLY_FRAME];
   // Halo width as a fraction of the em, so it tracks the text size.
   optional double halo_em = 3 [(range) = { min: 0 }];
   // Em size in layout points (CSS pixels), not device pixels: the engine
@@ -508,29 +493,29 @@ message LabelAppearance {
 // basemap's POI kinds.
 message PoiCategoryColors {
   // Restaurants and fast food.
-  optional Rgb food = 1;
+  optional RgbCurve food = 1;
   // Cafés and bakeries.
-  optional Rgb coffee = 2;
+  optional RgbCurve coffee = 2;
   // Bars, pubs and clubs.
-  optional Rgb bar = 3;
+  optional RgbCurve bar = 3;
   // Shops and markets.
-  optional Rgb shop = 4;
+  optional RgbCurve shop = 4;
   // Hotels and hostels.
-  optional Rgb hotel = 5;
+  optional RgbCurve hotel = 5;
   // Hospitals, pharmacies and clinics.
-  optional Rgb health = 6;
+  optional RgbCurve health = 6;
   // Schools, universities and libraries.
-  optional Rgb education = 7;
+  optional RgbCurve education = 7;
   // Museums, theatres and attractions.
-  optional Rgb culture = 8;
+  optional RgbCurve culture = 8;
   // Parks, gardens and sports grounds.
-  optional Rgb leisure = 9;
+  optional RgbCurve leisure = 9;
   // Stations, stops, fuel and parking.
-  optional Rgb transport = 10;
+  optional RgbCurve transport = 10;
   // Offices and public services.
-  optional Rgb civic = 11;
+  optional RgbCurve civic = 11;
   // Places of worship.
-  optional Rgb worship = 12;
+  optional RgbCurve worship = 12;
 }
 
 // Zoom thresholds that decide whether a label class is drawn at all (as
@@ -619,20 +604,20 @@ message PoiCategoryZooms {
 }
 
 message LayerStyles {
-  optional Rgba land = 1;
-  optional Rgba water = 2;
-  optional Rgba wood = 3;
-  optional Rgba grass = 4;
-  optional Rgba farmland = 5;
-  optional Rgba ice = 6;
-  optional Rgba sand = 7;
-  optional Rgba wetland = 8;
+  optional RgbaCurve land = 1;
+  optional RgbaCurve water = 2;
+  optional RgbaCurve wood = 3;
+  optional RgbaCurve grass = 4;
+  optional RgbaCurve farmland = 5;
+  optional RgbaCurve ice = 6;
+  optional RgbaCurve sand = 7;
+  optional RgbaCurve wetland = 8;
   // park: no engine drew by it, a park is painted as grass.
   reserved 9;
-  optional Rgba residential = 10;
-  optional Rgba industrial = 11;
-  optional Rgba boundary = 12;
-  optional Rgba aeroway = 13;
+  optional RgbaCurve residential = 10;
+  optional RgbaCurve industrial = 11;
+  optional RgbaCurve boundary = 12;
+  optional RgbaCurve aeroway = 13;
   optional RoadLayerStyles roads = 14;
   // The biomes of the globe's overview, over the land of the overview zooms in place of the land cover (`BiomeStyles`).
   optional BiomeStyles biomes = 15;
@@ -642,23 +627,29 @@ message LayerStyles {
   optional TreeStyles trees = 17;
 }
 
-// One colour per road class, plus the rail, the casing and the paint on the asphalt.
+// One colour per road class, plus the rail, the casing and the paint on the
+// asphalt. The classes of a country view (motorway to tertiary) run in steps
+// in the day's file: up to zoom 7 the yellow of the overview's network
+// (`OverviewRoadStyles`) under a veil, from it their asphalt, opaque. An
+// opaque road is shaded once a pixel, so a veil belongs below zoom 8, where
+// the roads are strokes over the painted ground: from there on only the
+// stops still in reach say whether a road is opaque.
 message RoadLayerStyles {
-  optional Rgba motorway = 1;
-  optional Rgba trunk = 2;
-  optional Rgba primary = 3;
-  optional Rgba secondary = 4;
-  optional Rgba tertiary = 5;
-  optional Rgba minor = 6;
-  optional Rgba service = 7;
-  optional Rgba path = 8;
-  optional Rgba rail = 9;
+  optional RgbaCurve motorway = 1;
+  optional RgbaCurve trunk = 2;
+  optional RgbaCurve primary = 3;
+  optional RgbaCurve secondary = 4;
+  optional RgbaCurve tertiary = 5;
+  optional RgbaCurve minor = 6;
+  optional RgbaCurve service = 7;
+  optional RgbaCurve path = 8;
+  optional RgbaCurve rail = 9;
   // casing: no engine drew by it, a casing is a tone of its road's fill.
   reserved 10;
   // The paint on the asphalt: the arrows of a one-way street. Fully opaque,
   // since two overlapping quads of a translucent colour composite twice and
   // stamp a denser patch.
-  optional Rgba marking = 11;
+  optional RgbaCurve marking = 11;
 }
 
 // The biomes of the globe's overview: the colour of each of the fourteen
@@ -674,37 +665,37 @@ message RoadLayerStyles {
 // tiles, so a change of a zoom re-parses them.
 message BiomeStyles {
   // `tropical_moist_forest`: the Amazon, the Congo, Southeast Asia.
-  optional Rgba tropical_moist_forest = 1;
+  optional RgbaCurve tropical_moist_forest = 1;
   // `tropical_dry_forest`: the deciduous forests of India, Mexico, the Chaco.
-  optional Rgba tropical_dry_forest = 2;
+  optional RgbaCurve tropical_dry_forest = 2;
   // `tropical_conifer_forest`: the pine forests of Mexico and the Caribbean.
-  optional Rgba tropical_conifer_forest = 3;
+  optional RgbaCurve tropical_conifer_forest = 3;
   // `temperate_broadleaf_forest`: Europe, the eastern United States, East Asia.
-  optional Rgba temperate_broadleaf_forest = 4;
+  optional RgbaCurve temperate_broadleaf_forest = 4;
   // `temperate_conifer_forest`: the Rockies, the Cascades, the Alps, Siberia's south.
-  optional Rgba temperate_conifer_forest = 5;
+  optional RgbaCurve temperate_conifer_forest = 5;
   // `boreal_forest`: the taiga of Canada, Scandinavia and Siberia.
-  optional Rgba boreal_forest = 6;
+  optional RgbaCurve boreal_forest = 6;
   // `tropical_grassland`: the savannas of Africa, the Cerrado, northern Australia.
-  optional Rgba tropical_grassland = 7;
+  optional RgbaCurve tropical_grassland = 7;
   // `temperate_grassland`: the prairies, the pampas, the steppes.
-  optional Rgba temperate_grassland = 8;
+  optional RgbaCurve temperate_grassland = 8;
   // `flooded_grassland`: the Pantanal, the Sudd, the Okavango.
-  optional Rgba flooded_grassland = 9;
+  optional RgbaCurve flooded_grassland = 9;
   // `montane_grassland`: the Tibetan plateau, the Andean puna, the Ethiopian highlands.
-  optional Rgba montane_grassland = 10;
+  optional RgbaCurve montane_grassland = 10;
   // `tundra`: the Arctic coasts, the Antarctic shore, the high north.
-  optional Rgba tundra = 11;
+  optional RgbaCurve tundra = 11;
   // `mediterranean_scrub`: the Mediterranean, California, the Cape, southwest Australia.
-  optional Rgba mediterranean_scrub = 12;
+  optional RgbaCurve mediterranean_scrub = 12;
   // `desert`: the Sahara, Arabia, Central Asia, the Australian outback.
-  optional Rgba desert = 13;
+  optional RgbaCurve desert = 13;
   // `mangrove`: the tropical tidal forests.
-  optional Rgba mangrove = 14;
+  optional RgbaCurve mangrove = 14;
   // The forests of the tiles' own land cover and land use drawn over the
   // biomes, from `coverMinimumTileZoom`: a step darker than the forest
   // biomes, so a wood reads on them.
-  optional Rgba forest_cover = 15;
+  optional RgbaCurve forest_cover = 15;
   // The fields drawn over the biomes: the hue of the temperate forest biomes
   // they mostly lie on, a shade lighter (the same hue and chroma, the
   // lightness up by a twentieth), so a plain reads as open land on a wooded
@@ -712,10 +703,10 @@ message BiomeStyles {
   // woods on both. Not a wheat, which stood in one row with the deserts and
   // made France read as the Sahara, and not a yellower green, which cut the
   // fields out of the map instead of laying them on it.
-  optional Rgba farmland_cover = 16;
+  optional RgbaCurve farmland_cover = 16;
   // The bare ground (the basemap's `barren`, the sand and the rock of the
   // land use) drawn over the biomes: the sand.
-  optional Rgba barren_cover = 17;
+  optional RgbaCurve barren_cover = 17;
   // The deepest tile zoom the biomes draw at, 7 in the day's file, the last zoom
   // the basemap ships its land cover for. Through it the biomes paint the
   // land in place of the tiles' own land cover and land use, which draw over
@@ -750,16 +741,15 @@ message BiomeStyles {
 // zoom 6. The network is one continuous line per road, ranked 3
 // (continental) to 7 (regional), and draws through `maximumTileZoom`, where
 // the basemap's trunks take over. The roads of the map's own tiles are
-// hidden through that zoom. The same tones are what the basemap's own
-// overview strokes wear on the globe past the network's zoom, through the
-// unroll into the plane, where the asphalt arrives. The tones are the
-// palette's, read by the frame, and the zooms and ranks are baked into the
+// hidden through that zoom. Past it the basemap's own roads keep these tones
+// as long as the stops of their colours (`RoadLayerStyles`) say so. The tones
+// are the palette's, read by the frame, and the zooms and ranks are baked into the
 // prepared tiles, so a change of one of them re-parses them.
 message OverviewRoadStyles {
   // The main roads, rank up to `majorMaximumRank`: the yellow of an atlas's highways over the painted land.
-  optional Rgba major = 1;
+  optional RgbaCurve major = 1;
   // The rest of the network, thinner and paler.
-  optional Rgba minor = 2;
+  optional RgbaCurve minor = 2;
   optional double major_width_points = 3 [(apply) = APPLY_TILES, (range) = { min: 0 }];
   optional double minor_width_points = 4 [(apply) = APPLY_TILES, (range) = { min: 0 }];
   // The last rank that draws as a main road, 4 in the day's file: the continental routes and the first regional ones.
@@ -844,14 +834,14 @@ message TreePointStyle {
 // The tree palettes.
 message ImmersiveMapTreePalette {
   // The crown's top, in the light.
-  optional Rgb crown_color = 1;
+  optional RgbCurve crown_color = 1;
   // The crown's underside, in its own shade.
-  optional Rgb crown_shade_color = 2;
-  optional Rgb trunk_color = 3;
+  optional RgbCurve crown_shade_color = 2;
+  optional RgbCurve trunk_color = 3;
 }
 
 message FeatureStyles {
-  optional Rgba building_fill_color = 1 [(apply) = APPLY_FRAME];
+  optional RgbaCurve building_fill_color = 1 [(apply) = APPLY_FRAME];
   // Whether buildings rise out of their footprints on the flat map. Off,
   // every footprint stays a flat fill in the building colour, the way
   // buildings draw on the globe. Baked into the prepared tiles, so a change
@@ -896,16 +886,8 @@ message RoadMetrics {
   // stay the picture over a country view, and the roads blend until
   // `symbolZoom`.
   optional double overview_opacity = 5 [(range) = { min: 0, max: 1 }];
-  // The opacity of the overview stroke on the globe, `0...1`: a veil the
-  // globe's view lays over the roads, so the painted ground stays the
-  // picture of a continent and the roads a net over it. 0.6 in the day's file. One
-  // is the same stroke as on the plane. It holds through the globe's view
-  // and its unroll into the plane, is handed over with the globe's air at
-  // the end of the unroll (`PresentationSettings.airHandoverStart` to
-  // `airHandoverEnd`), and the plane never has it, whatever
-  // `overviewOpacity` says there. The engine blends each stroke once on the
-  // globe, so the veil never darkens where two strokes cross.
-  optional double globe_opacity = 6 [(range) = { min: 0, max: 1 }];
+  // globe_opacity: a road's veil is the alpha of its colour's stops.
+  reserved 6;
   // The camera zoom from which a road's width is fixed on the ground
   // instead of on screen. Up to it a road is a symbol of
   // `symbolWidthPoints`. Past it the road keeps the ground width the symbol
@@ -989,9 +971,9 @@ message RouteShieldRule {
 // What a route's number is drawn on.
 message RouteShieldAppearance {
   optional RouteShieldShape shape = 1;
-  optional Rgb fill_color = 2 [(apply) = APPLY_FRAME];
-  optional Rgb text_color = 3 [(apply) = APPLY_FRAME];
-  optional Rgb border_color = 4 [(apply) = APPLY_FRAME];
+  optional RgbCurve fill_color = 2 [(apply) = APPLY_FRAME];
+  optional RgbCurve text_color = 3 [(apply) = APPLY_FRAME];
+  optional RgbCurve border_color = 4 [(apply) = APPLY_FRAME];
   // The width of the border inside the outline, as a fraction of the em. Zero draws none.
   optional double border_em = 5 [(range) = { min: 0 }];
   // The corner radius of a `rectangle` (and of an `escutcheon`'s top corners), as a fraction of the em.
@@ -1004,7 +986,7 @@ message RouteShieldAppearance {
   oneof header_color {
     option (nullable) = true;
     google.protobuf.NullValue header_color_null = 8;
-    Rgb header_color_value = 9 [(apply) = APPLY_FRAME];
+    RgbCurve header_color_value = 9 [(apply) = APPLY_FRAME];
   }
   // The band's height as a fraction of the sign's.
   optional double header_fraction = 10;
@@ -1028,17 +1010,17 @@ message ImmersiveMapHillshade {
   // How strongly the slopes are shaded: 0 draws none, 1 takes a slope that
   // faces the light square on, or turns away from it entirely, all the way
   // to its colour. 0.76 in the day's file.
-  optional double intensity = 1;
+  optional ZoomCurve intensity = 1;
   // The colour a slope turned away from the light is drawn toward, RGBA in 0...1. The alpha caps how far, 0.34 in the day's file.
-  optional Rgba shadow_color = 2;
+  optional RgbaCurve shadow_color = 2;
   // The colour a slope turned toward the light is drawn toward, RGBA in
   // 0...1. The alpha caps how far, 0.18 in the day's file: the light side of a
   // mountain keeps the map's colour, the shade side carries the form.
-  optional Rgba highlight_color = 3;
+  optional RgbaCurve highlight_color = 3;
   // Where the shading starts to fade, in metres from the eye, by the camera
   // zoom (read at the zoom the relief stands by): 60 km at zoom 10, 4 km at
   // 14 and 250 m at 18 in the day's file, halving with every zoom between the stops
-  // as the map's scale does (the curve runs geometrically), which keeps the
+  // as the map's scale does (the curve is `geometric`), which keeps the
   // fade at about the same place on screen. The shading is for the ground
   // near the camera. Far off, a pixel spans many of the terrain's heights
   // and the slopes it falls on change from frame to frame, so the shading
@@ -1070,7 +1052,7 @@ message ImmersiveMapTerrainOcclusion {
   // How dark a point the terrain hides the sky from entirely is drawn, 0 to
   // 1: 0 draws nothing, 1 draws it black. 0.6 in the day's file: a deep valley reads
   // clearly darker, the colours of the map still show.
-  optional double strength = 2;
+  optional ZoomCurve strength = 2;
   // How far out the terrain is looked at for what hides the sky, in metres
   // on the ground. 3000 in the day's file: a valley between ridges a few kilometres
   // apart is read whole, a hill reads against its own surroundings. Farther
@@ -1681,7 +1663,7 @@ message SceneSettings {
 
 message SpaceSettings {
   // The colour of space behind the globe and the stars, RGBA in 0...1.
-  optional Rgba clear_color = 1;
+  optional RgbaCurve clear_color = 1;
   // Leaves everything outside the globe unpainted, so whatever the page puts
   // behind the map shows through: the frame is cleared to a fully
   // transparent pixel and the starfield layer (space background, stars and
@@ -1821,14 +1803,14 @@ message ShadowSettings {
   // `mapResolution`, the coverages and `maxCasterHeightMeters` decide between
   // them. Raising softness far also softens the contact where a building
   // meets the ground, which is what makes it read as standing on it.
-  optional double softness = 8;
+  optional ZoomCurve softness = 8;
   // The cast of the shadowed light, as an RGB multiplier applied on top of
   // `strength` where a surface is fully in shadow: white keeps the neutral
   // darkening, and the day's cool tint gives shadows the bluish cast of
   // light arriving only from the sky, which is what keeps a shadowed street
   // reading as daylight rather than as a grey stain. Components run `0...1`.
   // A partially shadowed fragment takes on the tint in proportion.
-  optional Rgb tint = 9;
+  optional RgbCurve tint = 9;
 }
 
 // The globe's atmosphere: a halo of scattered light around the planet's
@@ -1842,11 +1824,11 @@ message ShadowSettings {
 message AtmosphereSettings {
   optional bool is_enabled = 1;
   // The color of the scattered light, RGB in `0...1`. The very edge of the halo whitens toward the limb on its own.
-  optional Rgb color = 2;
+  optional RgbCurve color = 2;
   // Brightness multiplier of the halo and of the surface glow. Expected
   // range: `0...2`. 1 is the designed look, 0 leaves the sphere bare while
   // keeping the layer on. 1.2 in the day's file.
-  optional double intensity = 3;
+  optional ZoomCurve intensity = 3;
   // Width multiplier of the halo, relative to the globe radius, by the
   // camera zoom: 1 is the full shell, 0.25 a thin bright ring hugging the
   // limb, 3 three times the full shell. The halo scales with the globe on
@@ -1861,7 +1843,7 @@ message AtmosphereSettings {
   // halo is full where the limb faces the light and dims to a residual glow
   // opposite it. At 0 it is the same brightness all the way around. 0.69 in the day's
   // file.
-  optional double sun_influence = 5 [(range) = { min: 0, max: 1 }];
+  optional ZoomCurve sun_influence = 5 [(range) = { min: 0, max: 1 }];
 }
 
 // The sun on the globe: the planet's surface shaded by the sphere's normal
@@ -1895,9 +1877,9 @@ message GlobeLightSettings {
   // `-terminatorSoftness...terminatorSoftness` of it. 0.25 in the day's file, the
   // halo's own dusk. Smaller is a sharper line, 1 a dusk over the whole lit
   // half.
-  optional double terminator_softness = 5 [(range) = { min: 0, max: 1 }];
+  optional ZoomCurve terminator_softness = 5 [(range) = { min: 0, max: 1 }];
   // The colour the night side is drawn toward, RGB in `0...1`: a deep blue in the day's file, the planet's night under a blue sky.
-  optional Rgb night_color = 6;
+  optional RgbCurve night_color = 6;
 }
 
 // The sky of the flat presentation: above the horizon line the sky, a short
@@ -1912,12 +1894,12 @@ message GlobeLightSettings {
 message FogSettings {
   optional bool is_enabled = 1;
   // The sky's colour away from the horizon, RGB in `0...1`.
-  optional Rgb sky_color = 2;
+  optional RgbCurve sky_color = 2;
   // The colour at the horizon: the glow the sky brightens into over its last
   // degrees coming down and, unless it states its own, the ground fog, so
   // the two meet at the line in one colour. White in the day's file, the way a hazy
   // day's sky whitens toward the ground.
-  optional Rgb horizon_color = 3;
+  optional RgbCurve horizon_color = 3;
 }
 
 // The fog that lies on the ground of the flat map and thins upward:
@@ -1935,7 +1917,7 @@ message FogSettings {
 // high at every zoom, and a fog that begins 400 m from the camera begins
 // there however close the camera is.
 //
-// Every value but the colour follows the camera zoom, so the fog changes as
+// Every value follows the camera zoom, so the fog changes as
 // the camera zooms rather than at a step. The lengths and the density run
 // between their stops geometrically, the same ratio for every step of zoom,
 // the way the map's own scale changes, so two stops a few zooms apart follow
@@ -1988,7 +1970,7 @@ message GroundFogSettings {
   oneof color {
     option (nullable) = true;
     google.protobuf.NullValue color_null = 6;
-    Rgb color_value = 7;
+    RgbCurve color_value = 7;
   }
   // The most the fog veils anything, `0...1`: under 1 the farthest ground
   // still shows through, and at 0 there is no fog. The value to bring the fog

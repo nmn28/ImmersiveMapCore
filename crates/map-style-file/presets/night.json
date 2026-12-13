@@ -72,16 +72,30 @@
     "theme": {
       "labels": {
         "city": {
-          "fillColor": [
-            0.84,
-            0.86,
-            0.92
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.2,
+              0.2,
+              0.22
+            ],
+            "6.9": [
+              0.84,
+              0.86,
+              0.92
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.153,
           "sizePoints": 15,
           "weight": "bold",
@@ -92,16 +106,30 @@
           "haloSoftness": 0.5
         },
         "town": {
-          "fillColor": [
-            0.74,
-            0.77,
-            0.84
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.3,
+              0.3,
+              0.32
+            ],
+            "6.9": [
+              0.74,
+              0.77,
+              0.84
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.173,
           "sizePoints": 11,
           "weight": "thin",
@@ -112,16 +140,30 @@
           "haloSoftness": 0.5
         },
         "district": {
-          "fillColor": [
-            0.6,
-            0.63,
-            0.71
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.45,
+              0.45,
+              0.46
+            ],
+            "6.9": [
+              0.6,
+              0.63,
+              0.71
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.1,
           "sizePoints": 10,
           "weight": "thin",
@@ -132,16 +174,30 @@
           "haloSoftness": 0.5
         },
         "country": {
-          "fillColor": [
-            0.66,
-            0.68,
-            0.78
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.38,
+              0.37,
+              0.44
+            ],
+            "6.9": [
+              0.66,
+              0.68,
+              0.78
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.1,
           "sizePoints": 17,
           "weight": "thin",
@@ -152,16 +208,30 @@
           "haloSoftness": 0.5
         },
         "region": {
-          "fillColor": [
-            0.6,
-            0.62,
-            0.72
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.46,
+              0.45,
+              0.51
+            ],
+            "6.9": [
+              0.6,
+              0.62,
+              0.72
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.1,
           "sizePoints": 15,
           "weight": "thin",
@@ -172,16 +242,30 @@
           "haloSoftness": 0.5
         },
         "poi": {
-          "fillColor": [
-            0.62,
-            0.65,
-            0.73
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.4,
+              0.42,
+              0.4
+            ],
+            "6.9": [
+              0.62,
+              0.65,
+              0.73
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.225,
           "sizePoints": 8,
           "weight": "thin",
@@ -192,16 +276,30 @@
           "haloSoftness": 0.5
         },
         "water": {
-          "fillColor": [
-            0.42,
-            0.58,
-            0.84
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.29,
+              0.49,
+              0.71
+            ],
+            "6.9": [
+              0.42,
+              0.58,
+              0.84
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0,
           "sizePoints": 9.5,
           "weight": "thin",
@@ -212,16 +310,30 @@
           "haloSoftness": 0
         },
         "road": {
-          "fillColor": [
-            0.6,
-            0.62,
-            0.68
-          ],
-          "strokeColor": [
-            0.02,
-            0.03,
-            0.06
-          ],
+          "fillColor": {
+            "6.7": [
+              0.45,
+              0.45,
+              0.46
+            ],
+            "6.9": [
+              0.6,
+              0.62,
+              0.68
+            ]
+          },
+          "strokeColor": {
+            "6.7": [
+              1,
+              1,
+              1
+            ],
+            "6.9": [
+              0.02,
+              0.03,
+              0.06
+            ]
+          },
           "haloEm": 0.1,
           "sizePoints": 11,
           "weight": "thin",
@@ -299,235 +411,6 @@
           0.47
         ]
       },
-      "globeLabels": {
-        "city": {
-          "fillColor": [
-            0.2,
-            0.2,
-            0.22
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.153,
-          "sizePoints": 15,
-          "weight": "bold",
-          "uppercased": false,
-          "emboldenPoints": 0.375,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0.5
-        },
-        "town": {
-          "fillColor": [
-            0.3,
-            0.3,
-            0.32
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.173,
-          "sizePoints": 11,
-          "weight": "thin",
-          "uppercased": false,
-          "emboldenPoints": 0.375,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0.5
-        },
-        "district": {
-          "fillColor": [
-            0.45,
-            0.45,
-            0.46
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.1,
-          "sizePoints": 10,
-          "weight": "thin",
-          "uppercased": true,
-          "emboldenPoints": 0.2,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0.5
-        },
-        "country": {
-          "fillColor": [
-            0.38,
-            0.37,
-            0.44
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.1,
-          "sizePoints": 17,
-          "weight": "thin",
-          "uppercased": true,
-          "emboldenPoints": 0.3,
-          "letterSpacingEm": 0.12,
-          "opacity": 0.65,
-          "haloSoftness": 0.5
-        },
-        "region": {
-          "fillColor": [
-            0.46,
-            0.45,
-            0.51
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.1,
-          "sizePoints": 15,
-          "weight": "thin",
-          "uppercased": true,
-          "emboldenPoints": 0.3,
-          "letterSpacingEm": 0.1,
-          "opacity": 0.7,
-          "haloSoftness": 0.5
-        },
-        "poi": {
-          "fillColor": [
-            0.4,
-            0.42,
-            0.4
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.225,
-          "sizePoints": 8,
-          "weight": "thin",
-          "uppercased": false,
-          "emboldenPoints": 0.375,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0.5
-        },
-        "water": {
-          "fillColor": [
-            0.29,
-            0.49,
-            0.71
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0,
-          "sizePoints": 9.5,
-          "weight": "thin",
-          "uppercased": false,
-          "emboldenPoints": 0.375,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0
-        },
-        "road": {
-          "fillColor": [
-            0.45,
-            0.45,
-            0.46
-          ],
-          "strokeColor": [
-            1,
-            1,
-            1
-          ],
-          "haloEm": 0.1,
-          "sizePoints": 11,
-          "weight": "thin",
-          "uppercased": true,
-          "emboldenPoints": 0.2,
-          "letterSpacingEm": 0,
-          "opacity": 0.8,
-          "haloSoftness": 0.5
-        },
-        "poiCategories": {
-          "food": [
-            0.85,
-            0.4,
-            0.12
-          ],
-          "coffee": [
-            0.58,
-            0.37,
-            0.18
-          ],
-          "bar": [
-            0.62,
-            0.16,
-            0.34
-          ],
-          "shop": [
-            0.16,
-            0.44,
-            0.78
-          ],
-          "hotel": [
-            0.66,
-            0.26,
-            0.6
-          ],
-          "health": [
-            0.82,
-            0.22,
-            0.26
-          ],
-          "education": [
-            0.22,
-            0.46,
-            0.52
-          ],
-          "culture": [
-            0.46,
-            0.3,
-            0.66
-          ],
-          "leisure": [
-            0.22,
-            0.54,
-            0.3
-          ],
-          "transport": [
-            0.32,
-            0.42,
-            0.55
-          ],
-          "civic": [
-            0.4,
-            0.44,
-            0.52
-          ],
-          "worship": [
-            0.55,
-            0.45,
-            0.22
-          ]
-        },
-        "addressFillColor": [
-          0.45,
-          0.45,
-          0.47
-        ]
-      },
       "labelVisibility": {
         "poiRequiresIcon": false,
         "poiIconlessMinimumZoom": 17,
@@ -547,109 +430,250 @@
         "localDetailInLookAtTileOnly": true
       },
       "layers": {
-        "land": [
-          0.09,
-          0.1,
-          0.13,
-          1
-        ],
-        "water": [
-          0.04,
-          0.09,
-          0.2,
-          1
-        ],
-        "wood": [
-          0.06,
-          0.14,
-          0.11,
-          1
-        ],
-        "grass": [
-          0.08,
-          0.16,
-          0.12,
-          1
-        ],
-        "farmland": [
-          0.1,
-          0.14,
-          0.1,
-          1
-        ],
-        "ice": [
-          0.3,
-          0.32,
-          0.36,
-          1
-        ],
-        "sand": [
-          0.16,
-          0.15,
-          0.13,
-          1
-        ],
-        "wetland": [
-          0.07,
-          0.14,
-          0.13,
-          1
-        ],
-        "residential": [
-          0.12,
-          0.12,
-          0.15,
-          1
-        ],
-        "industrial": [
-          0.14,
-          0.13,
-          0.15,
-          1
-        ],
-        "boundary": [
-          0.58,
-          0.36,
-          0.78,
-          0.9
-        ],
-        "aeroway": [
-          0.16,
-          0.16,
-          0.19,
-          1
-        ],
+        "land": {
+          "6.7": [
+            0.973,
+            0.965,
+            0.941,
+            1
+          ],
+          "6.9": [
+            0.09,
+            0.1,
+            0.13,
+            1
+          ]
+        },
+        "water": {
+          "6.7": [
+            0.647,
+            0.812,
+            0.945,
+            1
+          ],
+          "6.9": [
+            0.04,
+            0.09,
+            0.2,
+            1
+          ]
+        },
+        "wood": {
+          "6.7": [
+            0.667,
+            0.835,
+            0.576,
+            1
+          ],
+          "6.9": [
+            0.06,
+            0.14,
+            0.11,
+            1
+          ]
+        },
+        "grass": {
+          "6.7": [
+            0.757,
+            0.886,
+            0.643,
+            1
+          ],
+          "6.9": [
+            0.08,
+            0.16,
+            0.12,
+            1
+          ]
+        },
+        "farmland": {
+          "6.7": [
+            0.914,
+            0.922,
+            0.792,
+            1
+          ],
+          "6.9": [
+            0.1,
+            0.14,
+            0.1,
+            1
+          ]
+        },
+        "ice": {
+          "6.7": [
+            0.937,
+            0.957,
+            0.973,
+            1
+          ],
+          "6.9": [
+            0.3,
+            0.32,
+            0.36,
+            1
+          ]
+        },
+        "sand": {
+          "6.7": [
+            0.949,
+            0.922,
+            0.808,
+            1
+          ],
+          "6.9": [
+            0.16,
+            0.15,
+            0.13,
+            1
+          ]
+        },
+        "wetland": {
+          "6.7": [
+            0.741,
+            0.855,
+            0.698,
+            1
+          ],
+          "6.9": [
+            0.07,
+            0.14,
+            0.13,
+            1
+          ]
+        },
+        "residential": {
+          "6.7": [
+            0.961,
+            0.945,
+            0.914,
+            1
+          ],
+          "6.9": [
+            0.12,
+            0.12,
+            0.15,
+            1
+          ]
+        },
+        "industrial": {
+          "6.7": [
+            0.949,
+            0.941,
+            0.925,
+            1
+          ],
+          "6.9": [
+            0.14,
+            0.13,
+            0.15,
+            1
+          ]
+        },
+        "boundary": {
+          "6.7": [
+            0.52,
+            0.15,
+            0.72,
+            0.9
+          ],
+          "6.9": [
+            0.58,
+            0.36,
+            0.78,
+            0.9
+          ]
+        },
+        "aeroway": {
+          "6.7": [
+            0.886,
+            0.882,
+            0.902,
+            1
+          ],
+          "6.9": [
+            0.16,
+            0.16,
+            0.19,
+            1
+          ]
+        },
         "roads": {
-          "motorway": [
-            0.42,
-            0.4,
-            0.36,
-            1
-          ],
-          "trunk": [
-            0.42,
-            0.4,
-            0.36,
-            1
-          ],
-          "primary": [
-            0.42,
-            0.4,
-            0.36,
-            1
-          ],
-          "secondary": [
-            0.24,
-            0.24,
-            0.28,
-            1
-          ],
-          "tertiary": [
-            0.24,
-            0.24,
-            0.28,
-            1
-          ],
+          "motorway": {
+            "0": [
+              0.961,
+              0.78,
+              0.302,
+              0.6
+            ],
+            "7": [
+              0.42,
+              0.4,
+              0.36,
+              1
+            ],
+            "interpolation": "step"
+          },
+          "trunk": {
+            "0": [
+              0.961,
+              0.78,
+              0.302,
+              0.6
+            ],
+            "7": [
+              0.42,
+              0.4,
+              0.36,
+              1
+            ],
+            "interpolation": "step"
+          },
+          "primary": {
+            "0": [
+              0.945,
+              0.863,
+              0.6,
+              0.6
+            ],
+            "7": [
+              0.42,
+              0.4,
+              0.36,
+              1
+            ],
+            "interpolation": "step"
+          },
+          "secondary": {
+            "0": [
+              0.945,
+              0.863,
+              0.6,
+              0.6
+            ],
+            "7": [
+              0.24,
+              0.24,
+              0.28,
+              1
+            ],
+            "interpolation": "step"
+          },
+          "tertiary": {
+            "0": [
+              0.945,
+              0.863,
+              0.6,
+              0.6
+            ],
+            "7": [
+              0.24,
+              0.24,
+              0.28,
+              1
+            ],
+            "interpolation": "step"
+          },
           "minor": [
             0.24,
             0.24,
@@ -682,125 +706,277 @@
           ]
         },
         "biomes": {
-          "tropicalMoistForest": [
-            0.16728,
-            0.21864,
-            0.18902,
-            1
-          ],
-          "tropicalDryForest": [
-            0.18532,
-            0.22634,
-            0.1976,
-            1
-          ],
-          "tropicalConiferForest": [
-            0.17322,
-            0.2204,
-            0.19342,
-            1
-          ],
-          "temperateBroadleafForest": [
-            0.17674,
-            0.2237,
-            0.19672,
-            1
-          ],
-          "temperateConiferForest": [
-            0.17058,
-            0.21864,
-            0.19672,
-            1
-          ],
-          "borealForest": [
-            0.18092,
-            0.22194,
-            0.21146,
-            1
-          ],
-          "tropicalGrassland": [
-            0.20864,
-            0.23492,
-            0.21146,
-            1
-          ],
-          "temperateGrassland": [
-            0.20336,
-            0.2303,
-            0.21388,
-            1
-          ],
-          "floodedGrassland": [
-            0.19302,
-            0.2281,
-            0.22356,
-            1
-          ],
-          "montaneGrassland": [
-            0.20688,
-            0.22986,
-            0.2218,
-            1
-          ],
-          "tundra": [
-            0.22074,
-            0.23668,
-            0.25458,
-            1
-          ],
-          "mediterraneanScrub": [
-            0.20336,
-            0.22722,
-            0.20288,
-            1
-          ],
-          "desert": [
-            0.23878,
-            0.24284,
-            0.24776,
-            1
-          ],
-          "mangrove": [
-            0.19302,
-            0.2281,
-            0.22356,
-            1
-          ],
-          "forestCover": [
-            0.1576,
-            0.2094,
-            0.1778,
-            1
-          ],
-          "farmlandCover": [
-            0.19016,
-            0.2303,
-            0.21388,
-            1
-          ],
-          "barrenCover": [
-            0.239,
-            0.2402,
-            0.2416,
-            1
-          ],
+          "tropicalMoistForest": {
+            "6.7": [
+              0.624,
+              0.812,
+              0.541,
+              1
+            ],
+            "6.9": [
+              0.16728,
+              0.21864,
+              0.18902,
+              1
+            ]
+          },
+          "tropicalDryForest": {
+            "6.7": [
+              0.706,
+              0.847,
+              0.58,
+              1
+            ],
+            "6.9": [
+              0.18532,
+              0.22634,
+              0.1976,
+              1
+            ]
+          },
+          "tropicalConiferForest": {
+            "6.7": [
+              0.651,
+              0.82,
+              0.561,
+              1
+            ],
+            "6.9": [
+              0.17322,
+              0.2204,
+              0.19342,
+              1
+            ]
+          },
+          "temperateBroadleafForest": {
+            "6.7": [
+              0.667,
+              0.835,
+              0.576,
+              1
+            ],
+            "6.9": [
+              0.17674,
+              0.2237,
+              0.19672,
+              1
+            ]
+          },
+          "temperateConiferForest": {
+            "6.7": [
+              0.639,
+              0.812,
+              0.576,
+              1
+            ],
+            "6.9": [
+              0.17058,
+              0.21864,
+              0.19672,
+              1
+            ]
+          },
+          "borealForest": {
+            "6.7": [
+              0.686,
+              0.827,
+              0.643,
+              1
+            ],
+            "6.9": [
+              0.18092,
+              0.22194,
+              0.21146,
+              1
+            ]
+          },
+          "tropicalGrassland": {
+            "6.7": [
+              0.812,
+              0.886,
+              0.643,
+              1
+            ],
+            "6.9": [
+              0.20864,
+              0.23492,
+              0.21146,
+              1
+            ]
+          },
+          "temperateGrassland": {
+            "6.7": [
+              0.788,
+              0.865,
+              0.654,
+              1
+            ],
+            "6.9": [
+              0.20336,
+              0.2303,
+              0.21388,
+              1
+            ]
+          },
+          "floodedGrassland": {
+            "6.7": [
+              0.741,
+              0.855,
+              0.698,
+              1
+            ],
+            "6.9": [
+              0.19302,
+              0.2281,
+              0.22356,
+              1
+            ]
+          },
+          "montaneGrassland": {
+            "6.7": [
+              0.804,
+              0.863,
+              0.69,
+              1
+            ],
+            "6.9": [
+              0.20688,
+              0.22986,
+              0.2218,
+              1
+            ]
+          },
+          "tundra": {
+            "6.7": [
+              0.867,
+              0.894,
+              0.839,
+              1
+            ],
+            "6.9": [
+              0.22074,
+              0.23668,
+              0.25458,
+              1
+            ]
+          },
+          "mediterraneanScrub": {
+            "6.7": [
+              0.788,
+              0.851,
+              0.604,
+              1
+            ],
+            "6.9": [
+              0.20336,
+              0.22722,
+              0.20288,
+              1
+            ]
+          },
+          "desert": {
+            "6.7": [
+              0.949,
+              0.922,
+              0.808,
+              1
+            ],
+            "6.9": [
+              0.23878,
+              0.24284,
+              0.24776,
+              1
+            ]
+          },
+          "mangrove": {
+            "6.7": [
+              0.741,
+              0.855,
+              0.698,
+              1
+            ],
+            "6.9": [
+              0.19302,
+              0.2281,
+              0.22356,
+              1
+            ]
+          },
+          "forestCover": {
+            "6.7": [
+              0.58,
+              0.77,
+              0.49,
+              1
+            ],
+            "6.9": [
+              0.1576,
+              0.2094,
+              0.1778,
+              1
+            ]
+          },
+          "farmlandCover": {
+            "6.7": [
+              0.728,
+              0.865,
+              0.654,
+              1
+            ],
+            "6.9": [
+              0.19016,
+              0.2303,
+              0.21388,
+              1
+            ]
+          },
+          "barrenCover": {
+            "6.7": [
+              0.95,
+              0.91,
+              0.78,
+              1
+            ],
+            "6.9": [
+              0.239,
+              0.2402,
+              0.2416,
+              1
+            ]
+          },
           "maximumTileZoom": 7,
           "coverMinimumTileZoom": 2,
           "coverFadeInZooms": 1
         },
         "overviewRoads": {
-          "major": [
-            0.72,
-            0.58,
-            0.26,
-            1
-          ],
-          "minor": [
-            0.42,
-            0.39,
-            0.3,
-            1
-          ],
+          "major": {
+            "6.7": [
+              0.961,
+              0.78,
+              0.302,
+              0.6
+            ],
+            "6.9": [
+              0.72,
+              0.58,
+              0.26,
+              0.6
+            ]
+          },
+          "minor": {
+            "6.7": [
+              0.945,
+              0.863,
+              0.6,
+              0.6
+            ],
+            "6.9": [
+              0.42,
+              0.39,
+              0.3,
+              0.6
+            ]
+          },
           "majorWidthPoints": 1.6,
           "minorWidthPoints": 1,
           "majorMaximumRank": 4,
@@ -843,303 +1019,6 @@
           }
         }
       },
-      "globeLayers": {
-        "land": [
-          0.973,
-          0.965,
-          0.941,
-          1
-        ],
-        "water": [
-          0.647,
-          0.812,
-          0.945,
-          1
-        ],
-        "wood": [
-          0.667,
-          0.835,
-          0.576,
-          1
-        ],
-        "grass": [
-          0.757,
-          0.886,
-          0.643,
-          1
-        ],
-        "farmland": [
-          0.914,
-          0.922,
-          0.792,
-          1
-        ],
-        "ice": [
-          0.937,
-          0.957,
-          0.973,
-          1
-        ],
-        "sand": [
-          0.949,
-          0.922,
-          0.808,
-          1
-        ],
-        "wetland": [
-          0.741,
-          0.855,
-          0.698,
-          1
-        ],
-        "residential": [
-          0.961,
-          0.945,
-          0.914,
-          1
-        ],
-        "industrial": [
-          0.949,
-          0.941,
-          0.925,
-          1
-        ],
-        "boundary": [
-          0.52,
-          0.15,
-          0.72,
-          0.9
-        ],
-        "aeroway": [
-          0.886,
-          0.882,
-          0.902,
-          1
-        ],
-        "roads": {
-          "motorway": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "trunk": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "primary": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "secondary": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "tertiary": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "minor": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "service": [
-            0.757,
-            0.769,
-            0.784,
-            1
-          ],
-          "path": [
-            0.898,
-            0.871,
-            0.812,
-            1
-          ],
-          "rail": [
-            0.741,
-            0.741,
-            0.765,
-            1
-          ],
-          "marking": [
-            0.97,
-            0.97,
-            0.96,
-            1
-          ]
-        },
-        "biomes": {
-          "tropicalMoistForest": [
-            0.624,
-            0.812,
-            0.541,
-            1
-          ],
-          "tropicalDryForest": [
-            0.706,
-            0.847,
-            0.58,
-            1
-          ],
-          "tropicalConiferForest": [
-            0.651,
-            0.82,
-            0.561,
-            1
-          ],
-          "temperateBroadleafForest": [
-            0.667,
-            0.835,
-            0.576,
-            1
-          ],
-          "temperateConiferForest": [
-            0.639,
-            0.812,
-            0.576,
-            1
-          ],
-          "borealForest": [
-            0.686,
-            0.827,
-            0.643,
-            1
-          ],
-          "tropicalGrassland": [
-            0.812,
-            0.886,
-            0.643,
-            1
-          ],
-          "temperateGrassland": [
-            0.788,
-            0.865,
-            0.654,
-            1
-          ],
-          "floodedGrassland": [
-            0.741,
-            0.855,
-            0.698,
-            1
-          ],
-          "montaneGrassland": [
-            0.804,
-            0.863,
-            0.69,
-            1
-          ],
-          "tundra": [
-            0.867,
-            0.894,
-            0.839,
-            1
-          ],
-          "mediterraneanScrub": [
-            0.788,
-            0.851,
-            0.604,
-            1
-          ],
-          "desert": [
-            0.949,
-            0.922,
-            0.808,
-            1
-          ],
-          "mangrove": [
-            0.741,
-            0.855,
-            0.698,
-            1
-          ],
-          "forestCover": [
-            0.58,
-            0.77,
-            0.49,
-            1
-          ],
-          "farmlandCover": [
-            0.728,
-            0.865,
-            0.654,
-            1
-          ],
-          "barrenCover": [
-            0.95,
-            0.91,
-            0.78,
-            1
-          ],
-          "maximumTileZoom": 7,
-          "coverMinimumTileZoom": 2,
-          "coverFadeInZooms": 1
-        },
-        "overviewRoads": {
-          "major": [
-            0.961,
-            0.78,
-            0.302,
-            1
-          ],
-          "minor": [
-            0.945,
-            0.863,
-            0.6,
-            1
-          ],
-          "majorWidthPoints": 1.6,
-          "minorWidthPoints": 1,
-          "majorMaximumRank": 4,
-          "maximumTileZoom": 5
-        },
-        "trees": {
-          "wood": {
-            "spacingMetres": 9,
-            "minimumHeightMetres": 7,
-            "maximumHeightMetres": 11,
-            "roadClearanceMetres": 3
-          },
-          "park": {
-            "spacingMetres": 22,
-            "minimumHeightMetres": 6,
-            "maximumHeightMetres": 10,
-            "roadClearanceMetres": 3
-          },
-          "mapped": {
-            "minimumHeightMetres": 7,
-            "maximumHeightMetres": 12,
-            "crownClearanceMetres": 4
-          },
-          "palette": {
-            "crownColor": [
-              0.64,
-              0.82,
-              0.46
-            ],
-            "crownShadeColor": [
-              0.4,
-              0.63,
-              0.36
-            ],
-            "trunkColor": [
-              0.48,
-              0.36,
-              0.25
-            ]
-          }
-        }
-      },
       "features": {
         "buildingFillColor": [
           0.18,
@@ -1177,7 +1056,6 @@
         "overviewZoom": 6,
         "symbolZoom": 14,
         "overviewOpacity": 1,
-        "globeOpacity": 0.6,
         "worldLockZoom": 15,
         "drawsCasing": false,
         "minimumTileZoom": {
@@ -1831,7 +1709,9 @@
         }
       },
       "hillshade": {
-        "intensity": 0.76,
+        "intensity": {
+          "0": 0.76
+        },
         "shadowColor": [
           0,
           0.01,
@@ -1847,17 +1727,21 @@
         "fadeStartMeters": {
           "10": 60000,
           "14": 4000,
-          "18": 250
+          "18": 250,
+          "interpolation": "geometric"
         },
         "fadeEndMeters": {
           "10": 120000,
           "14": 8000,
-          "18": 500
+          "18": 500,
+          "interpolation": "geometric"
         }
       },
       "terrainOcclusion": {
         "isEnabled": true,
-        "strength": 0.6,
+        "strength": {
+          "0": 0.6
+        },
         "radiusMeters": 3000,
         "directions": 8,
         "resolution": 128
@@ -2009,17 +1893,21 @@
         "12": 24000,
         "14": 6000,
         "16": 1500,
-        "18": 500
+        "18": 500,
+        "interpolation": "geometric"
       },
       "farCoverageMeters": {
         "12": 96000,
         "14": 24000,
         "16": 6000,
-        "18": 1500
+        "18": 1500,
+        "interpolation": "geometric"
       },
       "maxCasterHeightMeters": 500,
       "normalOffsetTexels": 2.5,
-      "softness": 1.5,
+      "softness": {
+        "0": 1.5
+      },
       "tint": [
         0.88,
         0.92,
@@ -2033,12 +1921,16 @@
         0.18,
         0.482
       ],
-      "intensity": 1.2,
+      "intensity": {
+        "0": 1.2
+      },
       "thickness": {
         "2": 3,
         "6": 0.25
       },
-      "sunInfluence": 0.69
+      "sunInfluence": {
+        "0": 0.69
+      }
     },
     "globeLight": {
       "isEnabled": true,
@@ -2048,7 +1940,9 @@
         "0": 0.6,
         "1": 0
       },
-      "terminatorSoftness": 0.25,
+      "terminatorSoftness": {
+        "0": 0.25
+      },
       "nightColor": [
         0.05,
         0.08,
@@ -2074,25 +1968,29 @@
         "7": 0.0019,
         "12": 0.06,
         "16": 1.4,
-        "22": 6
+        "22": 6,
+        "interpolation": "geometric"
       },
       "heightMeters": {
         "7": 256000,
         "12": 8000,
         "16": 150,
-        "22": 60
+        "22": 60,
+        "interpolation": "geometric"
       },
       "startDistanceMeters": {
         "7": 1280000,
         "12": 40000,
         "16": 400,
-        "22": 250
+        "22": 250,
+        "interpolation": "geometric"
       },
       "startSoftnessMeters": {
         "7": 4800000,
         "12": 150000,
         "16": 800,
-        "22": 950
+        "22": 950,
+        "interpolation": "geometric"
       },
       "color": null,
       "maximumOpacity": {
@@ -2110,25 +2008,29 @@
         "7": 0.02,
         "12": 0.02,
         "16": 1.4,
-        "22": 6
+        "22": 6,
+        "interpolation": "geometric"
       },
       "heightMeters": {
         "7": 2500,
         "12": 2500,
         "16": 150,
-        "22": 60
+        "22": 60,
+        "interpolation": "geometric"
       },
       "startDistanceMeters": {
         "7": 10,
         "12": 10,
         "16": 400,
-        "22": 250
+        "22": 250,
+        "interpolation": "geometric"
       },
       "startSoftnessMeters": {
         "7": 3000,
         "12": 3000,
         "16": 800,
-        "22": 950
+        "22": 950,
+        "interpolation": "geometric"
       },
       "color": null,
       "maximumOpacity": {

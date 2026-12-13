@@ -28,19 +28,13 @@ pub struct ProtomapsBasemapDefaultMapStyle {
 }
 
 impl ProtomapsBasemapDefaultMapStyle {
-    pub const IMPLEMENTATION_REVISION: u32 = 28;
+    pub const IMPLEMENTATION_REVISION: u32 = 29;
 
     /// The style draws what the tile carries and adds no zoom gate of its
     /// own: the basemap already thins every layer per tile level, so a
     /// feature in a tile is a feature on the map. A road shows from the
     /// first tile that ships it, without a fade.
     pub const ROAD_ZOOM_FADE: ZoomFade = ZoomFade::NONE;
-
-    /// The camera zoom the roads switch from the globe's look, the highway
-    /// yellow under its veil, to their own colour and alpha, at once
-    /// (`PaletteColor::globe_look_until_zoom`): where the globe has finished
-    /// its unroll and the land cover is fading out (`landcover_zoom_fade`).
-    pub const ROAD_LOOK_SWITCH_ZOOM: f32 = 7.0;
 
     /// From this class priority up a road is part of the automobile network
     /// and draws in the tier above the pedestrian one: service roads sit at
@@ -54,9 +48,8 @@ impl ProtomapsBasemapDefaultMapStyle {
     /// The basemap ships the continuous `landcover` through tile z7 only,
     /// and the engine draws the z7 tiles for camera zoom 7.0 up to 8.0. The
     /// land cover and the biomes fade out over camera zoom 6.7 to 7.1,
-    /// around the globe's last tenths of the unroll and the roads' switch to
-    /// their own look (`ROAD_LOOK_SWITCH_ZOOM`), so the country view arrives
-    /// as one change. Up to zoom 7 the z6 tiles serve the view, and they
+    /// around the stops the engine's files give the roads and the night's
+    /// colours, so the country view arrives as one change. Up to zoom 7 the z6 tiles serve the view, and they
     /// carry a handful of the land use's woods and fields, so the land the
     /// cover leaves there is plainer until the z7 tiles bring them. The fade
     /// hides nothing a tile would otherwise show past it: from camera zoom 8
@@ -145,8 +138,8 @@ impl ProtomapsBasemapDefaultMapStyle {
         }
     }
 
-    /// A fill in a colour of the palette (`BasemapColor`), which holds its
-    /// look on the plane and on the globe.
+    /// A fill in a colour of the palette (`BasemapColor`), which holds it
+    /// as a curve of the camera zoom.
     pub fn fill(&self, key: u8, color: BasemapColor) -> FillStyle {
         FillStyle::new(key, self.color(color))
     }
@@ -192,7 +185,7 @@ impl VectorTileStyle for ProtomapsBasemapDefaultMapStyle {
 
     /// The theme's darkening where the terrain hides the sky.
     fn terrain_occlusion(&self) -> TerrainOcclusion {
-        self.theme.terrain_occlusion
+        self.theme.terrain_occlusion.clone()
     }
 
     /// The theme's colours of the trees.

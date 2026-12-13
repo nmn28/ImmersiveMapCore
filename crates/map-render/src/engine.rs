@@ -52,7 +52,7 @@ use crate::endure::{
 };
 use map_frame::cluster::{ClusterInputPoint, ClusterOutput, cluster_points};
 use map_style_file::{EndureStylePreset, endure_style_bytes};
-use crate::frame::{FrameContext, FrameEngine, FrameFormats, FrameSetup, RenderSubsystem};
+use crate::frame::{FrameBaseColors, FrameContext, FrameEngine, FrameFormats, FrameSetup, RenderSubsystem};
 use crate::gpu::GpuContext;
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
 use crate::ground_fog::{self, GroundFogInput};
@@ -64,11 +64,11 @@ use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::model_tiles::ModelTileSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::scene_models::{SceneModelError, SceneModelSubsystem};
-use crate::settings::{GestureSettings, GroundReliefSettings, MapSettings};
+use crate::settings::{GestureSettings, GroundReliefSettings, LabelGlyphs, MapSettings};
 use crate::shadows::{ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 use crate::starfield::StarfieldSubsystem;
 use crate::tile_grid::TileGridSubsystem;
-use map_style::style::{Attribution, AttributionCredit};
+use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
 use crate::tiles::archive::{Archive, MemoryRanges};
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,7 +124,7 @@ pub struct OverviewSettings {
 /// What the host brings to the map's tiles, beside the settings of the
 /// style file (`MapSettings`): a folder for the cache of fetched tiles and
 /// the assets it ships. Where the tiles come from is the file's.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct TileSettings {
     pub cache_dir: Option<std::path::PathBuf>,
     /// The loader's threads, `None` for the device's default.
@@ -141,10 +141,11 @@ pub struct TileSettings {
     /// labels: with them the tiles lay their labels out and the map draws
     /// the names and the POIs over itself.
     pub label_images: Option<LabelImages>,
-    /// Where the glyphs of the labels' text come from: the baked atlases of
-    /// `label_images`, or the host's fonts, every script the system has a
-    /// font for. The POI sprites come from `label_images` either way.
-    pub glyphs: GlyphChoice,
+    /// The host's fonts, which draw the labels' text in every script the
+    /// system has a font for when the style file asks for the system's
+    /// glyphs (`MapSettings::label_glyphs`). `None` for a host with none:
+    /// the text is then drawn from the baked atlases of `label_images`.
+    pub system_fonts: Option<std::sync::Arc<dyn SystemFonts>>,
     /// The tile source's credit, which the badge shows with the overview's
     /// (`MapEngine::attribution`).
     pub attribution: Attribution,
@@ -159,7 +160,7 @@ impl std::fmt::Debug for TileSettings {
             .field("overview_archive", &self.overview_archive.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
             .field("tree_model", &self.tree_model.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
             .field("label_images", &self.label_images)
-            .field("glyphs", &self.glyphs)
+            .field("system_fonts", &self.system_fonts.as_ref().map(|fonts| fonts.identity()))
             .field("attribution", &self.attribution)
             .finish()
     }
@@ -170,7 +171,7 @@ impl TileSettings {
     /// yet: no overview, no trees, no labels. The credit is the hosted
     /// tiles'.
     pub fn new(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
-        TileSettings { cache_dir, loader_threads: None, overview_archive: None, tree_model: None, label_images: None, glyphs: GlyphChoice::Baked, attribution: hosted_attribution() }
+        TileSettings { cache_dir, loader_threads: None, overview_archive: None, tree_model: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
     }
 
     /// The same tiles with the overview the host ships laid in.
@@ -191,13 +192,22 @@ impl TileSettings {
         self
     }
 
-    /// The same tiles with their labels' text set and drawn with the host's
-    /// fonts, in every script the system has a font for, rather than from
-    /// the baked atlases. The labels still need their images
-    /// (`with_labels`), for the POI sprites.
-    pub fn with_system_glyphs(mut self, fonts: std::sync::Arc<dyn SystemFonts>) -> TileSettings {
-        self.glyphs = GlyphChoice::System(fonts);
+    /// The same tiles with the host's fonts, which set and draw the
+    /// labels' text in every script the system has a font for when the
+    /// style file asks for the system's glyphs. The labels still need
+    /// their images (`with_labels`), for the POI sprites.
+    pub fn with_system_fonts(mut self, fonts: std::sync::Arc<dyn SystemFonts>) -> TileSettings {
+        self.system_fonts = Some(fonts);
         self
+    }
+
+    /// Where the text's glyphs come from: the system's when the style file
+    /// asks for them and the host brings its fonts, else the baked ones.
+    pub fn glyph_choice(&self, settings: &MapSettings) -> GlyphChoice {
+        match (settings.label_glyphs, &self.system_fonts) {
+            (LabelGlyphs::System, Some(fonts)) => GlyphChoice::System(fonts.clone()),
+            _ => GlyphChoice::Baked,
+        }
     }
 
     /// Whether the overview is laid into the tiles: shipped and enabled.
@@ -253,17 +263,12 @@ impl TileSettings {
         }
     }
 }
-/// The style's map colour (`BaseColors::map`, the land's): what shows
-/// under a tile not in yet, in sRGB as the target takes it, what space
-/// brightens into as the globe unrolls, and the air's colour with the air
-/// off.
-fn map_color(style: &ProtomapsBasemapMapStyle) -> [f64; 4] {
+/// What of the map no tile paints: its `map` shows under a tile not in yet,
+/// in sRGB as the target takes it, is what space brightens into as the globe
+/// unrolls, and the air's colour with the air off.
+fn base_colors(style: &ProtomapsBasemapMapStyle) -> BaseColors {
     use map_style::style::AnyMapStyle;
-    AnyMapStyle::new(style).vector_tile_style().base_colors().map.map(f64::from)
-}
-
-fn rgb(color: [f64; 4]) -> [f64; 3] {
-    [color[0], color[1], color[2]]
+    AnyMapStyle::new(style).vector_tile_style().base_colors()
 }
 
 #[derive(Debug)]
@@ -307,6 +312,8 @@ pub struct FrameStats {
     pub road_names_shown: usize,
     /// The names painted on the map, apart from `labels_shown`: one per name and world copy.
     pub surface_names_shown: usize,
+    /// Of `labels_shown`, the base labels standing on a roof: lifted by the buildings risen under them.
+    pub labels_on_roofs: usize,
 }
 
 /// Where the frames go: a window's surface, or a texture for a host with no window.
@@ -350,8 +357,8 @@ pub struct MapEngine {
     starfield: StarfieldSubsystem,
     horizon: HorizonSubsystem,
     scene: SceneSettings,
-    /// The style's map colour, `map_color(style)`.
-    map_color: [f64; 4],
+    /// The style's base colours, `base_colors(style)`, read at each frame's zoom.
+    base_colors: BaseColors,
     /// The frames' clock: since the engine was made, or the time a host fixed.
     started: web_time::Instant,
     fixed_time: Option<f64>,
@@ -362,6 +369,8 @@ pub struct MapEngine {
     /// The camera's settings, as the style file states them.
     camera_settings: CameraSettings,
     gestures: GestureSettings,
+    /// Whether the text is drawn with the host's fonts, as the engine was made.
+    draws_system_glyphs: bool,
     /// The drawable's size in device pixels.
     width: u32,
     height: u32,
@@ -569,8 +578,9 @@ impl MapEngine {
     fn new(gpu: GpuContext, target: Target, format: wgpu::TextureFormat, (width, height): (u32, u32), pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> MapEngine {
         let formats = FrameFormats { color: format, world_depth_stencil: gpu.capabilities.depth_stencil_format(), overlay_depth: wgpu::TextureFormat::Depth32Float };
         let tile_grid = TileGridSubsystem::new(&gpu.device, formats);
-        // The atlas of the system's glyphs, when the host brings its fonts and there are labels.
-        let system_glyphs = match (&tiles.glyphs, &tiles.label_images) {
+        // The atlas of the system's glyphs, when the file asks for them, the host brings its fonts and there are labels.
+        let draws_system_glyphs = matches!(tiles.glyph_choice(settings), GlyphChoice::System(_));
+        let system_glyphs = match (&tiles.glyph_choice(settings), &tiles.label_images) {
             (GlyphChoice::System(fonts), Some(_)) => Some(SystemGlyphAtlas::new(&gpu.device, &gpu.queue, fonts.clone())),
             _ => None,
         };
@@ -597,8 +607,10 @@ impl MapEngine {
         let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
         let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
         let sources = SharedLabelSources::default();
+        let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
         if label_atlases.is_some() {
             flat_tiles.share_label_sources(sources.clone());
+            flat_tiles.share_building_rise(building_rise.clone());
             if let Some(atlas) = system_glyphs {
                 flat_tiles.use_system_glyphs(atlas);
             }
@@ -613,14 +625,13 @@ impl MapEngine {
                 })
         });
         let screen_labels = label_atlases.map(|atlases| {
-            let mut labels = ScreenLabelSubsystem::new(&gpu.device, formats, atlases, sources, settings.label_base, is_webgl2);
+            let mut labels = ScreenLabelSubsystem::new(&gpu.device, formats, atlases, sources, building_rise, settings.label_base, is_webgl2);
             labels.set_label_opacity(crate::tiles::loader::label_opacity(&settings.style));
             labels
         });
         let scene = settings.scene.clone();
         let starfield = StarfieldSubsystem::new(&gpu.device, formats, &scene);
-        let map_color = map_color(&settings.style);
-        let horizon = HorizonSubsystem::new(&gpu.device, formats, &scene, settings.presentation, rgb(map_color));
+        let horizon = HorizonSubsystem::new(&gpu.device, formats, &scene, settings.presentation);
         let mut camera = CameraStateController::new(settings.camera);
         // Moscow's centre, as the engine's other ports start.
         camera.set_camera_position(55.751244, 37.618423, 12.0, 0.0, 0.0).expect("a position within the map");
@@ -649,7 +660,7 @@ impl MapEngine {
             starfield,
             horizon,
             scene,
-            map_color,
+            base_colors: base_colors(&settings.style),
             started: web_time::Instant::now(),
             fixed_time: None,
             frame_number: 0,
@@ -658,6 +669,7 @@ impl MapEngine {
             settings: view_settings(settings),
             camera_settings: settings.camera,
             gestures: settings.gestures,
+            draws_system_glyphs,
             width: width.max(1),
             height: height.max(1),
             pixels_per_point: pixels_per_point.max(0.1),
@@ -870,9 +882,9 @@ impl MapEngine {
         let mut scene = self.scene.clone();
         scene.light.direction = env.sun_dir;
         scene.fog.is_enabled = true;
-        scene.fog.sky_color = env.sky_color.map(f64::from);
-        scene.fog.horizon_color = env.horizon_color.map(f64::from);
-        scene.ground_fog.color = Some(env.fog_color.map(f64::from));
+        scene.fog.sky_color = map_style::support::Curve::constant(env.sky_color);
+        scene.fog.horizon_color = map_style::support::Curve::constant(env.horizon_color);
+        scene.ground_fog.color = Some(map_style::support::Curve::constant(env.fog_color));
         scene.ground_fog.is_enabled = env.fog_far_m > env.fog_near_m;
         self.set_scene_settings(scene);
     }
@@ -1455,7 +1467,7 @@ impl MapEngine {
     /// New settings for what surrounds the map, drawn from the next frame.
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         self.starfield.set_settings(&self.gpu.device, &scene);
-        self.horizon.set_settings(&scene, rgb(self.map_color));
+        self.horizon.set_settings(&scene);
         self.flat_tiles.set_extrusion(scene.extrusion);
         self.model_tiles.set_rise_seconds(scene.extrusion.rise_seconds);
         self.flat_tiles.set_light(scene.light);
@@ -1478,12 +1490,30 @@ impl MapEngine {
         self.starfield.draws_encoded()
     }
 
+    /// Whether a running engine takes `settings` (`set_settings`): not when
+    /// the file asks for other glyphs than the engine was made with, which
+    /// needs a new engine, made with `tiles` again.
+    pub fn takes(&self, tiles: &TileSettings, settings: &MapSettings) -> bool {
+        matches!(tiles.glyph_choice(settings), GlyphChoice::System(_)) == self.draws_system_glyphs
+    }
+
+    /// The camera's place: the latitude and longitude it looks at, degrees,
+    /// its zoom, and its bearing and pitch, radians. What a host hands to
+    /// `set_camera_position` of the engine it makes in this one's place.
+    pub fn camera_position(&self) -> [f64; 5] {
+        let state = self.camera.camera_state();
+        let (latitude, longitude) = self.camera.lat_lon_degrees();
+        [latitude, longitude, state.zoom, state.bearing, state.pitch]
+    }
+
     /// Draws the map by another style file from now on: the night in place
     /// of the day, or a file of the host's own. Everything the file states
-    /// is taken, but where the tiles come from and whether the overview is
-    /// laid in, which the engine reads when it is made. The tiles on screen
-    /// stay until the ones in the new style land, so the map never stands
-    /// blank, and the host draws frames while `is_loading` says so.
+    /// is taken, but what the engine reads when it is made: where the tiles
+    /// come from, whether the overview is laid in, and where the text's
+    /// glyphs come from (`takes` says whether those are the engine's). The
+    /// tiles on screen stay until the ones in the new style land, so the
+    /// map never stands blank, and the host draws frames while `is_loading`
+    /// says so.
     pub fn set_settings(&mut self, settings: &MapSettings) {
         self.set_map_style(settings.style.clone());
         self.set_scene_settings(settings.scene.clone());
@@ -1517,11 +1547,8 @@ impl MapEngine {
         if let Some(labels) = &mut self.surface_labels {
             labels.set_label_opacity(opacity);
         }
-        self.map_color = map_color(&style);
+        self.base_colors = base_colors(&style);
         self.style = style;
-        // The horizon, under no ground fog colour of its own, takes the new map's colour.
-        let scene = self.scene.clone();
-        self.set_scene_settings(scene);
     }
 
     /// The style the map is drawn in.
@@ -1776,9 +1803,9 @@ impl MapEngine {
         let relief_heights = self.flat_tiles.relief_coverage_heights(&camera_state, &self.settings.presentation, planning_zoom);
         let input = ViewInput { camera_state, planning_zoom, draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights };
         let Some(view) = self.view.resolve(&self.settings, &input) else {
-            return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0, tile_stats: TileStats::default(), spherical: false, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0 });
+            return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0, tile_stats: TileStats::default(), spherical: false, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0, labels_on_roofs: 0 });
         };
-        let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, tile_stats: TileStats::default(), spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0 };
+        let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, tile_stats: TileStats::default(), spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0, labels_on_roofs: 0 };
         let (frame, texture_view) = match &self.target {
             Target::Surface { surface, config } => match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1799,7 +1826,6 @@ impl MapEngine {
         let projection_view = gpu_pv.map(|value| value as f32);
         self.frame_number += 1;
         let globe_handover = self.settings.presentation.air_handover(view.presentation.globe.transition);
-        let ground_handover = if view.presentation.surface_mode == map_camera::SurfaceMode::Spherical { self.settings.presentation.air_handover(view.presentation.transition) } else { 1.0 };
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
         let wupm = map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size);
@@ -1837,14 +1863,49 @@ impl MapEngine {
                 &|lng, lat| flat_tiles.elevation(lng, lat),
             );
         }
-        // The palette: the globe's look handed over to the plane's (1 on the
-        // plane), a look switched at a camera zoom read at the planning zoom.
-        let palette = self.palette.resolve_frame(ground_handover as f32, planning_zoom as f32);
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom, view: &view, projection_view, globe_handover, ground_handover, palette: &palette, time_seconds, ground_fog, building_fog, relief, shadow };
-        let setup = FrameSetup { availability: availability(view.presentation.surface_mode), clear_color: frame_clear_color(globe_handover, &self.scene.space, self.uncovered_color.unwrap_or(self.map_color)) };
+        // The style's colours follow the planning zoom, and nothing of the surface.
+        let palette = self.palette.resolve_frame(planning_zoom);
+        let base_colors = FrameBaseColors::resolve(&self.base_colors, planning_zoom);
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.endure_2d, &mut self.endure, &mut self.horizon];
+        // The road names hide behind the buildings from their zoom on, on the
+        // flat map: the overlay tests them against the world's depth.
+        let keeps_scene_depth = labels_enabled
+            && view.presentation.surface_mode == map_camera::SurfaceMode::Flat
+            && self.screen_labels.as_ref().and_then(ScreenLabelSubsystem::hides_road_names_from_zoom).is_some_and(|zoom| planning_zoom >= zoom);
+        let scene_depth = keeps_scene_depth.then(|| self.frame_engine.scene_depth(&self.gpu.device, self.width, self.height));
+        let context = FrameContext {
+            frame_number: self.frame_number,
+            draw_width: self.width,
+            draw_height: self.height,
+            pixels_per_point: self.pixels_per_point,
+            planning_zoom,
+            view: &view,
+            projection_view,
+            globe_handover,
+            palette: &palette,
+            base_colors,
+            time_seconds,
+            ground_fog,
+            building_fog,
+            relief,
+            shadow,
+            scene_depth,
+        };
+        let setup = FrameSetup {
+            availability: availability(view.presentation.surface_mode),
+            clear_color: frame_clear_color(globe_handover, &self.scene.space, planning_zoom, self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))),
+            keeps_scene_depth,
+        };
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![
+            &mut self.starfield,
+            &mut self.model_tiles,
+            &mut self.flat_tiles,
+            &mut self.scene_models,
+            &mut self.endure_2d,
+            &mut self.endure,
+            &mut self.horizon,
+        ];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);
@@ -1861,6 +1922,7 @@ impl MapEngine {
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);
+            stats.labels_on_roofs = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_on_roofs);
             stats.surface_names_shown = self.surface_labels.as_ref().map_or(0, SurfaceLabelSubsystem::shown_count);
         }
         if let Some(frame) = frame {

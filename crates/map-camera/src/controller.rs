@@ -71,8 +71,7 @@ impl std::fmt::Display for CameraPositionError {
 impl std::error::Error for CameraPositionError {}
 
 fn horizontal_compensation_ramp(zoom: f64) -> f64 {
-    let progress = ((zoom - HORIZONTAL_PAN_COMPENSATION_START_ZOOM) / (HORIZONTAL_PAN_COMPENSATION_END_ZOOM - HORIZONTAL_PAN_COMPENSATION_START_ZOOM)).max(0.0).min(1.0);
-    progress * progress * (3.0 - 2.0 * progress)
+    map_geo::ease::smoothstep(HORIZONTAL_PAN_COMPENSATION_START_ZOOM, HORIZONTAL_PAN_COMPENSATION_END_ZOOM, zoom)
 }
 
 #[derive(Debug, Clone)]

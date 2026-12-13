@@ -81,8 +81,7 @@ impl ProtomapsBasemapDefaultMapStyle {
     /// The overview's `road` layer: the Natural Earth network, one stroke
     /// per road in points, the main roads by rank in the theme's highway
     /// yellow and the rest thinner and paler, round-joined like the
-    /// basemap's overview strokes and under the same veil on the globe
-    /// (`RoadMetrics::globe_opacity`). A ground line among the ground lines,
+    /// basemap's overview strokes. A ground line among the ground lines,
     /// the main roads over the minor ones, both under the borders.
     pub fn overview_road_network_style(&self, rank: Option<i64>, tile_zoom: i32) -> FeatureStyle {
         if !self.overview_road_network_draws(tile_zoom) {
@@ -91,8 +90,6 @@ impl ProtomapsBasemapDefaultMapStyle {
         let network = &self.theme.layers.overview_roads;
         let is_major = rank.unwrap_or(i64::MAX) <= network.major_maximum_rank as i64;
         let width_points = if is_major { network.major_width_points } else { network.minor_width_points };
-        // The veil on the globe (`RoadMetrics::globe_opacity`) is the
-        // palette colour's (`BasemapColor::OverviewNetwork`).
         let pass = LinePass {
             zoom_fade: Self::ROAD_ZOOM_FADE,
             line_width_points: width_points,

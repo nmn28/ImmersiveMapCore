@@ -129,7 +129,7 @@ impl ProtomapsBasemapDefaultMapStyle {
             Some("ferry") => {
                 return FeatureStyle::point_locked_line(
                     33,
-                    self.color(BasemapColor::Ferry),
+                    self.color(BasemapColor::Water),
                     Self::FERRY_WIDTH_POINTS,
                     Self::FERRY_DASH_POINTS,
                     Self::FERRY_GAP_POINTS,
@@ -139,9 +139,9 @@ impl ProtomapsBasemapDefaultMapStyle {
             // One key per width: the width is part of the baked style.
             Some("aeroway") => {
                 return if kind_detail == Some("runway") {
-                    self.round_line(38, BasemapColor::AerowayLine, 8.0, 0.0)
+                    self.round_line(38, BasemapColor::Aeroway, 8.0, 0.0)
                 } else {
-                    self.round_line(37, BasemapColor::AerowayLine, 3.0, 0.0)
+                    self.round_line(37, BasemapColor::Aeroway, 3.0, 0.0)
                 };
             }
             Some("rail") => return self.rail_style(is_tunnel),
@@ -360,13 +360,9 @@ impl ProtomapsBasemapDefaultMapStyle {
     /// through the point-locked line factory the borders use (see
     /// `FeatureStyle::point_locked_line`) but with round joins and caps, so
     /// a corridor the tiles ship in pieces reads as one continuous line.
-    /// Tunnels are the same stroke at the tunnel opacity. On the globe the
-    /// stroke wears the theme's veil (`RoadMetrics::globe_opacity`) and the
-    /// highway tones of the overview's road network (`OverviewRoadStyles`,
-    /// the main tone for the motorways and the trunks, the minor one below),
-    /// so the globe's view is one yellow net through the unroll. The yellow
-    /// under the veil holds until the land cover starts to fade, and
-    /// switches to asphalt there with no blend (`ROAD_LOOK_SWITCH_ZOOM`).
+    /// Tunnels are the same stroke at the tunnel opacity. What the stroke
+    /// wears over a country view and where it turns to asphalt are the stops
+    /// of the class's colour (`RoadLayerStyles`).
     /// `has_name` lays the road's name along it.
     #[allow(clippy::too_many_arguments)]
     pub fn overview_road_style(
@@ -385,24 +381,26 @@ impl ProtomapsBasemapDefaultMapStyle {
         let ramp = self.road_width_ramp(road_class, 0.0);
         let geometry =
             LineGeometryStyle::rounded(Self::ramped_ribbon_width(&ramp, width_points, tile_zoom), true, true);
+        // On the road path the class's colour leaves out the stops of the
+        // country view, so a road opaque from there on draws as one.
+        let on_road_path = tile_zoom >= Self::ROAD_PATH_MINIMUM_TILE_ZOOM;
+        let color = match (on_road_path, tunnel) {
+            (false, tunnel) => BasemapColor::OverviewRoad(road_class, tunnel),
+            (true, false) => BasemapColor::Road(road_class),
+            (true, true) => BasemapColor::RoadTunnel(road_class),
+        };
         let fill = LinePass {
             // The class shows from the first tile that ships it.
             zoom_fade: Self::ROAD_ZOOM_FADE,
             line_width_points: width_points,
             point_width_world_lock_zoom: self.theme.road_metrics.world_lock_zoom,
             point_width_ramp: Some(ramp),
-            // The colour is the palette's overview road
-            // (`BasemapColor::OverviewRoad`): the class's asphalt on the
-            // plane, the overview network's tone under the veil on the
-            // globe. The yellow and the veil hold past the globe's air, and
-            // switch to the road's own at once as the land cover starts to
-            // fade (`ROAD_LOOK_SWITCH_ZOOM`).
-            ..LinePass::new(fill_key, self.color(BasemapColor::OverviewRoad(road_class, tunnel)), geometry)
+            ..LinePass::new(fill_key, self.color(color), geometry)
         };
         // A ground line at the coarse zooms, a road from
         // `ROAD_PATH_MINIMUM_TILE_ZOOM`: the same stroke either way, and the
         // case is what tells the engine which path draws it.
-        if tile_zoom < Self::ROAD_PATH_MINIMUM_TILE_ZOOM {
+        if !on_road_path {
             return FeatureStyle::Line(LineStyle::outlines(fill));
         }
         // The name rides the stroke on the road path, as it does from the

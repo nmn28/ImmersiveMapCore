@@ -1,6 +1,8 @@
 //! The settings of a file in the engine's shape, and back, as JSON
 //! (`ImmersiveMapSettingsData`'s
-//! keys, a colour `[r, g, b]`, a curve `{ "15": 0.2 }`, a union
+//! keys, a colour `[r, g, b]`, a curve `{ "15": 0.2 }` with its
+//! `interpolation` where it is not `smooth`, a colour's curve the same or
+//! the bare colour where it is one at every zoom, a union
 //! `{ "kind": "elastic", … }`, a null where a setting is null).
 
 use prost_reflect::{
@@ -13,6 +15,27 @@ use crate::schema::{
     Shape, enum_number, is_nullable, is_numeric, literal, oneof_key, settings_descriptor, shape,
     variant,
 };
+
+/// The key of a curve's interpolation among its stops.
+const INTERPOLATION: &str = "interpolation";
+/// The interpolation of a curve that states none.
+const SMOOTH: &str = "smooth";
+
+/// The fields of a curve: its stops and its interpolation.
+fn curve_fields(d: &MessageDescriptor) -> (FieldDescriptor, FieldDescriptor) {
+    (
+        d.get_field_by_name("stops").expect("stops"),
+        d.get_field_by_name(INTERPOLATION).expect("interpolation"),
+    )
+}
+
+/// The fields of a curve's stop: its zoom and its value.
+fn stop_fields(stops: &FieldDescriptor) -> (MessageDescriptor, FieldDescriptor, FieldDescriptor) {
+    let d = stops.kind().as_message().expect("a stop").clone();
+    let zoom = d.get_field_by_name("zoom").expect("zoom");
+    let value = d.get_field_by_name("value").expect("value");
+    (d, zoom, value)
+}
 
 /// The settings of a file in the engine's shape.
 pub fn to_engine_json(settings: &DynamicMessage) -> Json {
@@ -52,8 +75,46 @@ fn message_to_json(m: &DynamicMessage) -> Json {
                 .map(|f| number(m.get_field(&f).as_f64().unwrap_or(0.0)))
                 .collect(),
         ),
+        Shape::Curve => {
+            let (stops_field, interpolation_field) = curve_fields(&d);
+            let (_, zoom_field, value_field) = stop_fields(&stops_field);
+            let is_color = value_field.kind().as_message().is_some();
+            let interpolation = value_to_json(
+                &interpolation_field,
+                &m.get_field(&interpolation_field),
+            );
+            let is_smooth = interpolation.as_str() == Some(SMOOTH);
+            let stops = m.get_field(&stops_field);
+            let stops: Vec<(f64, Json)> = stops
+                .as_list()
+                .unwrap_or_default()
+                .iter()
+                .map(|stop| {
+                    let stop = stop.as_message().expect("a stop");
+                    (
+                        stop.get_field(&zoom_field).as_f64().unwrap_or(0.0),
+                        value_to_json(&value_field, &stop.get_field(&value_field)),
+                    )
+                })
+                .collect();
+            if let [(zoom, value)] = stops.as_slice()
+                && is_color
+                && is_smooth
+                && *zoom == 0.0
+            {
+                return value.clone();
+            }
+            let mut out = Map::new();
+            for (zoom, value) in stops {
+                out.insert(number_key(zoom), value);
+            }
+            if !is_smooth {
+                out.insert(INTERPOLATION.into(), interpolation);
+            }
+            Json::Object(out)
+        }
         Shape::NumberRecord => {
-            let records = d.fields().next().expect("the stops");
+            let records = d.fields().next().expect("the entries");
             let mut out = Map::new();
             for item in m.get_field(&records).as_list().unwrap_or_default() {
                 let entry = item.as_message().expect("a stop");
@@ -218,9 +279,47 @@ fn message_from_json(
                 m.set_field(&f, Value::F64(as_f64(item, path)?));
             }
         }
+        Shape::Curve => {
+            let (stops_field, interpolation_field) = curve_fields(d);
+            let (stop_d, zoom_field, value_field) = stop_fields(&stops_field);
+            let mut interpolation = Json::from(SMOOTH);
+            let mut stops = Vec::new();
+            if json.is_array() && value_field.kind().as_message().is_some() {
+                // One colour at every zoom.
+                stops.push((0.0, scalar_or_message(&value_field, json, path)?));
+            } else {
+                for (key, value) in as_object(json, path)? {
+                    if key == INTERPOLATION {
+                        interpolation = value.clone();
+                        continue;
+                    }
+                    let zoom: f64 = key
+                        .parse()
+                        .map_err(|_| problem(path, format!("the key {key:?} is not a number")))?;
+                    let here = format!("{path}[zoom {key}]");
+                    stops.push((zoom, scalar_or_message(&value_field, value, &here)?));
+                }
+            }
+            // Written by the zoom, so that every port writes a curve in the same bytes.
+            stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let stops = stops
+                .into_iter()
+                .map(|(zoom, value)| {
+                    let mut stop = DynamicMessage::new(stop_d.clone());
+                    stop.set_field(&zoom_field, Value::F64(zoom));
+                    stop.set_field(&value_field, value);
+                    Value::Message(stop)
+                })
+                .collect();
+            m.set_field(&stops_field, Value::List(stops));
+            m.set_field(
+                &interpolation_field,
+                scalar_or_message(&interpolation_field, &interpolation, &join(path, INTERPOLATION))?,
+            );
+        }
         Shape::NumberRecord => {
-            let records = d.fields().next().expect("the stops");
-            let entry_d = records.kind().as_message().expect("a stop").clone();
+            let records = d.fields().next().expect("the entries");
+            let entry_d = records.kind().as_message().expect("an entry").clone();
             let mut stops = Vec::new();
             for (key, value) in as_object(json, path)? {
                 let k: f64 = key

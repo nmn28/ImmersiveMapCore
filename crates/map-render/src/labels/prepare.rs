@@ -53,6 +53,11 @@ pub struct LabelBaseSettings {
     pub max_glyph_turn_radians: f64,
     /// Whether the road names take part: off where their pipeline could not be built.
     pub road_names: bool,
+    /// The camera zoom from which the buildings paint over the road names
+    /// behind them, pixel by pixel, on the flat map (the file's
+    /// `labels.road.hidesBehindBuildingsFromZoom`): the frames from there
+    /// keep the world's depth for the labels. `None` never hides one.
+    pub road_names_hide_behind_buildings_from_zoom: Option<f64>,
 }
 
 /// What the label decisions read of a frame.
@@ -74,6 +79,9 @@ pub struct LabelFrameInput<'a> {
     pub time_seconds: f64,
     pub flat_render_state: FlatRenderState,
     pub globe: GlobeUniform,
+    /// How far the buildings over each point have risen: the labels on the
+    /// roofs stand on them (`BuildingRiseCoverage`).
+    pub building_rise: &'a crate::tiles::buildings::BuildingRiseCoverage,
 }
 
 /// Floats per road glyph record (`RoadGlyphRecord` in `label-text.wgsl`):
@@ -85,7 +93,7 @@ pub const ROAD_GLYPH_FLOATS: usize = 8;
 const ROAD_PRIORITY_BASE: i32 = 1_000_000_000;
 
 /// Everything the projection is a function of.
-type CameraFingerprint = [f64; 13];
+type CameraFingerprint = [f64; 14];
 
 fn camera_fingerprint(frame: &LabelFrameInput) -> CameraFingerprint {
     let state = &frame.camera_state;
@@ -103,6 +111,8 @@ fn camera_fingerprint(frame: &LabelFrameInput) -> CameraFingerprint {
         frame.globe.radius,
         frame.globe.pan_x,
         frame.globe.pan_y,
+        // The labels on the roofs rise with the buildings.
+        frame.building_rise.signature(),
         frame.flat_render_state.render_map_size,
     ]
 }
@@ -191,6 +201,11 @@ impl BaseLabelPrepare {
         }
     }
 
+    /// The settings the labels are decided by now.
+    pub fn settings(&self) -> &LabelBaseSettings {
+        &self.settings
+    }
+
     /// New settings, the road names kept as they are.
     pub fn set_settings(&mut self, settings: LabelBaseSettings) {
         self.settings = LabelBaseSettings { road_names: self.settings.road_names, ..settings };
@@ -214,6 +229,12 @@ impl BaseLabelPrepare {
     /// The labels the last solve kept, index-aligned with the set.
     pub fn collision_visibility(&self) -> &[u8] {
         &self.collision_visible
+    }
+
+    /// Where each label draws in the render world, index-aligned with the
+    /// set: its anchor, lifted onto its roof on the flat map. Zero for none.
+    pub fn anchors(&self) -> &[[f32; 3]] {
+        &self.anchors
     }
 
     /// The labels' fades, index-aligned with the set.
@@ -431,7 +452,7 @@ impl BaseLabelPrepare {
         };
         let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors };
         if frame.flat {
-            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, spans, &mut out);
+            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, spans, &mut out);
         } else {
             // The sphere's frame constants; its world matrix does not depend on the camera.
             let constants = GlobeFrameConstants::new(&frame.globe, &map_geo::matrix::IDENTITY);

@@ -152,8 +152,7 @@ pub fn is_within_look_at_block(tile: T, mercator: [f64; 2]) -> bool {
 /// from zoom 0 to 1: the labels of the first zoom come in as the camera
 /// leaves the whole planet.
 pub fn overview_fade_alpha(zoom: f64) -> f64 {
-    let t = zoom.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    map_geo::ease::smooth(zoom)
 }
 
 #[cfg(test)]

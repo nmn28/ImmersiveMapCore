@@ -118,9 +118,7 @@ impl ProtomapsBasemapDefaultMapStyle {
         props: &FeatureProperties<'_, '_>,
     ) -> FeatureStyle {
         let visibility = &self.theme.label_visibility;
-        // The slot of the theme's labels the place is set in, read from the
-        // plane's labels and, for the colours on the globe, from the
-        // globe's. The name of a land goes away where the land no longer
+        // The slot of the theme's labels the place is set in. The name of a land goes away where the land no longer
         // fits the view (`LabelVisibility::country_maximum_zoom`,
         // `region_maximum_zoom`).
         let (slot, max_camera_zoom): (LabelSlot, f32) = match kind {
@@ -137,7 +135,7 @@ impl ProtomapsBasemapDefaultMapStyle {
             // A macrohood, a neighbourhood.
             _ => (LabelSlot::District, f32::INFINITY),
         };
-        let mut appearance = *slot.appearance(&self.theme.labels);
+        let mut appearance = slot.appearance(&self.theme.labels).clone();
         // A national capital is a city carrying the `capital` attribute.
         if kind == Some("locality") && kind_detail == Some("city") && self.is_capital(props) {
             appearance.size_points += 1.5;
@@ -160,7 +158,7 @@ impl ProtomapsBasemapDefaultMapStyle {
     /// of the water's own hue (the theme's water label), the letters spaced
     /// out.
     pub fn water_label_style(&self, kind: Option<&str>, props: &FeatureProperties<'_, '_>, tile_zoom: i32) -> FeatureStyle {
-        let mut appearance = self.theme.labels.water;
+        let mut appearance = self.theme.labels.water.clone();
         if kind == Some("ocean") {
             appearance.size_points += 3.0;
         }
@@ -251,7 +249,7 @@ impl ProtomapsBasemapDefaultMapStyle {
         min_camera_zoom = min_camera_zoom.max(visibility.poi_minimum_zoom as f32);
 
         let is_landmark = Self::is_landmark_poi(kind);
-        let appearance = self.theme.labels.poi;
+        let appearance = &self.theme.labels.poi;
         let key = match kind {
             Some("peak" | "volcano") => 74,
             Some("aerodrome") => 75,
@@ -262,7 +260,7 @@ impl ProtomapsBasemapDefaultMapStyle {
         self.point_label(
             key,
             Self::poi_band(kind),
-            &appearance,
+            appearance,
             LabelColors { fill: self.poi_category_color(kind), stroke: BasemapColor::Label(LabelSlot::Poi, LabelPart::Stroke) },
             PointLabelOptions {
                 rank: self.min_zoom_rank(props),
@@ -283,7 +281,7 @@ impl ProtomapsBasemapDefaultMapStyle {
         if facts.label().is_none() {
             return FeatureStyle::Hidden;
         }
-        let mut appearance = self.theme.labels.poi;
+        let mut appearance = self.theme.labels.poi.clone();
         appearance.size_points -= 2.0;
         appearance.weight = LabelFontWeight::Thin;
         let visibility = &self.theme.label_visibility;
@@ -413,10 +411,7 @@ impl ProtomapsBasemapDefaultMapStyle {
         }
     }
 
-    /// A point label of an appearance in a collision band. `globe_appearance`
-    /// is the slot of the globe's labels the label's colours on the globe
-    /// come from, `None` for a label never on the globe (a POI, an address)
-    /// or a theme whose globe wears the plane's labels. A label with an
+    /// A point label of an appearance in a collision band. A label with an
     /// icon is a POI's: its plate and its name fade with the POIs
     /// (`LabelOpacity::pois`). The options' collision rank is the band's.
     pub fn point_label(

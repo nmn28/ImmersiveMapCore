@@ -71,9 +71,6 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
 
     match preset {
         EndureStylePreset::Light => {
-            set_path(&mut root, &["mapStyle", "theme", "globeLayers"], Json::Null);
-            set_path(&mut root, &["mapStyle", "theme", "globeLabels"], Json::Null);
-
             // Earth, water, parks/greenery, sand, urban landuse
             set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#e2dfda", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#80deea", 1.0));
@@ -103,9 +100,6 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
         }
 
         EndureStylePreset::Dark => {
-            set_path(&mut root, &["mapStyle", "theme", "globeLayers"], Json::Null);
-            set_path(&mut root, &["mapStyle", "theme", "globeLabels"], Json::Null);
-
             // Earth, water, parks/greenery, sand, urban landuse
             set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#1f1f1f", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#31353f", 1.0));
@@ -138,9 +132,6 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
         }
 
         EndureStylePreset::AncientLight => {
-            set_path(&mut root, &["mapStyle", "theme", "globeLayers"], Json::Null);
-            set_path(&mut root, &["mapStyle", "theme", "globeLabels"], Json::Null);
-
             // Antique parchment earth + pale teal water + muted waterways/wetlands
             set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#efe5d2", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#c4d6dc", 1.0));
@@ -164,9 +155,6 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
         }
 
         EndureStylePreset::AncientDark => {
-            set_path(&mut root, &["mapStyle", "theme", "globeLayers"], Json::Null);
-            set_path(&mut root, &["mapStyle", "theme", "globeLabels"], Json::Null);
-
             // Dark antique earth + deep ocean + muted slate waterways
             set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#12151b", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#0a121a", 1.0));
@@ -205,7 +193,6 @@ fn suppress_modern_human_layers(root: &mut Json) {
     set_path(root, &["mapStyle", "theme", "layers", "overviewRoads", "major"], transparent_rgba());
     set_path(root, &["mapStyle", "theme", "layers", "overviewRoads", "minor"], transparent_rgba());
     set_path(root, &["mapStyle", "theme", "roadMetrics", "overviewOpacity"], json!(0.0));
-    set_path(root, &["mapStyle", "theme", "roadMetrics", "globeOpacity"], json!(0.0));
 
     set_path(root, &["mapStyle", "theme", "features", "buildingFillColor"], transparent_rgba());
     set_path(root, &["mapStyle", "theme", "features", "buildingExtrusion"], json!(false));

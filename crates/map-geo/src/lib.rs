@@ -19,6 +19,7 @@
 // which pass NaN through or reject it where `clamp` would panic.
 #![allow(clippy::manual_clamp, clippy::neg_cmp_op_on_partial_ord)]
 
+pub mod ease;
 pub mod frustum;
 pub mod matrix;
 pub mod projection;

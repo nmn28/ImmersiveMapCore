@@ -8,7 +8,7 @@ use crate::style::{
     TreePointStyle,
 };
 use crate::style::default::RouteShields;
-use crate::{Float3, Float4};
+use crate::support::{RgbCurve, RgbaCurve};
 
 /// The look of the built-in style (the Protomaps basemap) as plain values:
 /// the colour of every layer and road class, the building fill, the label
@@ -17,9 +17,10 @@ use crate::{Float3, Float4};
 /// value of its own, and an app recolours the map by changing a field of the
 /// theme its file holds, never the layer logic (`apply`).
 ///
-/// Colours are RGBA in 0...1. The colours of the fills, the lines and the
-/// buildings (`layers`, `globe_layers`, `FeatureStyles::building_fill_color`)
-/// are the style's palette (`BasemapColor`), which the frame reads: a change
+/// Colours are RGBA in 0...1, each a curve of the camera zoom (`RgbaCurve`):
+/// one colour at every zoom, or stops it runs between. They follow the zoom
+/// alone and know nothing of the globe. The colours of the fills, the lines,
+/// the buildings, the labels and the route signs are the style's palette (`BasemapColor`), which the frame reads: a change
 /// of them recolours an open map at once, with no tile prepared again,
 /// unless it makes a colour opaque or translucent. Every other value feeds
 /// the cache fingerprint, so a change rebakes the prepared tiles by itself,
@@ -28,34 +29,15 @@ use crate::{Float3, Float4};
 ///
 /// The theme is the serde entry point the browser configures the built-in
 /// style with: JSON field names are the engine's property names in camel
-/// case (`labelVisibility`, `roadMetrics`, `globeLayers`), the shape a style
+/// case (`labelVisibility`, `roadMetrics`, `routeShields`), the shape a style
 /// file's settings have (`map_style_file::to_engine_json`). Every field is
 /// read: a theme that leaves one out is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProtomapsBasemapTheme {
     pub labels: LabelStyles,
-    /// The labels the globe wears, `None` for `labels`: the fill and the
-    /// halo of a name on the globe's view, the unroll into the plane
-    /// included, come from here and the plane's from `labels`, handed over
-    /// with the globe's air at the end of the unroll
-    /// (`LabelTextStyle::sphere_fill_color`, `sphere_stroke_color`). The
-    /// size, the weight, the halo's width and the opacity are always those
-    /// of `labels`. The night (`presets/night.imstyle`) sets the day's
-    /// here, with `globe_layers`. Baked into the prepared tiles, so a change re-parses
-    /// them.
-    pub globe_labels: Option<LabelStyles>,
     pub label_visibility: LabelVisibility,
     pub layers: LayerStyles,
-    /// The palette the globe wears, `None` for `layers`: the ground of the
-    /// globe's view, the unroll into the plane included, takes its colours
-    /// from here and the plane from `layers`, handed over with the globe's
-    /// air at the end of the unroll (`PaletteColor::globe_color`). The night
-    /// (`presets/night.imstyle`) sets the day's here, so the planet keeps its daylight and its
-    /// sun while the map in it is dark. The caps past the poles follow it.
-    /// Its colours are the palette's, read by the frame, so a change of them
-    /// shows at once.
-    pub globe_layers: Option<LayerStyles>,
     pub features: FeatureStyles,
     pub road_metrics: RoadMetrics,
     pub route_shields: RouteShields,
@@ -71,11 +53,11 @@ pub struct ProtomapsBasemapTheme {
 }
 
 /// How one class of label looks.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelAppearance {
-    pub fill_color: Float3,
-    pub stroke_color: Float3,
+    pub fill_color: RgbCurve,
+    pub stroke_color: RgbCurve,
     /// Halo width as a fraction of the em, so it tracks the text size.
     pub halo_em: f32,
     /// Em size in layout points, not device pixels: the engine multiplies
@@ -104,7 +86,7 @@ pub struct LabelAppearance {
 }
 
 /// The appearance of every class of label.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelStyles {
     pub city: LabelAppearance,
@@ -129,60 +111,40 @@ pub struct LabelStyles {
     /// The fill of a house number: `poi`'s appearance otherwise, two points
     /// smaller and thin, in this grey, so a number reads as a detail of the
     /// street and not as a place.
-    pub address_fill_color: Float3,
+    pub address_fill_color: RgbCurve,
 }
 
 /// The colours of the POI icons' plates, one per category of place, RGB in
 /// `0...1`: the icon stands white on the plate, and the POI's name is set
 /// in the same colour. The categories are the built-in style's reading of
 /// the basemap's POI kinds (`ProtomapsBasemapDefaultMapStyle::poi_category_color`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoiCategoryColors {
     /// Restaurants and fast food.
-    pub food: Float3,
+    pub food: RgbCurve,
     /// Cafés and bakeries.
-    pub coffee: Float3,
+    pub coffee: RgbCurve,
     /// Bars, pubs and clubs.
-    pub bar: Float3,
+    pub bar: RgbCurve,
     /// Shops and markets.
-    pub shop: Float3,
+    pub shop: RgbCurve,
     /// Hotels and hostels.
-    pub hotel: Float3,
+    pub hotel: RgbCurve,
     /// Hospitals, pharmacies and clinics.
-    pub health: Float3,
+    pub health: RgbCurve,
     /// Schools, universities and libraries.
-    pub education: Float3,
+    pub education: RgbCurve,
     /// Museums, theatres and attractions.
-    pub culture: Float3,
+    pub culture: RgbCurve,
     /// Parks, gardens and sports grounds.
-    pub leisure: Float3,
+    pub leisure: RgbCurve,
     /// Stations, stops, fuel and parking.
-    pub transport: Float3,
+    pub transport: RgbCurve,
     /// Offices and public services.
-    pub civic: Float3,
+    pub civic: RgbCurve,
     /// Places of worship.
-    pub worship: Float3,
-}
-
-impl PoiCategoryColors {
-    /// Every plate, in the order declared.
-    pub fn colors(&self) -> [Float3; 12] {
-        [
-            self.food,
-            self.coffee,
-            self.bar,
-            self.shop,
-            self.hotel,
-            self.health,
-            self.education,
-            self.culture,
-            self.leisure,
-            self.transport,
-            self.civic,
-            self.worship,
-        ]
-    }
+    pub worship: RgbCurve,
 }
 
 /// The zoom a POI category waits for, whatever the basemap ranks the POI
@@ -332,22 +294,22 @@ impl RoadClass {
 
 /// One colour per road class, plus the rail, the casing and the paint on
 /// the asphalt.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoadLayerStyles {
-    pub motorway: Float4,
-    pub trunk: Float4,
-    pub primary: Float4,
-    pub secondary: Float4,
-    pub tertiary: Float4,
-    pub minor: Float4,
-    pub service: Float4,
-    pub path: Float4,
-    pub rail: Float4,
+    pub motorway: RgbaCurve,
+    pub trunk: RgbaCurve,
+    pub primary: RgbaCurve,
+    pub secondary: RgbaCurve,
+    pub tertiary: RgbaCurve,
+    pub minor: RgbaCurve,
+    pub service: RgbaCurve,
+    pub path: RgbaCurve,
+    pub rail: RgbaCurve,
     /// The paint on the asphalt: the arrows of a one-way street. Fully
     /// opaque, since two overlapping quads of a translucent colour composite
     /// twice and stamp a denser patch.
-    pub marking: Float4,
+    pub marking: RgbaCurve,
 }
 
 /// One value per road class (`RoadClass`), `other` standing for every road
@@ -424,15 +386,6 @@ pub struct RoadMetrics {
     /// ground colours stay the picture over a country view, and the roads
     /// blend until `symbol_zoom`.
     pub overview_opacity: f32,
-    /// The opacity of the overview stroke on the globe, `0...1`: a veil the
-    /// globe's view lays over the roads, so the painted ground stays the
-    /// picture of a continent and the roads a net over it. 0.6 in the day's file.
-    /// One is the same stroke as on the plane. It holds through the globe's
-    /// view and its unroll into the plane, is handed over with the globe's
-    /// air at the end of the unroll, and the plane never has it, whatever
-    /// `overview_opacity` says there. The engine blends each stroke once on
-    /// the globe, so the veil never darkens where two strokes cross.
-    pub globe_opacity: f32,
     /// The camera zoom from which a road's width is fixed on the ground
     /// instead of on screen. Up to it a road is a symbol of
     /// `symbol_width_points`. Past it the road keeps the ground width the
@@ -466,48 +419,48 @@ pub struct RoadMetrics {
 /// grows is a green, so a cream on the map is dry ground and nothing else.
 /// Every value is baked into the prepared tiles, so a change re-parses
 /// them.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BiomeStyles {
     /// `tropical_moist_forest`: the Amazon, the Congo, Southeast Asia.
-    pub tropical_moist_forest: Float4,
+    pub tropical_moist_forest: RgbaCurve,
     /// `tropical_dry_forest`: the deciduous forests of India, Mexico, the
     /// Chaco.
-    pub tropical_dry_forest: Float4,
+    pub tropical_dry_forest: RgbaCurve,
     /// `tropical_conifer_forest`: the pine forests of Mexico and the
     /// Caribbean.
-    pub tropical_conifer_forest: Float4,
+    pub tropical_conifer_forest: RgbaCurve,
     /// `temperate_broadleaf_forest`: Europe, the eastern United States,
     /// East Asia.
-    pub temperate_broadleaf_forest: Float4,
+    pub temperate_broadleaf_forest: RgbaCurve,
     /// `temperate_conifer_forest`: the Rockies, the Cascades, the Alps,
     /// Siberia's south.
-    pub temperate_conifer_forest: Float4,
+    pub temperate_conifer_forest: RgbaCurve,
     /// `boreal_forest`: the taiga of Canada, Scandinavia and Siberia.
-    pub boreal_forest: Float4,
+    pub boreal_forest: RgbaCurve,
     /// `tropical_grassland`: the savannas of Africa, the Cerrado, northern
     /// Australia.
-    pub tropical_grassland: Float4,
+    pub tropical_grassland: RgbaCurve,
     /// `temperate_grassland`: the prairies, the pampas, the steppes.
-    pub temperate_grassland: Float4,
+    pub temperate_grassland: RgbaCurve,
     /// `flooded_grassland`: the Pantanal, the Sudd, the Okavango.
-    pub flooded_grassland: Float4,
+    pub flooded_grassland: RgbaCurve,
     /// `montane_grassland`: the Tibetan plateau, the Andean puna, the
     /// Ethiopian highlands.
-    pub montane_grassland: Float4,
+    pub montane_grassland: RgbaCurve,
     /// `tundra`: the Arctic coasts, the Antarctic shore, the high north.
-    pub tundra: Float4,
+    pub tundra: RgbaCurve,
     /// `mediterranean_scrub`: the Mediterranean, California, the Cape,
     /// southwest Australia.
-    pub mediterranean_scrub: Float4,
+    pub mediterranean_scrub: RgbaCurve,
     /// `desert`: the Sahara, Arabia, Central Asia, the Australian outback.
-    pub desert: Float4,
+    pub desert: RgbaCurve,
     /// `mangrove`: the tropical tidal forests.
-    pub mangrove: Float4,
+    pub mangrove: RgbaCurve,
     /// The forests of the tiles' own land cover and land use drawn over the
     /// biomes, from `cover_minimum_tile_zoom`: a step darker than the
     /// forest biomes, so a wood reads on them.
-    pub forest_cover: Float4,
+    pub forest_cover: RgbaCurve,
     /// The fields drawn over the biomes: the hue of the temperate forest
     /// biomes they mostly lie on, a shade lighter (the same hue and chroma,
     /// the lightness up by a twentieth), so a plain reads as open land on a
@@ -516,10 +469,10 @@ pub struct BiomeStyles {
     /// the deserts and made France read as the Sahara, and not a yellower
     /// green, which cut the fields out of the map instead of laying them on
     /// it.
-    pub farmland_cover: Float4,
+    pub farmland_cover: RgbaCurve,
     /// The bare ground (the basemap's `barren`, the sand and the rock of
     /// the land use) drawn over the biomes: the sand.
-    pub barren_cover: Float4,
+    pub barren_cover: RgbaCurve,
     /// The deepest tile zoom the biomes draw at, 7 in the day's file, the last
     /// zoom the basemap ships its land cover for. Through it the biomes
     /// paint the land in place of the tiles' own land cover and land use,
@@ -548,31 +501,6 @@ pub struct BiomeStyles {
     pub cover_fade_in_zooms: f32,
 }
 
-impl BiomeStyles {
-    /// The colours in a fixed order, for the fingerprint.
-    pub fn colors(&self) -> [Float4; 17] {
-        [
-            self.tropical_moist_forest,
-            self.tropical_dry_forest,
-            self.tropical_conifer_forest,
-            self.temperate_broadleaf_forest,
-            self.temperate_conifer_forest,
-            self.boreal_forest,
-            self.tropical_grassland,
-            self.temperate_grassland,
-            self.flooded_grassland,
-            self.montane_grassland,
-            self.tundra,
-            self.mediterranean_scrub,
-            self.desert,
-            self.mangrove,
-            self.forest_cover,
-            self.farmland_cover,
-            self.barren_cover,
-        ]
-    }
-}
-
 /// The road network of the globe's overview: the Natural Earth 1:10m roads
 /// the engine lays into the tiles of the overview zooms (layer `road`) in
 /// place of the basemap's own roads, which at those zooms are the motorways
@@ -580,18 +508,17 @@ impl BiomeStyles {
 /// tile zoom 6. The network is one continuous line per road, ranked 3
 /// (continental) to 7 (regional), and draws through `maximum_tile_zoom`,
 /// where the basemap's trunks take over. The roads of the map's own tiles
-/// are hidden through that zoom. The same tones are what the basemap's own
-/// overview strokes wear on the globe past the network's zoom, through the
-/// unroll into the plane, where the asphalt arrives. Every value is baked
-/// into the prepared tiles, so a change re-parses them.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// are hidden through that zoom. The colours are read by the frame, every
+/// other value is baked into the prepared tiles, so a change of it re-parses
+/// them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverviewRoadStyles {
     /// The main roads, rank up to `major_maximum_rank`: the yellow of an
     /// atlas's highways over the painted land.
-    pub major: Float4,
+    pub major: RgbaCurve,
     /// The rest of the network, thinner and paler.
-    pub minor: Float4,
+    pub minor: RgbaCurve,
     pub major_width_points: f32,
     pub minor_width_points: f32,
     /// The last rank that draws as a main road, 4 in the day's file: the
@@ -607,7 +534,7 @@ pub struct OverviewRoadStyles {
 /// engine's tree model stood over the fills, each kind at its own spacing
 /// and height, `None` for a kind that grows none. When they draw is the
 /// settings'. Baked into the prepared tiles, so a change re-parses them.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeStyles {
     /// The trees of a wood or a forest (`landuse` forest and wood): a close
@@ -653,21 +580,21 @@ impl TreeStyles {
 
 /// The colours of the ground, the boundaries and the roads, with the
 /// overview's biomes and road network and the trees.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerStyles {
-    pub land: Float4,
-    pub water: Float4,
-    pub wood: Float4,
-    pub grass: Float4,
-    pub farmland: Float4,
-    pub ice: Float4,
-    pub sand: Float4,
-    pub wetland: Float4,
-    pub residential: Float4,
-    pub industrial: Float4,
-    pub boundary: Float4,
-    pub aeroway: Float4,
+    pub land: RgbaCurve,
+    pub water: RgbaCurve,
+    pub wood: RgbaCurve,
+    pub grass: RgbaCurve,
+    pub farmland: RgbaCurve,
+    pub ice: RgbaCurve,
+    pub sand: RgbaCurve,
+    pub wetland: RgbaCurve,
+    pub residential: RgbaCurve,
+    pub industrial: RgbaCurve,
+    pub boundary: RgbaCurve,
+    pub aeroway: RgbaCurve,
     pub roads: RoadLayerStyles,
     /// The biomes of the globe's overview, over the land of the overview
     /// zooms in place of the land cover (`BiomeStyles`).
@@ -679,10 +606,10 @@ pub struct LayerStyles {
 }
 
 /// The buildings and what stands on them.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureStyles {
-    pub building_fill_color: Float4,
+    pub building_fill_color: RgbaCurve,
     /// Whether buildings rise out of their footprints on the flat map. Off,
     /// every footprint stays a flat fill in the building colour, the way
     /// buildings draw on the globe. Baked into the prepared tiles, so a
@@ -708,16 +635,18 @@ pub struct FeatureStyles {
 impl ProtomapsBasemapTheme {
     /// The colours of the trees (`TreeStyles::palette`).
     pub fn tree_palette(&self) -> TreePalette {
-        self.layers.trees.palette
+        self.layers.trees.palette.clone()
     }
 
     /// What no tile paints, from the same palette: the land where no tile
     /// has arrived, the water past the northern rim, the ice past the
-    /// southern one. The caps are the globe's, so they wear the globe's
-    /// palette where the theme has one.
+    /// southern one.
     pub fn base_colors(&self) -> BaseColors {
-        let globe = self.globe_layers.as_ref().unwrap_or(&self.layers);
-        BaseColors { map: self.layers.land, north_cap: globe.water, south_cap: globe.ice }
+        BaseColors {
+            map: self.layers.land.clone(),
+            north_cap: self.layers.water.clone(),
+            south_cap: self.layers.ice.clone(),
+        }
     }
 
     /// A copy with the changes the closure makes: the way to state a theme
@@ -738,26 +667,6 @@ impl ProtomapsBasemapTheme {
 
     pub fn with_layers(&self, update: impl FnOnce(&mut LayerStyles)) -> ProtomapsBasemapTheme {
         self.apply(|theme| update(&mut theme.layers))
-    }
-
-    /// A copy whose globe wears its own palette, the changes made to the
-    /// globe's palette so far or, where the theme has none, to `layers`.
-    pub fn with_globe_layers(&self, update: impl FnOnce(&mut LayerStyles)) -> ProtomapsBasemapTheme {
-        self.apply(|theme| {
-            let mut globe = theme.globe_layers.unwrap_or(theme.layers);
-            update(&mut globe);
-            theme.globe_layers = Some(globe);
-        })
-    }
-
-    /// A copy whose globe wears its own labels, the changes made to the
-    /// globe's labels so far or, where the theme has none, to `labels`.
-    pub fn with_globe_labels(&self, update: impl FnOnce(&mut LabelStyles)) -> ProtomapsBasemapTheme {
-        self.apply(|theme| {
-            let mut globe = theme.globe_labels.unwrap_or(theme.labels);
-            update(&mut globe);
-            theme.globe_labels = Some(globe);
-        })
     }
 
     pub fn with_features(&self, update: impl FnOnce(&mut FeatureStyles)) -> ProtomapsBasemapTheme {
@@ -830,8 +739,8 @@ impl ProtomapsBasemapTheme {
         {
             add_appearance(&mut out, appearance);
         }
-        // The labels' colours, the POIs' plates, the house numbers' and the
-        // globe's labels are the palette's, read by the frame.
+        // The labels' colours, the POIs' plates and the house numbers' are
+        // the palette's, read by the frame.
         // Not palette values, but they change which labels are drawn, so
         // they must participate in the disk-cache identity.
         let visibility = &self.label_visibility;

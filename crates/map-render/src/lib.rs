@@ -43,7 +43,7 @@ pub use globe::GlobeLightSettings;
 pub use labels::prepare::LabelBaseSettings;
 pub use model_tiles::{ModelArchiveSettings, ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, ModelTileSubsystem, ReplacedBuildings, WantedTile};
 pub use scene_models::{SceneModelError, SceneModelSubsystem};
-pub use settings::{GestureSettings, GroundReliefSettings, MapSettings, SettingsError};
+pub use settings::{GestureSettings, GroundReliefSettings, LabelGlyphs, MapSettings, SettingsError};
 pub use map_frame::cluster::{
     CLUSTER_INPUT_STRIDE, CLUSTER_OUTPUT_STRIDE, ClusterInputPoint, ClusterOutput,
     DEFAULT_CLUSTER_MAX_ZOOM, DEFAULT_CLUSTER_RADIUS_PX, cluster_points, cluster_points_flat,

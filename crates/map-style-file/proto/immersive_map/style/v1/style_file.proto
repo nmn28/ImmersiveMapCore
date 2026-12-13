@@ -12,7 +12,9 @@ package immersive_map.style.v1;
 import "immersive_map/style/v1/settings.proto";
 
 message StyleFile {
-  // The version of this layout, 1. A reader refuses a later one.
+  // The version of this layout, 3: every colour and every number the frame
+  // reads for the look of the map is a curve of the zoom, the scene's with
+  // the style's, and a curve says how it runs. A reader refuses any other.
   uint32 format_version = 1;
   // The version of the engine that wrote the file ("0.5.0"), for the record:
   // it does not change how the file is read.

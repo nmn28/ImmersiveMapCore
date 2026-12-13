@@ -93,16 +93,20 @@ pub fn color_id(style: &FeatureStyle) -> ColorId {
     primary_pass(style).map(|pass| pass.color).unwrap_or(ColorId::TRANSPARENT)
 }
 
-/// The colour on the plane the feature's main stroke or fill draws in,
-/// read from the palette of the style that made it.
+/// A camera zoom of the country view, below every stop of the engine's
+/// files, and one past them all.
+pub const COUNTRY: f64 = 3.0;
+pub const STREETS: f64 = 14.0;
+
+/// The colour the feature's main stroke or fill draws in past the stops of
+/// the country view, read from the palette of the style that made it.
 pub fn color(rules: &impl VectorTileStyle, style: &FeatureStyle) -> [f32; 4] {
-    rules.palette().get(color_id(style)).color
+    palette_color(rules, style).resolved(STREETS)
 }
 
-/// The palette entry the feature's main stroke or fill names, its globe
-/// look included.
+/// The palette entry the feature's main stroke or fill names.
 pub fn palette_color(rules: &impl VectorTileStyle, style: &FeatureStyle) -> PaletteColor {
-    rules.palette().get(color_id(style))
+    rules.palette().get(color_id(style)).clone()
 }
 
 /// A colour of a style's palette for a test that builds a style and does

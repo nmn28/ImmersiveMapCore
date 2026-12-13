@@ -9,8 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::style::LabelTextStyle;
-use crate::support::ZoomCurve;
-use crate::{Float3, Float4};
+use crate::support::{RgbCurve, RgbaCurve, ZoomCurve};
 
 /// The colours of what no tile paints, stated by the style like every other
 /// colour of the map: the map's ground where no tile has arrived yet (the
@@ -18,13 +17,14 @@ use crate::{Float3, Float4};
 /// polar caps past the last Mercator tile row, the north continuing the
 /// open ocean and the south the ice sheet. The built-in style takes all
 /// three from its theme, so a recolour of the land, the water and the ice
-/// carries to them by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// carries to them by itself. Each is a curve of the camera zoom, read by
+/// the frame at the zoom it reads the palette at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaseColors {
-    pub map: Float4,
-    pub north_cap: Float4,
-    pub south_cap: Float4,
+    pub map: RgbaCurve,
+    pub north_cap: RgbaCurve,
+    pub south_cap: RgbaCurve,
 }
 
 /// How the ground's slopes are shaded where the relief stands, stated by
@@ -41,14 +41,14 @@ pub struct Hillshade {
     /// How strongly the slopes are shaded: 0 draws none, 1 takes a slope
     /// that faces the light square on, or turns away from it entirely, all
     /// the way to its colour. 0.76 in the day's file.
-    pub intensity: f32,
+    pub intensity: ZoomCurve,
     /// The colour a slope turned away from the light is drawn toward, RGBA
     /// in 0...1. The alpha caps how far, 0.34 in the day's file.
-    pub shadow_color: Float4,
+    pub shadow_color: RgbaCurve,
     /// The colour a slope turned toward the light is drawn toward, RGBA in
     /// 0...1. The alpha caps how far, 0.18 in the day's file: the light side of a
     /// mountain keeps the map's colour, the shade side carries the form.
-    pub highlight_color: Float4,
+    pub highlight_color: RgbaCurve,
     /// Where the shading starts to fade, in metres from the eye, by the
     /// camera zoom (read at the zoom the relief stands by): 60 km at zoom
     /// 10, 4 km at 14 and 250 m at 18 in the day's file, halving with every zoom
@@ -73,9 +73,9 @@ impl Hillshade {
     /// No shading: what a style without a relief of its own states.
     pub fn none() -> Self {
         Hillshade {
-            intensity: 0.0,
-            shadow_color: [0.0; 4],
-            highlight_color: [0.0; 4],
+            intensity: ZoomCurve::constant(0.0),
+            shadow_color: RgbaCurve::constant([0.0; 4]),
+            highlight_color: RgbaCurve::constant([0.0; 4]),
             fade_start_meters: ZoomCurve::constant(0.0),
             fade_end_meters: ZoomCurve::constant(0.0),
         }
@@ -93,7 +93,7 @@ impl Hillshade {
 /// at every zoom, a valley kilometres wide as dark from afar as from near.
 /// Drawn at frame time, never baked into the prepared tiles, so a change
 /// needs no re-parse, only the terrain tiles computed again.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerrainOcclusion {
     /// Whether the ground is darkened.
@@ -101,7 +101,7 @@ pub struct TerrainOcclusion {
     /// How dark a point the terrain hides the sky from entirely is drawn, 0
     /// to 1: 0 draws nothing, 1 draws it black. 0.6 in the day's file: a deep
     /// valley reads clearly darker, the colours of the map still show.
-    pub strength: f32,
+    pub strength: ZoomCurve,
     /// How far out the terrain is looked at for what hides the sky, in
     /// metres on the ground. 3000 in the day's file: a valley between ridges a few
     /// kilometres apart is read whole, a hill reads against its own
@@ -123,7 +123,7 @@ pub struct TerrainOcclusion {
 impl TerrainOcclusion {
     /// No darkening: nothing is computed and nothing is drawn.
     pub fn none() -> Self {
-        TerrainOcclusion { is_enabled: false, strength: 0.0, radius_meters: 0.0, directions: 4, resolution: 16 }
+        TerrainOcclusion { is_enabled: false, strength: ZoomCurve::constant(0.0), radius_meters: 0.0, directions: 4, resolution: 16 }
     }
 }
 
@@ -134,15 +134,15 @@ impl TerrainOcclusion {
 /// its underside to `crown_color` at its top, the trunk is `trunk_color`,
 /// each tree a shade lighter or darker than the next. Drawn at frame time,
 /// never baked into the prepared tiles, so a change needs no re-parse. RGB
-/// in 0...1.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// in 0...1, each a curve of the camera zoom.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreePalette {
     /// The crown's top, in the light.
-    pub crown_color: Float3,
+    pub crown_color: RgbCurve,
     /// The crown's underside, in its own shade.
-    pub crown_shade_color: Float3,
-    pub trunk_color: Float3,
+    pub crown_shade_color: RgbCurve,
+    pub trunk_color: RgbCurve,
 }
 
 /// How opaque the map's names and its POIs are, by the zoom: a factor over

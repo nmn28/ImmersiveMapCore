@@ -108,7 +108,7 @@ fn a_value_out_of_its_range_is_refused_with_its_path() {
     let problems = problems_of(day_with("scene.fog.skyColor", json!([0.2, -0.1, 3])));
     assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(
-        problems[0].starts_with("scene.fog.skyColor.g: -0.1"),
+        problems[0].starts_with("scene.fog.skyColor[zoom 0].g: -0.1"),
         "{problems:?}"
     );
     let problems = problems_of(day_with("tiles.groundRelief.exaggeration", json!(-2)));
@@ -167,14 +167,50 @@ fn a_curve_needs_a_stop_and_a_list_item_every_field() {
     );
 }
 
+/// A colour is one at every zoom, written bare, or stops of its own with a
+/// way to run between them, and each is checked as a bare one is.
+#[test]
+fn a_colour_is_a_curve_of_the_zoom() {
+    let water = "mapStyle.theme.layers.water";
+    let steps = json!({ "0": [0, 0, 0, 1], "5": [1, 1, 1, 1], "6.5": [0.5, 0, 0.5, 1], "interpolation": "step" });
+    for value in [json!([0.1, 0.2, 0.3, 1]), steps, json!({ "3": [0.1, 0.2, 0.3, 1] })] {
+        let settings = day_with(water, value);
+        let back = read(&write(&file_of(&settings))).expect("the file reads");
+        assert_eq!(to_engine_json(&back.settings), settings);
+    }
+    // One stop at zoom 0 is the bare colour.
+    let stop = from_engine_json(&day_with(water, json!({ "0": [0, 0, 0, 1], "interpolation": "smooth" }))).unwrap();
+    assert_eq!(to_engine_json(&stop), day_with(water, json!([0, 0, 0, 1])));
+
+    let problems = problems_of(day_with(water, json!({ "0": [0, 0, 0, 1], "25": [0, 2, 0, 1] })));
+    assert_eq!(
+        problems,
+        [
+            "mapStyle.theme.layers.water[zoom 25]: 25 is out of its range 0…24",
+            "mapStyle.theme.layers.water[zoom 25].g: 2 is out of its range 0…1"
+        ]
+    );
+    let problems = problems_of(day_with(water, json!({ "0": [0, 0, 0, 1], "interpolation": "geometric" })));
+    assert_eq!(problems, ["mapStyle.theme.layers.water.interpolation: a colour does not run geometrically"]);
+    let error = from_engine_json(&day_with(water, json!({ "0": [0, 0, 0, 1], "interpolation": "bouncy" }))).unwrap_err();
+    assert_eq!(error.to_string(), "mapStyle.theme.layers.water.interpolation: \"bouncy\" is not one of the values");
+}
+
 #[test]
 fn what_is_not_a_style_file_is_refused() {
     assert_eq!(read(b"{\"scene\":{}}"), Err(ReadError::NotAStyleFile));
     let mut later = write(&StyleFile::new("9.0.0"));
-    // format_version is field 1, a varint: 08 01 → 08 02.
+    // format_version is field 1, a varint.
     assert_eq!(&later[4..6], &[0x08, FORMAT_VERSION as u8]);
-    later[5] = 2;
-    assert_eq!(read(&later), Err(ReadError::UnsupportedFormatVersion(2)));
+    later[5] = FORMAT_VERSION as u8 + 1;
+    assert_eq!(read(&later), Err(ReadError::UnsupportedFormatVersion(FORMAT_VERSION + 1)));
+    // A layout that does not decode by this schema is named as well, not
+    // called damaged: format 1 held a colour where a curve is now.
+    let mut earlier = MAGIC.to_vec();
+    earlier.extend([0x08, 1, 0x1a, 0x7f]);
+    assert_eq!(read(&earlier), Err(ReadError::UnsupportedFormatVersion(1)));
+    earlier[5] = FORMAT_VERSION as u8;
+    assert!(matches!(read(&earlier), Err(ReadError::Malformed(_))));
 }
 
 #[test]
@@ -272,7 +308,7 @@ fn the_table_carries_how_soon_a_setting_applies() {
     };
     assert_eq!(field("Settings", "mapStyle")["apply"], "tiles");
     assert_eq!(field("LabelAppearance", "fillColor")["apply"], "frame");
-    assert_eq!(field("ProtomapsBasemapTheme", "globeLayers")["apply"], "frame");
+    assert_eq!(field("ProtomapsBasemapTheme", "layers")["apply"], "frame");
     assert_eq!(field("PostProcessingSettings", "multisampleCount")["apply"], "renderer");
     assert!(field("LabelAppearance", "sizePoints").get("apply").is_none());
 }

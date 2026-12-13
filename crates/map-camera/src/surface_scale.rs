@@ -26,8 +26,7 @@ pub const PROXIMITY_ACTIVATION_SPAN: f64 = 1.0;
 
 /// 0 below the activation zoom, 1 a span above it, smooth between.
 pub fn proximity_activation(zoom: f64) -> f64 {
-    let progress = ((zoom - PROXIMITY_ACTIVATION_ZOOM) / PROXIMITY_ACTIVATION_SPAN).max(0.0).min(1.0);
-    progress * progress * (3.0 - 2.0 * progress)
+    map_geo::ease::smooth((zoom - PROXIMITY_ACTIVATION_ZOOM) / PROXIMITY_ACTIVATION_SPAN)
 }
 
 /// The factor on the camera's distance to the view centre, so the globe

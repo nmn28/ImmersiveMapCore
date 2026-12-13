@@ -72,8 +72,7 @@ pub fn horizon_alpha(world: [f64; 3], eye: [f64; 3], transition: f64, radius: f6
     let dot = (world[0] * to_eye[0] + world[1] * to_eye[1] + (world[2] + unroll_radius) * to_eye[2]) / normalization;
     let threshold = unroll_radius * unroll_radius / normalization;
     let band = 0.03;
-    let t = ((dot - threshold + band) / (2.0 * band)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    crate::ease::smoothstep(threshold - band, threshold + band, dot)
 }
 
 #[cfg(test)]

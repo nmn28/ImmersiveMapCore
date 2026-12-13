@@ -13,14 +13,13 @@
 //! the mountains' own air.
 
 use map_camera::{PresentationSettings, SurfaceMode};
-use map_style::support::{ZoomCurve, ZoomCurveInterpolation};
+use map_style::support::ZoomCurve;
 
+use crate::horizon::SKY_GRADIENT_RADIANS;
 use crate::scene::{FogSettings, GroundFogSettings};
 
 /// `GroundFog` in ground-fog.wgsl: five vec4f.
 pub const GROUND_FOG_BYTES: u64 = 80;
-/// The plane's sky glow width (`horizon::SKY_GRADIENT_RADIANS`), which the fog takes above the line.
-const SKY_GRADIENT_RADIANS: f64 = 2.5 * std::f64::consts::PI / 180.0;
 /// The share of the unroll's span, in zoom, the fog comes in over past the zoom the plane takes over.
 pub const MORPH_FADE_SPAN_SHARE: f64 = 0.1;
 
@@ -79,17 +78,16 @@ pub fn morph_fade(presentation: &PresentationSettings, zoom: f64) -> f64 {
     let span = presentation.automatic_transition_span.max(0.0);
     let plane_zoom = presentation.automatic_transition_start_zoom + span;
     let width = (span * MORPH_FADE_SPAN_SHARE).max(1e-6);
-    let t = ((zoom - plane_zoom) / width).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    map_geo::ease::smooth((zoom - plane_zoom) / width)
 }
 
 /// The fog a frame draws with.
 pub fn resolve(input: &GroundFogInput) -> GroundFogUniform {
     let fog = input.fog;
     let zoom = input.zoom;
-    let length = |curve: &ZoomCurve| f64::from(curve.value_with(zoom, ZoomCurveInterpolation::Geometric)).max(0.0);
+    let length = |curve: &ZoomCurve| curve.value_f64(zoom).max(0.0);
     let strength = morph_fade(input.presentation, zoom) * if fog.is_enabled { 1.0 } else { 0.0 };
-    let maximum_opacity = f64::from(fog.maximum_opacity.value(zoom)).clamp(0.0, 1.0);
+    let maximum_opacity = fog.maximum_opacity.value_f64(zoom).clamp(0.0, 1.0);
     let units_per_meter = input.world_units_per_meter;
     // Not a number counts as none.
     let positive = |value: f64| value > 0.0 && value.is_finite();
@@ -98,7 +96,8 @@ pub fn resolve(input: &GroundFogInput) -> GroundFogUniform {
     }
     let sky = input.sky;
     let takes_sky = fog.takes_sky_color && sky.is_enabled;
-    let color = fog.color.unwrap_or(sky.horizon_color);
+    let color = fog.color.as_ref().unwrap_or(&sky.horizon_color).value_f64(zoom);
+    let sky_color = sky.sky_color.value_f64(zoom);
     let eye = input.eye;
     let base_altitude = if fog.heights_from_sea_level { fog.base_altitude_meters } else { 0.0 };
     GroundFogUniform {
@@ -106,7 +105,7 @@ pub fn resolve(input: &GroundFogInput) -> GroundFogUniform {
         color_and_density: [color[0], color[1], color[2], length(&fog.density_per_kilometer) / 1000.0],
         eye_and_meters_per_unit: [eye[0], eye[1], eye[2], 1.0 / units_per_meter],
         parameters: [length(&fog.height_meters).max(1e-3), length(&fog.start_distance_meters), maximum_opacity, strength],
-        sky_color_and_gradient: [sky.sky_color[0], sky.sky_color[1], sky.sky_color[2], if takes_sky { SKY_GRADIENT_RADIANS } else { 0.0 }],
+        sky_color_and_gradient: [sky_color[0], sky_color[1], sky_color[2], if takes_sky { SKY_GRADIENT_RADIANS } else { 0.0 }],
         // Off the relief the plane is the datum, at altitude zero.
         start_softness: [length(&fog.start_softness_meters), 0.0, base_altitude, 0.0],
     }
@@ -140,7 +139,7 @@ mod tests {
         let (fog, sky) = (crate::settings::day().scene.ground_fog, crate::settings::day().scene.fog);
         let uniform = resolve(&input(&fog, &sky, &presentation, SurfaceMode::Flat, 12.0));
         // At a stop the curves give the stop's value: 0.06 per kilometer, 8 km, from 40 km, over 150 km.
-        assert_eq!(&uniform.color_and_density[..3], &sky.horizon_color);
+        assert_eq!(&uniform.color_and_density[..3], &sky.horizon_color.value_f64(12.0));
         assert!((uniform.color_and_density[3] - 0.06e-3).abs() < 1e-9);
         assert!((uniform.parameters[0] - 8000.0).abs() < 1e-3 && (uniform.parameters[1] - 40_000.0).abs() < 1e-3);
         assert_eq!([uniform.parameters[2], uniform.parameters[3]], [1.0, 1.0]);
@@ -151,9 +150,9 @@ mod tests {
         let between = resolve(&input(&fog, &sky, &presentation, SurfaceMode::Flat, 14.0));
         assert!((between.parameters[0] - (8000.0f64 * 150.0).sqrt()).abs() < 1.0, "{}", between.parameters[0]);
         // A colour of its own, and the sky's above the line when asked.
-        let own = GroundFogSettings { color: Some([0.5, 0.4, 0.3]), takes_sky_color: true, ..crate::settings::day().scene.ground_fog };
+        let own = GroundFogSettings { color: Some([0.5, 0.4, 0.3].into()), takes_sky_color: true, ..crate::settings::day().scene.ground_fog };
         let uniform = resolve(&input(&own, &sky, &presentation, SurfaceMode::Flat, 12.0));
-        assert_eq!(&uniform.color_and_density[..3], &[0.5, 0.4, 0.3]);
+        assert_eq!(&uniform.color_and_density[..3], &[0.5f32, 0.4, 0.3].map(f64::from));
         assert!((uniform.sky_color_and_gradient[3] - SKY_GRADIENT_RADIANS).abs() < 1e-12);
     }
 

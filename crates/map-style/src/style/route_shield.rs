@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::style::{ColorId, LabelFontWeight};
-use crate::Float3;
+use crate::support::RgbCurve;
 
 /// The outline of a route sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -70,8 +70,8 @@ pub struct RouteShieldSign<C> {
 /// palette (`Palette`).
 pub type RouteShieldAppearance = RouteShieldSign<ColorId>;
 
-/// The sign as a theme states it: its colours are RGB in 0...1.
-pub type RouteShieldLook = RouteShieldSign<Float3>;
+/// The sign as a theme states it: its colours are curves of RGB in 0...1.
+pub type RouteShieldLook = RouteShieldSign<RgbCurve>;
 
 impl<'de> Deserialize<'de> for RouteShieldLook {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -79,16 +79,16 @@ impl<'de> Deserialize<'de> for RouteShieldLook {
     }
 }
 
-impl<C: Copy> RouteShieldSign<C> {
+impl<C: Clone> RouteShieldSign<C> {
     /// A rectangular plate of a colour with a number of a colour, its
     /// border the plate's own colour and of no width, corners of a fifth of
     /// the em, a padding of 0.35 em, no band.
     pub fn new(fill_color: C, text_color: C) -> Self {
         RouteShieldSign {
             shape: RouteShieldShape::Rectangle,
+            border_color: fill_color.clone(),
             fill_color,
             text_color,
-            border_color: fill_color,
             border_em: 0.0,
             corner_radius_em: 0.2,
             padding_em: 0.35,
@@ -135,21 +135,22 @@ impl<C: Copy> RouteShieldSign<C> {
 #[serde(rename_all = "camelCase")]
 struct RouteShieldAppearanceRepr {
     shape: RouteShieldShape,
-    fill_color: Float3,
-    text_color: Float3,
-    border_color: Option<Float3>,
+    fill_color: RgbCurve,
+    text_color: RgbCurve,
+    border_color: Option<RgbCurve>,
     border_em: f32,
     corner_radius_em: f32,
     padding_em: f32,
-    header_color: Option<Float3>,
+    header_color: Option<RgbCurve>,
     header_fraction: f32,
 }
 
 impl From<RouteShieldAppearanceRepr> for RouteShieldLook {
     fn from(repr: RouteShieldAppearanceRepr) -> Self {
+        let border_color = repr.border_color.unwrap_or_else(|| repr.fill_color.clone());
         RouteShieldLook::new(repr.fill_color, repr.text_color)
             .shape(repr.shape)
-            .border(repr.border_color.unwrap_or(repr.fill_color), repr.border_em)
+            .border(border_color, repr.border_em)
             .corner_radius_em(repr.corner_radius_em)
             .padding_em(repr.padding_em)
             .header(repr.header_color)

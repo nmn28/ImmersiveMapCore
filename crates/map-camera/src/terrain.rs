@@ -50,8 +50,7 @@ pub fn clearance_margin(rise: f64, clearance: f64) -> f64 {
     if !(clearance > 0.0) || !(rise > 0.0) {
         return 0.0;
     }
-    let t = (rise / clearance).min(1.0);
-    clearance * t * t * (3.0 - 2.0 * t)
+    clearance * map_geo::ease::smooth(rise / clearance)
 }
 
 impl TerrainFollow<'_> {

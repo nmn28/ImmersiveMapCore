@@ -10,9 +10,7 @@
 /// The Swift `TilePolygonStyle`, 8 bytes: the colour's place in the frame's
 /// palette and the flags the tile's passes were chosen by. The colour itself
 /// is the palette's (`palette[style.paletteIndex]`), resolved on the CPU for
-/// the frame, the globe's look handed over to the plane's and a look
-/// switched at a camera zoom included, so the GPU decides nothing of a
-/// colour. Every module that draws a tile declares the palette, an
+/// the frame at the camera's zoom, so the GPU decides nothing of a colour. Every module that draws a tile declares the palette, an
 /// `array<vec4f>` in its frame group: binding 9 of the tile frame
 /// (`kTilePaletteBinding`), binding 7 of the standing frame.
 struct Style {

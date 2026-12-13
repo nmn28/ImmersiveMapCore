@@ -12,6 +12,7 @@ use map_camera::SurfaceMode;
 use map_geo::GlobeUniform;
 use map_geo::matrix::{self, Mat4};
 use map_geo::projection::{max_mercator_latitude, y_mercator_normalized};
+use map_style::support::{RgbCurve, ZoomCurve};
 
 /// The bytes of `GlobeFrame` (globe.wgsl), pinned by the tests.
 pub const GLOBE_FRAME_BYTES: u64 = 192;
@@ -96,10 +97,10 @@ pub struct GlobeLightSettings {
     pub subsolar_longitude_degrees: f64,
     /// How far the night side goes toward `night_color`, 0 to 1, by the
     /// camera zoom.
-    pub strength: map_style::support::ZoomCurve,
+    pub strength: ZoomCurve,
     /// The terminator's width, as the cosine of the sun's angle to the surface.
-    pub terminator_softness: f64,
-    pub night_color: [f64; 3],
+    pub terminator_softness: ZoomCurve,
+    pub night_color: RgbCurve,
 }
 
 /// The unit earth-fixed direction of a geographic point: y the pole axis,
@@ -142,22 +143,21 @@ impl GlobeLight {
         if surface != SurfaceMode::Spherical {
             return 0.0;
         }
-        let t = (transition / Self::MORPH_FADE_OUT_END).clamp(0.0, 1.0);
-        1.0 - t * t * (3.0 - 2.0 * t)
+        1.0 - map_geo::ease::smooth(transition / Self::MORPH_FADE_OUT_END)
     }
 
     /// The light a frame shades the globe with: the sun's direction, the
     /// strength at the camera zoom, faded out as the morph starts.
     pub fn resolve(settings: &GlobeLightSettings, direction: [f64; 3], surface: SurfaceMode, transition: f64, zoom: f64) -> GlobeLight {
-        let strength = f64::from(settings.strength.value(zoom)).clamp(0.0, 1.0) * Self::morph_fade(transition, surface);
+        let strength = settings.strength.value_f64(zoom).clamp(0.0, 1.0) * Self::morph_fade(transition, surface);
         let length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
         if !settings.is_enabled || strength <= 0.0 || length * length <= 1e-12 {
             return Self::DISABLED;
         }
-        let [r, g, b] = settings.night_color.map(|value| value.clamp(0.0, 1.0));
+        let [r, g, b] = settings.night_color.value_f64(zoom).map(|value| value.clamp(0.0, 1.0));
         GlobeLight {
             light_and_strength: [direction[0] / length, direction[1] / length, direction[2] / length, strength],
-            night_color_and_softness: [r, g, b, settings.terminator_softness.clamp(0.001, 1.0)],
+            night_color_and_softness: [r, g, b, settings.terminator_softness.value_f64(zoom).clamp(0.001, 1.0)],
         }
     }
 }
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn the_light_is_the_curves_strength_on_the_resting_globe_and_none_elsewhere() {
-        let settings = GlobeLightSettings { strength: map_style::support::ZoomCurve::new([(2.0, 0.8), (6.0, 0.2)]), ..crate::settings::day().scene.globe_light };
+        let settings = GlobeLightSettings { strength: ZoomCurve::new([(2.0, 0.8), (6.0, 0.2)]), ..crate::settings::day().scene.globe_light };
         let direction = [-0.4, -0.6, 1.0];
         let resting = GlobeLight::resolve(&settings, direction, SurfaceMode::Spherical, 0.0, 2.0);
         assert!(close(resting.light_and_strength[3], 0.8, 1e-6));

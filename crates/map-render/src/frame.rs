@@ -10,8 +10,12 @@
 //! shadow mask, the world, the scene depth's resolve, the post-processing,
 //! the overlay. This port has the world and the overlay so far; the others
 //! come with the subsystems that draw into them. The world pass draws over
-//! a depth and stencil that are cleared and never kept, the overlay over a
-//! depth of its own (the labels' halo ordering).
+//! a depth and stencil that are cleared and dropped when it ends, unless the
+//! frame keeps the depth for the overlay to test against
+//! (`FrameSetup::keeps_scene_depth`, `FrameContext::scene_depth`): the road
+//! names hidden behind the buildings. The overlay draws over a depth of its
+//! own (the labels' halo ordering). There is one sample, so the kept depth
+//! is the world's own, read through its depth aspect, and needs no resolve.
 
 use map_frame::view::View;
 
@@ -30,6 +34,20 @@ pub struct FrameRelief {
     pub world_units_per_meter: f64,
 }
 
+/// The style's base colours (`BaseColors`) as a frame draws them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameBaseColors {
+    pub map: [f32; 4],
+    pub north_cap: [f32; 4],
+    pub south_cap: [f32; 4],
+}
+
+impl FrameBaseColors {
+    pub fn resolve(colors: &map_style::style::BaseColors, camera_zoom: f64) -> FrameBaseColors {
+        FrameBaseColors { map: colors.map.value(camera_zoom), north_cap: colors.north_cap.value(camera_zoom), south_cap: colors.south_cap.value(camera_zoom) }
+    }
+}
+
 /// What every subsystem reads of a frame.
 pub struct FrameContext<'a> {
     pub frame_number: u64,
@@ -46,16 +64,13 @@ pub struct FrameContext<'a> {
     /// How far the globe's look has been handed over to the plane's
     /// (`PresentationSettings::air_handover` at the geometry's transition).
     pub globe_handover: f64,
-    /// How far the globe's look of the ground and its names has been handed
-    /// over to the plane's: the air's curve at the semantic transition on
-    /// the globe, 1 on the plane (the Swift `FrameContext.groundHandover`).
-    /// What the frame's palette is resolved by.
-    pub ground_handover: f64,
     /// The colours of the style's palette as this frame draws them, RGBA a
-    /// colour, in the palette's order (`Palette::resolve_frame` at
-    /// `ground_handover` and the planning zoom): what the tiles' shaders
-    /// read by place and the labels' records are filled from.
+    /// colour, in the palette's order (`Palette::resolve_frame` at the
+    /// planning zoom): what the tiles' shaders read by place and the labels'
+    /// records are filled from.
     pub palette: &'a [f32],
+    /// What of the map no tile paints, at the planning zoom as the palette.
+    pub base_colors: FrameBaseColors,
     /// The frame's clock, seconds: what animates without the camera, such as the stars' twinkle.
     pub time_seconds: f64,
     /// The fog on the flat map's ground, which what stands on it draws with.
@@ -66,6 +81,20 @@ pub struct FrameContext<'a> {
     pub relief: FrameRelief,
     /// 2-cascade directional shadow state for this frame.
     pub shadow: crate::shadows::FrameShadow,
+    /// The world pass's depth, kept for the overlay to test against
+    /// (`FrameSetup::keeps_scene_depth`, `FrameEngine::scene_depth`): `None`
+    /// on a frame that does not keep it. Written by the world pass, so only
+    /// the overlay may read it.
+    pub scene_depth: Option<SceneDepth>,
+}
+
+/// The world's depth as the overlay reads it: its depth aspect, and which
+/// texture it is, so a bind group over it is made again only when the
+/// texture is (a resize).
+#[derive(Debug, Clone)]
+pub struct SceneDepth {
+    pub view: wgpu::TextureView,
+    pub generation: u64,
 }
 
 /// A feature's drawing, the web's `RenderSubsystem`.
@@ -92,6 +121,10 @@ pub struct FrameSetup {
     /// What the frame draws before the subsystems add theirs.
     pub availability: RenderPassAvailability,
     pub clear_color: wgpu::Color,
+    /// Keep the world pass's depth for the overlay (`FrameContext::scene_depth`):
+    /// the road names hidden behind the buildings. Off, the depth is dropped
+    /// when the world pass ends, which a tiler GPU never writes out.
+    pub keeps_scene_depth: bool,
 }
 
 /// The formats the passes draw in, which every subsystem's pipelines are built for.
@@ -106,6 +139,10 @@ struct Attachments {
     width: u32,
     height: u32,
     world_depth_stencil: wgpu::TextureView,
+    /// The world's depth aspect alone, what the overlay samples.
+    scene_depth: wgpu::TextureView,
+    /// Counts the attachments made, so a reader of `scene_depth` knows a new texture.
+    generation: u64,
     overlay_depth: wgpu::TextureView,
 }
 
@@ -119,11 +156,12 @@ pub struct FramePlan {
 pub struct FrameEngine {
     formats: FrameFormats,
     attachments: Option<Attachments>,
+    generations: u64,
 }
 
 impl FrameEngine {
     pub fn new(formats: FrameFormats) -> FrameEngine {
-        FrameEngine { formats, attachments: None }
+        FrameEngine { formats, attachments: None, generations: 0 }
     }
 
     pub fn formats(&self) -> FrameFormats {
@@ -133,23 +171,41 @@ impl FrameEngine {
     fn ensure_attachments(&mut self, device: &wgpu::Device, width: u32, height: u32) -> &Attachments {
         let fits = self.attachments.as_ref().is_some_and(|attachments| attachments.width == width && attachments.height == height);
         if !fits {
-            let make = |label, format| {
-                device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: &[],
-                    })
-                    .create_view(&wgpu::TextureViewDescriptor::default())
+            let make = |label, format, usage| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
             };
-            self.attachments = Some(Attachments { width, height, world_depth_stencil: make("world depth-stencil", self.formats.world_depth_stencil), overlay_depth: make("overlay depth", self.formats.overlay_depth) });
+            // The world's depth may be read by the overlay (`scene_depth`).
+            let world = make("world depth-stencil", self.formats.world_depth_stencil, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+            let scene_depth = world.create_view(&wgpu::TextureViewDescriptor { label: Some("scene depth"), aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
+            let overlay = make("overlay depth", self.formats.overlay_depth, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            self.generations += 1;
+            self.attachments = Some(Attachments {
+                width,
+                height,
+                world_depth_stencil: world.create_view(&wgpu::TextureViewDescriptor::default()),
+                scene_depth,
+                generation: self.generations,
+                overlay_depth: overlay.create_view(&wgpu::TextureViewDescriptor::default()),
+            });
         }
         self.attachments.as_ref().expect("made above")
+    }
+
+    /// The world's depth the overlay reads on a frame that keeps it
+    /// (`FrameSetup::keeps_scene_depth`), for the frame's context: the
+    /// attachments of that size are made here if they are not yet.
+    pub fn scene_depth(&mut self, device: &wgpu::Device, width: u32, height: u32) -> SceneDepth {
+        let attachments = self.ensure_attachments(device, width, height);
+        SceneDepth { view: attachments.scene_depth.clone(), generation: attachments.generation }
     }
 
     /// One frame into `target`, a view of `context`'s size.
@@ -218,7 +274,7 @@ impl FrameEngine {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(setup.clear_color), store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &attachments.world_depth_stencil,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if setup.keeps_scene_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
                     // The stencil carries the tile-priority marks and the surface bits: cleared to 0, never kept.
                     stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
                 }),

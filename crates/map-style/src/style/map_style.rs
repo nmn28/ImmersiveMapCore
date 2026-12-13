@@ -172,9 +172,8 @@ pub struct MapStyleRuntime {
     /// How opaque the names and the POIs are by the zoom, as the style
     /// states it.
     pub label_opacity: LabelOpacity,
-    /// The style's colours as the parser reads them: which are opaque and
-    /// which veiled on the globe, what the prepared tiles' passes are chosen
-    /// by. The frame reads the colours themselves from the style's palette,
+    /// The style's colours as the parser reads them: which are opaque,
+    /// what the prepared tiles' passes are chosen by. The frame reads the colours themselves from the style's palette,
     /// so a recolour needs no runtime of its own.
     pub palette: Palette,
     /// The style's identity, the namespace its label identities are minted

@@ -26,6 +26,8 @@
 //! (`tile_parse::prepared_labels`), the text the atlases can draw, as the
 //! web's worker does.
 
+use super::gpu::label_runs;
+use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +63,13 @@ pub fn key(tile: T) -> TileKey {
 pub struct Prepared {
     pub arena: Vec<u8>,
     pub meta: TileArenaMeta,
+    /// The tile's hold of its names' glyphs in the system's atlas, its
+    /// vertices already moved to them (`TileLoader::use_system_glyphs`).
+    pub glyphs: Option<GlyphLease>,
+    /// The pictures drawn into the atlas for this tile, and the seconds
+    /// its glyphs took on the loader's thread, drawing included.
+    pub glyphs_drawn: usize,
+    pub glyph_seconds: f64,
 }
 
 pub enum Outcome {
@@ -132,6 +141,10 @@ struct Shared {
     /// The layout the labels are set with, `None` when they cannot be laid
     /// out: the host shipped no images for them.
     labels: Option<Arc<TextLayout>>,
+    /// The atlas of the system's glyphs, when the text is drawn with the
+    /// host's fonts: a parsed tile's glyphs are drawn into it here, on the
+    /// worker's thread, and never on the thread that draws the frames.
+    glyphs: std::sync::OnceLock<SystemGlyphAtlas>,
     /// Tiles sent and not taken by `landed` yet: counted before a worker
     /// lets go of its tile, so `is_busy` never misses one in between.
     unclaimed: AtomicUsize,
@@ -213,7 +226,19 @@ fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
     };
     let mvt = lay_overview(shared, z, x, y, mvt);
     match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
-        Ok(prepared) => Outcome::Ready(Box::new(Prepared { arena: prepared.arena, meta: prepared.meta })),
+        Ok(prepared) => {
+            let mut prepared = Prepared { arena: prepared.arena, meta: prepared.meta, glyphs: None, glyphs_drawn: 0, glyph_seconds: 0.0 };
+            if let Some(atlas) = shared.glyphs.get()
+                && let Ok(runs) = label_runs(&prepared.meta)
+            {
+                let started = std::time::Instant::now();
+                let (lease, drawn) = atlas.place(&mut prepared.arena, &runs);
+                prepared.glyphs = Some(lease);
+                prepared.glyphs_drawn = drawn;
+                prepared.glyph_seconds = started.elapsed().as_secs_f64();
+            }
+            Outcome::Ready(Box::new(prepared))
+        }
         Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
     }
 }
@@ -271,7 +296,19 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
     let deepest = deepest_zoom(shared);
     let parser = parser(&settings, shared.labels.as_ref(), deepest);
     let outcome = match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
-        Ok(prepared) => Outcome::Ready(Box::new(Prepared { arena: prepared.arena, meta: prepared.meta })),
+        Ok(prepared) => {
+            let mut prepared = Prepared { arena: prepared.arena, meta: prepared.meta, glyphs: None, glyphs_drawn: 0, glyph_seconds: 0.0 };
+            if let Some(atlas) = shared.glyphs.get()
+                && let Ok(runs) = label_runs(&prepared.meta)
+            {
+                let started = web_time::Instant::now();
+                let (lease, drawn) = atlas.place(&mut prepared.arena, &runs);
+                prepared.glyphs = Some(lease);
+                prepared.glyphs_drawn = drawn;
+                prepared.glyph_seconds = started.elapsed().as_secs_f64();
+            }
+            Outcome::Ready(Box::new(prepared))
+        }
         Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
     };
     (revision, outcome)
@@ -391,6 +428,7 @@ impl TileLoader {
             cache_checked: std::sync::Once::new(),
             settings: Mutex::new((0, settings)),
             labels,
+            glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
         });
         let (sender, landed) = channel();
@@ -413,10 +451,17 @@ impl TileLoader {
             overview_warned: std::sync::Once::new(),
             settings: Mutex::new((0, settings)),
             labels,
+            glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
         });
         let (sender, landed) = channel();
         TileLoader { shared, landed, sender, max_concurrent: max_concurrent.clamp(1, 6) }
+    }
+
+    /// Has the workers hold and draw each parsed tile's glyphs in the
+    /// system's atlas. Said once, before the first tile is asked for.
+    pub fn use_system_glyphs(&self, atlas: SystemGlyphAtlas) {
+        let _ = self.shared.glyphs.set(atlas);
     }
 
     /// The threads a device's loader runs on: one core is left to the render thread.

@@ -18,6 +18,7 @@
 //! gate is open, which comes with the shadows.
 
 use map_style::style::TreePalette;
+use map_style::support::RgbCurve;
 
 /// The arena's 16-byte tree instance (`tile_parse::trees::TreeInstance`).
 pub const TREE_INSTANCE_STRIDE: u64 = 16;
@@ -162,15 +163,18 @@ pub fn instance_ranges(count: u32, starts: &[u32], quarters: u8, share: f32) -> 
 /// The trees' frame uniform (standing-frame.wgsl `TreeFrame`, five `vec4f`):
 /// the light normalized, the crown's colour and shade, the trunk's colour,
 /// and the crown's radius and centre height in the model's metres.
-pub fn tree_frame_bytes(light: [f32; 3], palette: &TreePalette, contents: &TreeModelContents) -> [u8; super::buildings::TREE_FRAME_BYTES as usize] {
+pub fn tree_frame_bytes(light: [f32; 3], palette: &TreePalette, zoom: f64, contents: &TreeModelContents) -> [u8; super::buildings::TREE_FRAME_BYTES as usize] {
     let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
     let length = if length > 0.0 { length } else { 1.0 };
-    let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+    let rgb = |color: &RgbCurve| {
+        let [r, g, b] = color.value(zoom);
+        [r, g, b, 1.0]
+    };
     let values: [[f32; 4]; 5] = [
         [light[0] / length, light[1] / length, light[2] / length, 0.0],
-        rgb(palette.crown_color),
-        rgb(palette.crown_shade_color),
-        rgb(palette.trunk_color),
+        rgb(&palette.crown_color),
+        rgb(&palette.crown_shade_color),
+        rgb(&palette.trunk_color),
         [contents.radius_metres * CROWN_RADIUS_SHARE, contents.height_metres * CROWN_CENTRE_HEIGHT_SHARE, 0.0, 0.0],
     ];
     let mut bytes = [0u8; super::buildings::TREE_FRAME_BYTES as usize];
@@ -380,10 +384,10 @@ mod tests {
     fn the_frame_uniform_normalizes_the_light_and_sizes_the_crown() {
         let contents = TreeModelContents { levels: vec![], height_metres: 10.0, radius_metres: 2.0 };
         let palette = crate::settings::day().style.theme.tree_palette();
-        let bytes = tree_frame_bytes([0.0, 0.0, 2.0], &palette, &contents);
+        let bytes = tree_frame_bytes([0.0, 0.0, 2.0], &palette, 15.0, &contents);
         let float = |index: usize| f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
         assert_eq!([float(0), float(1), float(2)], [0.0, 0.0, 1.0]);
-        assert_eq!(float(4), palette.crown_color[0]);
+        assert_eq!(float(4), palette.crown_color.value(15.0)[0]);
         assert!((float(16) - 1.8).abs() < 1e-6 && (float(17) - 6.2).abs() < 1e-6);
     }
 }

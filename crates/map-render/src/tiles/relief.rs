@@ -879,7 +879,9 @@ pub fn write_relief_uniform(
     } else {
         [0.0, 0.0, 1.0]
     };
-    let intensity = if relief.is_active && relief.strength > 0.0 { hillshade.intensity } else { 0.0 };
+    let intensity = if relief.is_active && relief.strength > 0.0 { hillshade.intensity.value(planning_zoom) } else { 0.0 };
+    let shadow_color = hillshade.shadow_color.value(planning_zoom);
+    let highlight_color = hillshade.highlight_color.value(planning_zoom);
     let fade_start_world = f64::from(hillshade.fade_start_meters.value(planning_zoom)) * relief.world_units_per_meter;
     let fade_end_world = f64::from(hillshade.fade_end_meters.value(planning_zoom)) * relief.world_units_per_meter;
     let fade_span = (fade_end_world - fade_start_world).max(1e-6);
@@ -892,9 +894,9 @@ pub fn write_relief_uniform(
         // hillshadeLight: (dir.x, dir.y, dir.z, amount)
         light[0], light[1], light[2], intensity,
         // hillshadeShadowColor
-        hillshade.shadow_color[0], hillshade.shadow_color[1], hillshade.shadow_color[2], hillshade.shadow_color[3],
+        shadow_color[0], shadow_color[1], shadow_color[2], shadow_color[3],
         // hillshadeHighlightColor
-        hillshade.highlight_color[0], hillshade.highlight_color[1], hillshade.highlight_color[2], hillshade.highlight_color[3],
+        highlight_color[0], highlight_color[1], highlight_color[2], highlight_color[3],
         // hillshadeEye
         camera_eye[0] as f32, camera_eye[1] as f32, camera_eye[2] as f32, 0.0,
         // hillshadeFade: (start, invSpan, 0, 0)

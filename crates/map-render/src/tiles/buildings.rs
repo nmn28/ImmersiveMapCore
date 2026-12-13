@@ -17,6 +17,9 @@
 //! they first draw in, and a tile taking over from the tiles that drew
 //! there keeps their height.
 //!
+//! How far the buildings over each point have risen ([`BuildingRiseCoverage`])
+//! lifts the labels standing on their roofs.
+//!
 //! Not yet: the shadow casters (step 5d), the relief's lifts (step 6) and
 //! the buildings a scene model stands in for (scene models).
 
@@ -641,6 +644,103 @@ impl HiddenBuildingIndexBuffers {
     }
 }
 
+/// How far the buildings drawn over a point of the map have risen this
+/// frame, by the tile and the quarters they draw from (`plan`,
+/// `BuildingPlacement::quarters`): what a label on a roof rises by (the
+/// web's `BuildingRiseCoverage`). A label is asked for by its own tile and
+/// its place in it, and the buildings over that place may come from another
+/// zoom: a zoom 14 label over a quarter its zoom 15 child draws stands on
+/// the child's roofs, a zoom 15 label under a quarter its parent draws on
+/// the parent's, and a label over a quarter nothing draws stays on the
+/// ground. The coverage draws each point of the ground from one tile at
+/// most, so the first drawn tile found over the point is the one.
+///
+/// A frame refills one coverage (`clear`, then `add`).
+#[derive(Debug, Clone, Default)]
+pub struct BuildingRiseCoverage {
+    /// Each drawn tile's rise and quarters.
+    entries: HashMap<(i32, i32, i32), (f64, u8)>,
+    minimum_zoom: i32,
+    maximum_zoom: i32,
+    /// How far the drawn buildings have risen, summed (the Swift
+    /// `buildingRiseSignature`): the roofs' labels are placed again when it moves.
+    signature: f64,
+}
+
+/// A shared coverage: written by the tiles as they plan the buildings, read by the labels after them.
+pub type SharedBuildingRise = std::sync::Arc<std::sync::Mutex<BuildingRiseCoverage>>;
+
+impl BuildingRiseCoverage {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// How far the drawn buildings have risen, summed.
+    pub fn signature(&self) -> f64 {
+        self.signature
+    }
+
+    /// Forgets every tile, for the next frame's coverage.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.minimum_zoom = i32::MAX;
+        self.maximum_zoom = i32::MIN;
+        self.signature = 0.0;
+    }
+
+    /// Adds the buildings of `tile` drawn in `quarters`, risen by `rise`. A
+    /// tile drawn in two world copies keeps the higher rise and the quarters of both.
+    pub fn add(&mut self, tile: T, quarters: u8, rise: f64) {
+        if self.entries.is_empty() {
+            self.minimum_zoom = i32::MAX;
+            self.maximum_zoom = i32::MIN;
+        }
+        let entry = self.entries.entry((tile.z, tile.x, tile.y)).or_insert((0.0, 0));
+        entry.0 = entry.0.max(rise.max(0.0));
+        entry.1 |= quarters;
+        self.minimum_zoom = self.minimum_zoom.min(tile.z);
+        self.maximum_zoom = self.maximum_zoom.max(tile.z);
+        self.signature += rise.max(0.0);
+    }
+
+    /// The rise of the buildings drawn at (`u`, `v`) of `tile` (u east, v
+    /// from the north edge, both 0 to 1), 0 where none draw.
+    pub fn rise(&self, tile: T, u: f64, v: f64) -> f64 {
+        if self.entries.is_empty() {
+            return 0.0;
+        }
+        let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        // The tile itself and the finer ones over the point.
+        for depth in 0..=(self.maximum_zoom - tile.z).max(-1) {
+            let scale = f64::from(1u32 << depth.min(30));
+            let offset_x = ((u * scale) as i64).min(scale as i64 - 1);
+            let offset_y = ((v * scale) as i64).min(scale as i64 - 1);
+            let finer = T { z: tile.z + depth, x: tile.x * scale as i32 + offset_x as i32, y: tile.y * scale as i32 + offset_y as i32 };
+            if let Some(rise) = self.drawn_rise(finer, u * scale - offset_x as f64, v * scale - offset_y as f64) {
+                return rise;
+            }
+        }
+        // The coarser ones under it.
+        for zoom in (self.minimum_zoom..=(tile.z - 1).min(self.maximum_zoom)).rev() {
+            let scale = f64::from(1u32 << (tile.z - zoom).min(30));
+            let coarse = T { z: zoom, x: (f64::from(tile.x) / scale).floor() as i32, y: (f64::from(tile.y) / scale).floor() as i32 };
+            let coarse_u = (f64::from(tile.x) - f64::from(coarse.x) * scale + u) / scale;
+            let coarse_v = (f64::from(tile.y) - f64::from(coarse.y) * scale + v) / scale;
+            if let Some(rise) = self.drawn_rise(coarse, coarse_u, coarse_v) {
+                return rise;
+            }
+        }
+        0.0
+    }
+
+    /// The rise of the tile when it draws the quarter at (`u`, `v`) of it.
+    fn drawn_rise(&self, tile: T, u: f64, v: f64) -> Option<f64> {
+        let &(rise, quarters) = self.entries.get(&(tile.z, tile.x, tile.y))?;
+        let quarter = usize::from(v >= 0.5) * 2 + usize::from(u >= 0.5);
+        (quarters & (1 << quarter) != 0).then_some(rise)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,5 +841,32 @@ mod tests {
         assert_eq!(draw.1.inner.size(module.to_ctx()) as u64, super::super::pipelines::TILE_DRAW_BYTES, "a building draw is a tile draw record");
         let frame = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("TreeFrame")).expect("TreeFrame");
         assert_eq!(frame.1.inner.size(module.to_ctx()) as u64, TREE_FRAME_BYTES);
+    }
+
+    #[test]
+    fn a_label_rises_with_the_buildings_drawn_over_its_place_from_any_zoom() {
+        let mut coverage = BuildingRiseCoverage::default();
+        assert_eq!(coverage.rise(t(15, 10, 10), 0.5, 0.5), 0.0);
+        // A zoom 14 tile draws its north-west quarter at half height; its zoom 15 child draws the south-east one whole.
+        let coarse = t(14, 100, 200);
+        coverage.add(coarse, 0b0001, 0.5);
+        coverage.add(quarter_child(coarse, 3), QUARTERS_ALL, 1.0);
+        // A zoom 14 label over each quarter.
+        assert_eq!(coverage.rise(coarse, 0.25, 0.25), 0.5);
+        assert_eq!(coverage.rise(coarse, 0.75, 0.75), 1.0);
+        assert_eq!(coverage.rise(coarse, 0.75, 0.25), 0.0);
+        // A zoom 15 label in the north-west child stands on its parent's roofs, one in the north-east child on the ground.
+        assert_eq!(coverage.rise(quarter_child(coarse, 0), 0.9, 0.9), 0.5);
+        assert_eq!(coverage.rise(quarter_child(coarse, 1), 0.5, 0.5), 0.0);
+        // A zoom 16 label under the zoom 15 child.
+        assert_eq!(coverage.rise(quarter_child(quarter_child(coarse, 3), 0), 0.5, 0.5), 1.0);
+        // Two world copies keep the higher rise and both quarters; the signature sums what was added.
+        coverage.add(coarse, 0b0010, 0.75);
+        assert_eq!(coverage.rise(coarse, 0.25, 0.25), 0.75);
+        assert_eq!(coverage.rise(coarse, 0.75, 0.25), 0.75);
+        assert_eq!(coverage.signature(), 2.25);
+        coverage.clear();
+        assert!(coverage.is_empty());
+        assert_eq!(coverage.rise(coarse, 0.25, 0.25), 0.0);
     }
 }

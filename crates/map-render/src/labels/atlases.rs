@@ -17,10 +17,12 @@ use super::system_glyphs::SystemGlyphAtlas;
 /// The files of the label images, as a host ships them.
 #[derive(Clone, PartialEq)]
 pub struct LabelImages {
-    /// The bold text atlas, `map_assets::TEXT_ATLAS`.
-    pub text_atlas: Arc<[u8]>,
-    /// The thin text atlas, `map_assets::THIN_TEXT_ATLAS`.
-    pub thin_text_atlas: Arc<[u8]>,
+    /// The bold text atlas, `map_assets::TEXT_ATLAS`. `None` for a host
+    /// that draws the text with the system's fonts and ships no baked
+    /// glyphs: a style file that asks for the baked ones then has no labels.
+    pub text_atlas: Option<Arc<[u8]>>,
+    /// The thin text atlas, `map_assets::THIN_TEXT_ATLAS`, as the bold one.
+    pub thin_text_atlas: Option<Arc<[u8]>>,
     /// The POI sprites, `map_assets::POI_SPRITES`.
     pub poi_sprites: Arc<[u8]>,
 }
@@ -29,8 +31,8 @@ pub struct LabelImages {
 impl std::fmt::Debug for LabelImages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LabelImages")
-            .field("text_atlas", &format!("{} bytes", self.text_atlas.len()))
-            .field("thin_text_atlas", &format!("{} bytes", self.thin_text_atlas.len()))
+            .field("text_atlas", &self.text_atlas.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
+            .field("thin_text_atlas", &self.thin_text_atlas.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
             .field("poi_sprites", &format!("{} bytes", self.poi_sprites.len()))
             .finish()
     }
@@ -107,7 +109,9 @@ impl LabelAtlases {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, images: &LabelImages, system: Option<&SystemGlyphAtlas>) -> Result<LabelAtlases, String> {
         let mut named = vec![("label POI sprites", &images.poi_sprites)];
         if system.is_none() {
-            named.extend([("label text atlas", &images.text_atlas), ("label thin text atlas", &images.thin_text_atlas)]);
+            let text = images.text_atlas.as_ref().ok_or("the style file asks for the baked glyphs, and the host ships no text atlas")?;
+            let thin = images.thin_text_atlas.as_ref().ok_or("the style file asks for the baked glyphs, and the host ships no thin text atlas")?;
+            named.extend([("label text atlas", text), ("label thin text atlas", thin)]);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mut decoded: Vec<Result<RgbaImage, String>> = std::thread::scope(|scope| {

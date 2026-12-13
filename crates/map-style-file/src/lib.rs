@@ -31,7 +31,7 @@ use prost_reflect::{DynamicMessage, Value};
 pub const MAGIC: [u8; 4] = *b"IMST";
 
 /// The layout this crate reads and writes: `StyleFile.format_version`.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The looks the standard ships, each a style file like any other, with
 /// every setting in it: the files an engine ships and draws by when an app
@@ -41,8 +41,8 @@ pub mod presets {
     pub const DAY_FILE: &[u8] = include_bytes!("../presets/day.imstyle");
     /// The day's settings in the engine's shape.
     pub const DAY_SETTINGS: &str = include_str!("../presets/day.json");
-    /// The night: the dark map and its sky, with the globe kept in the
-    /// day's colours. `presets/night.json` as this crate writes it.
+    /// The night: the dark map and its sky, with the zooms of the globe kept
+    /// in the day's colours by the stops of each colour. `presets/night.json` as this crate writes it.
     pub const NIGHT_FILE: &[u8] = include_bytes!("../presets/night.imstyle");
     /// The night's settings in the engine's shape.
     pub const NIGHT_SETTINGS: &str = include_str!("../presets/night.json");
@@ -125,12 +125,25 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
+/// The `format_version` a file starts with, field 1 as every writer writes
+/// it first, where it fits one byte.
+fn leading_format_version(body: &[u8]) -> Option<u32> {
+    match body {
+        [0x08, version, ..] if *version < 0x80 => Some(u32::from(*version)),
+        _ => None,
+    }
+}
+
 /// Reads a style file and checks it against the schema: every setting
 /// there, every value one the schema allows.
 pub fn read(bytes: &[u8]) -> Result<StyleFile, ReadError> {
     let body = bytes.strip_prefix(&MAGIC).ok_or(ReadError::NotAStyleFile)?;
     let message = DynamicMessage::decode(style_file_descriptor(), body)
-        .map_err(|e| ReadError::Malformed(e.to_string()))?;
+        .map_err(|e| match leading_format_version(body) {
+            // Another layout need not decode by this schema: say which it is.
+            Some(version) if version != FORMAT_VERSION => ReadError::UnsupportedFormatVersion(version),
+            _ => ReadError::Malformed(e.to_string()),
+        })?;
     let field = |name: &str| {
         message
             .get_field_by_name(name)

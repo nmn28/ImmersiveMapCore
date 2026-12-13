@@ -87,8 +87,8 @@ impl RouteShields {
         let mut ranked: Vec<(usize, RouteShield)> = Vec::new();
         for route in routes.iter().filter(|route| !route.text.is_empty()) {
             let (order, appearance) = match self.rules.iter().position(|rule| rule.matches(&route.network)) {
-                Some(index) => (index, self.rules[index].appearance),
-                None => (self.rules.len(), self.fallback),
+                Some(index) => (index, &self.rules[index].appearance),
+                None => (self.rules.len(), &self.fallback),
             };
             let Some(look) = appearance else { continue };
             if ranked.iter().any(|(_, shield)| shield.text == route.text) {
@@ -96,7 +96,7 @@ impl RouteShields {
             }
             // The sign's colours are the palette's places of its slot, the
             // rule's index or the rules' count for the fallback.
-            ranked.push((order, RouteShield { text: route.text.to_string(), appearance: shield_appearance(&look, order) }));
+            ranked.push((order, RouteShield { text: route.text.to_string(), appearance: shield_appearance(look, order) }));
         }
         // A stable sort: two routes of one rule keep the source's order.
         ranked.sort_by_key(|(order, _)| *order);

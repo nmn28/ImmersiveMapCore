@@ -9,14 +9,16 @@
 //! reach), its shrink for its distance and where it draws in the render
 //! world.
 //!
-//! The flat map and the globe through its unroll. Not yet here, with what
-//! they belong to: the lift of a label onto its roof (the buildings, step 5)
-//! and onto the relief (step 6).
+//! The flat map and the globe through its unroll. On the flat map a label
+//! naming a building is lifted onto its roof, as far as the buildings drawn
+//! over it have risen (`BuildingRiseCoverage`). Not yet here: the lift onto
+//! the relief (step 6).
 
 use map_geo::unroll;
 use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, record};
+use crate::tiles::buildings::BuildingRiseCoverage;
 
 /// What a projection reads of the frame.
 pub struct LabelProjectionFrame<'a> {
@@ -49,7 +51,7 @@ fn perspective_scale(focus_depth: f64, minimum: f64, clip_w: f64) -> f32 {
 }
 
 /// Projects the labels of `spans` on the flat map.
-pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, spans: &[usize], out: &mut LabelProjectionOutputs) {
+pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, building_rise: &BuildingRiseCoverage, spans: &[usize], out: &mut LabelProjectionOutputs) {
     let m = frame.projection_view;
     // The view depth of the point the camera looks at: the world origin.
     let focus_depth = m[15];
@@ -63,7 +65,16 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
             let [ox, oy, size] = origins[cache.tile_slots[index] as usize];
             let [u, v] = cache.uv[index].map(f64::from);
             // v grows from the north edge; the flat render world is y up.
-            let (x, y, z) = (ox + u * size, oy + (1.0 - v) * size, 0.0);
+            let (x, y) = (ox + u * size, oy + (1.0 - v) * size);
+            // A label naming a building stands on its roof, as far as the buildings drawn over it have risen.
+            // The roof is in the tile's 4096 units, the extrusion mesh's scale.
+            let roof = f64::from(cache.roof_height[index]);
+            let z = if cache.lifts_to_roof[index] && roof > 0.0 && !building_rise.is_empty() {
+                let tile = cache.records[cache.tile_slots[index] as usize].owner.tile;
+                roof * size / 4096.0 * building_rise.rise(tile, u, v)
+            } else {
+                0.0
+            };
             let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
             let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
             let cw = m[3] * x + m[7] * y + m[11] * z + m[15];

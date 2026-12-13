@@ -159,7 +159,7 @@ struct RoadLabelStyle {
 
 impl VectorTileStyle for RoadLabelStyle {
     fn base_colors(&self) -> map_style::style::BaseColors {
-        map_style::style::BaseColors { map: [0.0; 4], north_cap: [0.0; 4], south_cap: [0.0; 4] }
+        map_style::style::BaseColors { map: [0.0; 4].into(), north_cap: [0.0; 4].into(), south_cap: [0.0; 4].into() }
     }
 
     fn hillshade(&self) -> map_style::style::Hillshade {
@@ -171,7 +171,7 @@ impl VectorTileStyle for RoadLabelStyle {
     }
 
     fn tree_palette(&self) -> map_style::style::TreePalette {
-        map_style::style::TreePalette { crown_color: [0.0; 3], crown_shade_color: [0.0; 3], trunk_color: [0.0; 3] }
+        map_style::style::TreePalette { crown_color: [0.0; 3].into(), crown_shade_color: [0.0; 3].into(), trunk_color: [0.0; 3].into() }
     }
 
     fn label_opacity(&self) -> map_style::style::LabelOpacity {
@@ -222,7 +222,7 @@ impl FallbackWaterLabelStyle {
 
 impl VectorTileStyle for FallbackWaterLabelStyle {
     fn base_colors(&self) -> map_style::style::BaseColors {
-        map_style::style::BaseColors { map: [0.0; 4], north_cap: [0.0; 4], south_cap: [0.0; 4] }
+        map_style::style::BaseColors { map: [0.0; 4].into(), north_cap: [0.0; 4].into(), south_cap: [0.0; 4].into() }
     }
 
     fn hillshade(&self) -> map_style::style::Hillshade {
@@ -234,7 +234,7 @@ impl VectorTileStyle for FallbackWaterLabelStyle {
     }
 
     fn tree_palette(&self) -> map_style::style::TreePalette {
-        map_style::style::TreePalette { crown_color: [0.0; 3], crown_shade_color: [0.0; 3], trunk_color: [0.0; 3] }
+        map_style::style::TreePalette { crown_color: [0.0; 3].into(), crown_shade_color: [0.0; 3].into(), trunk_color: [0.0; 3].into() }
     }
 
     fn label_opacity(&self) -> map_style::style::LabelOpacity {

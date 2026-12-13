@@ -64,9 +64,7 @@ impl ZoomFade {
     /// from 0 at `zero_alpha_zoom` to 1 at `full_alpha_zoom`. The shader's
     /// `tileStyleFade` evaluates the same curve.
     pub fn alpha(&self, zoom: f64) -> f32 {
-        let progress = ((zoom - self.zero_alpha_zoom) / (self.full_alpha_zoom - self.zero_alpha_zoom)) as f32;
-        let clamped = progress.clamp(0.0, 1.0);
-        clamped * clamped * (3.0 - 2.0 * clamped)
+        map_geo::ease::smoothstep(self.zero_alpha_zoom, self.full_alpha_zoom, zoom) as f32
     }
 
     /// The pair the tile shaders read per style: the zero alpha zoom, then

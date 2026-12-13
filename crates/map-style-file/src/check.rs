@@ -1,12 +1,13 @@
 //! The check of a file against its schema: every setting there, every
 //! number finite and in its `range`, every enum one of its values, every
-//! union of one variant, every curve of stops at distinct zooms.
+//! union of one variant, every curve of stops at distinct zooms with a way
+//! to run between them.
 
 use prost_reflect::{DynamicMessage, FieldDescriptor, Kind, ReflectMessage, Value};
 
 use crate::StyleFile;
 use crate::engine_json::number_key;
-use crate::schema::{Shape, is_nullable, names_asset, oneof_key, range, shape};
+use crate::schema::{Shape, is_nullable, literal, names_asset, oneof_key, range, shape};
 
 /// A value a file may not hold, at its path in the engine's settings
 /// (`scene.groundFog.maximumOpacity[zoom 10]`).
@@ -130,30 +131,73 @@ fn check_message(
                 );
             }
         }
-        Shape::NumberRecord => {
-            let records = d.fields().next().expect("the stops");
-            let items = m.get_field(&records);
-            let items = items.as_list().unwrap_or_default();
-            let curve = d.name() == "ZoomCurve";
-            if curve && items.is_empty() {
+        Shape::Curve => {
+            let stops = m.get_field_by_name("stops").expect("stops");
+            let stops = stops.as_list().unwrap_or_default();
+            if stops.is_empty() {
                 problems.push(Problem {
                     path: path.to_owned(),
                     message: "a curve needs at least one stop".into(),
                 });
             }
+            let mut zooms = Vec::new();
+            let mut is_color = false;
+            for stop in stops {
+                let stop = stop.as_message().expect("a stop");
+                let stop_d = stop.descriptor();
+                let zoom_field = stop_d.get_field_by_name("zoom").expect("zoom");
+                let value_field = stop_d.get_field_by_name("value").expect("value");
+                let zoom = stop.get_field(&zoom_field).as_f64().unwrap_or(0.0);
+                let here = format!("{path}[zoom {}]", number_key(zoom));
+                check_number(zoom, range(&zoom_field), &here, problems);
+                match &*stop.get_field(&value_field) {
+                    Value::Message(color) => {
+                        is_color = true;
+                        check_message(color, &here, None, problems);
+                    }
+                    value => {
+                        check_number(value.as_f64().unwrap_or(0.0), values_range, &here, problems);
+                    }
+                }
+                if zooms.contains(&zoom) {
+                    problems.push(Problem {
+                        path: here,
+                        message: "a second stop at this zoom".into(),
+                    });
+                } else {
+                    zooms.push(zoom);
+                }
+            }
+            let interpolation = d.get_field_by_name("interpolation").expect("interpolation");
+            let value = m.get_field(&interpolation);
+            let here = join(path, "interpolation");
+            check_value(&interpolation, &value, &here, problems);
+            let is_geometric = interpolation
+                .kind()
+                .as_enum()
+                .zip(value.as_enum_number())
+                .and_then(|(e, number)| literal(e, number))
+                .is_some_and(|literal| literal == "geometric");
+            if is_color && is_geometric {
+                problems.push(Problem {
+                    path: here,
+                    message: "a colour does not run geometrically".into(),
+                });
+            }
+        }
+        Shape::NumberRecord => {
+            let records = d.fields().next().expect("the entries");
+            let items = m.get_field(&records);
+            let items = items.as_list().unwrap_or_default();
             let mut keys = Vec::new();
             for item in items {
-                let entry = item.as_message().expect("a stop");
+                let entry = item.as_message().expect("an entry");
                 let entry_d = entry.descriptor();
                 let mut fields = entry_d.fields();
                 let (key_field, value_field) =
                     (fields.next().expect("key"), fields.next().expect("value"));
                 let key = entry.get_field(&key_field).as_f64().unwrap_or(0.0);
-                let here = if curve {
-                    format!("{path}[zoom {}]", number_key(key))
-                } else {
-                    format!("{path}[{}]", number_key(key))
-                };
+                let here = format!("{path}[{}]", number_key(key));
                 check_number(key, range(&key_field), &here, problems);
                 check_number(
                     entry.get_field(&value_field).as_f64().unwrap_or(0.0),
@@ -164,7 +208,7 @@ fn check_message(
                 if keys.contains(&key) {
                     problems.push(Problem {
                         path: here,
-                        message: "a second stop at this zoom".into(),
+                        message: "a second entry of this number".into(),
                     });
                 } else {
                     keys.push(key);

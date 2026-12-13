@@ -602,6 +602,8 @@ pub struct GroundStyleRun {
 pub const RUN_ALPHA_OPAQUE: u32 = 1;
 pub const RUN_LINES_CLASS: u32 = 2;
 pub const RUN_FLATTENED: u32 = 4;
+/// Strokes of a translucent colour: the sphere draws them in the two phases
+/// that blend a stroke once, so they never darken where two cross.
 pub const RUN_SPHERE_VEILED: u32 = 8;
 
 #[derive(Debug, Clone, Copy, Serialize, Default)]
@@ -747,8 +749,7 @@ pub fn scan_ground_runs(ground: &GeometryLayer, flattened: bool) -> Vec<GroundSt
             if let Some(style) = ground.styles.get(s) {
                 if style.is_opaque() {
                     flags |= RUN_ALPHA_OPAQUE;
-                }
-                if class & RUN_LINES_CLASS != 0 && style.is_globe_veiled() {
+                } else if class & RUN_LINES_CLASS != 0 {
                     flags |= RUN_SPHERE_VEILED;
                 }
             }
@@ -835,26 +836,18 @@ mod tests {
         BakedStyle { entry: TilePolygonStyle::new(color, &palette), zoom_fade: [0.0, 0.0], line: TileLineStyle::default() }
     }
 
-    /// A stroke whose colour keeps less than its whole alpha on the globe:
-    /// the sphere draws its run in the two phases that blend a stroke once.
-    fn veiled_style() -> BakedStyle {
-        let mut palette = Palette::default();
-        let color = palette.add(map_style::style::PaletteColor { globe_alpha: 0.6, ..map_style::style::PaletteColor::new([1.0; 4]) });
-        BakedStyle { entry: TilePolygonStyle::new(color, &palette), zoom_fade: [0.0, 0.0], line: TileLineStyle::default() }
-    }
-
     #[test]
-    fn a_veiled_colour_marks_its_ribbons_run_and_not_its_fills() {
+    fn a_translucent_colour_marks_its_ribbons_run_and_not_its_fills() {
         let mut r = ReadingStageResult::default();
-        r.register_style(veiled_style(), 3, LinePlacement::Ground);
+        r.register_style(style(0.6), 3, LinePlacement::Ground);
         r.append_ground(quad(0.0, 10.0), 3, LinePlacement::Ground);
         let mut ribbon = quad(20.0, 30.0);
         ribbon.make_line_class_fill();
         r.append_ground(ribbon, 3, LinePlacement::Ground);
         let u = unify(&r);
         let runs = scan_ground_runs(&u.ground, false);
-        assert_eq!(runs[0].flags, RUN_ALPHA_OPAQUE);
-        assert_eq!(runs[1].flags, RUN_LINES_CLASS | RUN_ALPHA_OPAQUE | RUN_SPHERE_VEILED);
+        assert_eq!(runs[0].flags, 0);
+        assert_eq!(runs[1].flags, RUN_LINES_CLASS | RUN_SPHERE_VEILED);
         assert_eq!(u.ground.styles[0].palette_index, Palette::ENGINE_COLOR_COUNT as u32);
     }
 

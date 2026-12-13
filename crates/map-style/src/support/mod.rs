@@ -24,4 +24,4 @@ mod zoom_curve;
 pub use screen_scale::ScreenScale;
 pub use settings::{LabelFallbackPolicy, LabelLanguage};
 pub use tile::Tile;
-pub use zoom_curve::{ZoomCurve, ZoomCurveInterpolation, ZoomCurveStop};
+pub use zoom_curve::{Curve, CurveValue, RgbCurve, RgbaCurve, ZoomCurve, ZoomCurveInterpolation, ZoomCurveStop};

@@ -43,8 +43,7 @@ impl PresentationSettings {
     pub fn air_handover(&self, transition: f64) -> f64 {
         let start = self.air_handover_start.max(0.0).min(1.0);
         let end = self.air_handover_end.max(start).min(1.0);
-        let t = ((transition - start) / (end - start).max(1e-6)).max(0.0).min(1.0);
-        t * t * (3.0 - 2.0 * t)
+        map_geo::ease::smooth((transition - start) / (end - start).max(1e-6))
     }
 }
 

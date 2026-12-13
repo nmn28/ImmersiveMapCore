@@ -23,7 +23,7 @@ fn a_national_number_leads_the_european_one() {
     let shields = day_theme().route_shields.shields(&[RouteFacts::new("e-road", "E22"), RouteFacts::new("ru:national", "М-9")]);
     assert_eq!(shields.iter().map(|shield| shield.text.as_str()).collect::<Vec<_>>(), ["М-9", "E22"]);
     let palette = BasemapColor::palette(&day_theme());
-    assert_eq!(shields.iter().map(|shield| palette.get(shield.appearance.fill_color).color[0]).collect::<Vec<_>>(), [0.827, 0.0]);
+    assert_eq!(shields.iter().map(|shield| palette.get(shield.appearance.fill_color).resolved(STREETS)[0]).collect::<Vec<_>>(), [0.827, 0.0]);
 }
 
 #[test]
@@ -80,10 +80,10 @@ fn a_route_no_rule_names_takes_the_fallback_plate_and_the_same_number_stands_onc
     assert_eq!(shields[0].appearance, shield_appearance(&day_theme().route_shields.fallback.expect("a fallback sign"), signs.rules.len()));
     let palette = BasemapColor::palette(&day_theme());
     let fallback = day_theme().route_shields.fallback.expect("a fallback sign");
-    let rgb = |id| { let c = palette.get(id).color; [c[0], c[1], c[2]] };
-    assert_eq!(rgb(shields[0].appearance.fill_color), fallback.fill_color);
-    assert_eq!(rgb(shields[0].appearance.text_color), fallback.text_color);
-    assert_eq!(rgb(shields[0].appearance.border_color), fallback.border_color);
+    let rgb = |id| { let c = palette.get(id).resolved(STREETS); [c[0], c[1], c[2]] };
+    assert_eq!(rgb(shields[0].appearance.fill_color), fallback.fill_color.value(STREETS));
+    assert_eq!(rgb(shields[0].appearance.text_color), fallback.text_color.value(STREETS));
+    assert_eq!(rgb(shields[0].appearance.border_color), fallback.border_color.value(STREETS));
     assert_eq!(shields[0].appearance.header_color, None);
     let unsigned = RouteShields { fallback: None, ..signs };
     assert!(unsigned.shields(&[RouteFacts::unnetworked("46К-1011")]).is_empty());
@@ -95,7 +95,7 @@ fn a_changed_sign_changes_the_cache_fingerprint() {
     let resized = base.with_route_shields(|shields| shields.size_points += 1.0);
     let recoloured = base.with_route_shields(|shields| {
         if let Some(appearance) = shields.rules[0].appearance.as_mut() {
-            appearance.fill_color = [0.0, 0.0, 1.0];
+            appearance.fill_color = [0.0, 0.0, 1.0].into();
         }
     });
     assert_ne!(base.cache_fingerprint(), resized.cache_fingerprint());

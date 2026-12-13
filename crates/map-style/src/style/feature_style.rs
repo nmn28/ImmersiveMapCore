@@ -89,9 +89,8 @@ pub struct LabelTextStyle {
     /// builds its `FeatureStyle` by hand sets it itself.
     pub key: i32,
     /// The colour of the letters, a colour of the style's palette
-    /// (`Palette`): its RGB on the plane, and on the globe its globe look
-    /// (`PaletteColor::globe_color`), handed over with the globe's air. The
-    /// colour's alpha is not read: `opacity` is the label's. The frame
+    /// (`Palette`): its RGB at the camera's zoom. The colour's alpha is not
+    /// read: `opacity` is the label's. The frame
     /// reads the colour, so a recolour shows at once.
     pub fill_color: ColorId,
     /// The colour of the halo, as `fill_color`.
@@ -216,8 +215,8 @@ impl WidthRamp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinePass {
     pub key: u8,
-    /// The stroke's colour, a place in the style's palette (`Palette`): its
-    /// look on the plane and on the globe.
+    /// The stroke's colour, a place in the style's palette (`Palette`), which
+    /// holds it as a curve of the camera zoom.
     pub color: ColorId,
     /// How the stroke appears or disappears with the camera zoom.
     pub zoom_fade: ZoomFade,
@@ -299,8 +298,8 @@ impl LinePass {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FillStyle {
     pub key: u8,
-    /// The fill's colour, a place in the style's palette (`Palette`): its
-    /// look on the plane and on the globe.
+    /// The fill's colour, a place in the style's palette (`Palette`), which
+    /// holds it as a curve of the camera zoom.
     pub color: ColorId,
     /// How the fill appears or disappears with the camera zoom.
     pub zoom_fade: ZoomFade,

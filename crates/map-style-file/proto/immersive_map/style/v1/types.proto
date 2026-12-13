@@ -34,15 +34,60 @@ message Pair {
   double second = 2;
 }
 
+// How a curve runs between two of its stops.
+enum CurveInterpolation {
+  CURVE_INTERPOLATION_UNSPECIFIED = 0;
+  // A smoothstep of the zoom: it starts and arrives at rest, so a zoom
+  // gesture crossing a stop sees no kink.
+  CURVE_INTERPOLATION_SMOOTH = 1 [(literal) = "smooth"];
+  // Evenly with the zoom.
+  CURVE_INTERPOLATION_LINEAR = 2 [(literal) = "linear"];
+  // Not at all: a stop's value holds up to the next stop and changes there
+  // at once.
+  CURVE_INTERPOLATION_STEP = 3 [(literal) = "step"];
+  // The same ratio for every step of zoom, the way the map's scale changes
+  // (twice per zoom level): for a length on the ground, so two stops a few
+  // zooms apart follow the map in between. `smooth` where a stop is not
+  // above zero. Not for a colour.
+  CURVE_INTERPOLATION_GEOMETRIC = 4 [(literal) = "geometric"];
+}
+
 // A value that follows the camera zoom: its stops, `{ zoom: value }` in the
-// engine, blended between. At least one stop, each zoom once.
+// engine, and how it runs between them, the engine's key `interpolation`,
+// left out there for `smooth`. Below the first stop the value is the first
+// stop's, above the last the last's. At least one stop, each zoom once.
 message ZoomCurve {
   repeated ZoomCurveStop stops = 1;
+  CurveInterpolation interpolation = 2;
 }
 
 message ZoomCurveStop {
   double zoom = 1 [(range) = { min: 0, max: 24 }];
   double value = 2;
+}
+
+// A colour that follows the camera zoom, as `ZoomCurve` does: `{ zoom:
+// [r, g, b] }` in the engine with its `interpolation`, or the bare
+// `[r, g, b]` for one colour at every zoom, which is one stop at zoom 0.
+message RgbCurve {
+  repeated RgbCurveStop stops = 1;
+  CurveInterpolation interpolation = 2;
+}
+
+message RgbCurveStop {
+  double zoom = 1 [(range) = { min: 0, max: 24 }];
+  Rgb value = 2;
+}
+
+// A colour with its opacity that follows the camera zoom, as `RgbCurve`.
+message RgbaCurve {
+  repeated RgbaCurveStop stops = 1;
+  CurveInterpolation interpolation = 2;
+}
+
+message RgbaCurveStop {
+  double zoom = 1 [(range) = { min: 0, max: 24 }];
+  Rgba value = 2;
 }
 
 // Numbers by number, `{ 14: 2 }` in the engine.

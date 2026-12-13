@@ -60,7 +60,7 @@ use crate::settings::GroundReliefSettings;
 use crate::globe::{self, GlobeFrameConstants, GlobeLight, GlobeLightSettings};
 use map_camera::SurfaceMode;
 use tile_parse::unification::RUN_SPHERE_VEILED;
-use super::gpu::{GpuGeometryLayer, GpuTile, ROAD_ROLES, ROAD_STRUCTURES, RoadLayerPass, create_gpu_tile, label_runs, road_layer_pass, style_fade_progress};
+use super::gpu::{GpuGeometryLayer, GpuTile, ROAD_ROLES, ROAD_STRUCTURES, RoadLayerPass, create_gpu_tile, road_layer_pass, style_fade_progress};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use super::loader::{LabelSettings, Outcome, ParseSettings, TileKey, TileLoader, key};
 use super::pipelines::{self, FlatTileClass, FlatTilePipelines, stencil};
@@ -164,15 +164,6 @@ struct SphereDraw {
     base_vertex: i32,
     instance: u32,
     stencil: u32,
-}
-
-/// The two caps' colours, north and south (`GlobeCapPalette`): the style's
-/// base colours, each made opaque, as the planet past the last tile row.
-fn cap_colors(style: &ProtomapsBasemapMapStyle) -> [[f32; 4]; 2] {
-    use map_style::style::AnyMapStyle;
-    let base = AnyMapStyle::new(style).vector_tile_style().base_colors();
-    let opaque = |color: [f32; 4]| [color[0], color[1], color[2], 1.0];
-    [opaque(base.north_cap), opaque(base.south_cap)]
 }
 
 /// The style's palette: the colours its tiles and labels name by place,
@@ -281,8 +272,9 @@ pub struct TileStats {
     /// Tiles that landed in this frame, and the slowest one's load in seconds.
     pub landed: usize,
     pub slowest_load: f64,
-    /// The pictures of the system's glyphs drawn into their atlas in this
-    /// frame, and the seconds the landed tiles' glyphs took, drawing included.
+    /// The pictures of the system's glyphs drawn into their atlas for the
+    /// tiles that landed in this frame, and the seconds those tiles'
+    /// glyphs took on the loader's threads, drawing included.
     pub glyphs_drawn: usize,
     pub glyph_seconds: f64,
     /// Tiles wanted or on their way.
@@ -366,8 +358,9 @@ pub struct FlatTilesSubsystem {
     is_webgl2: bool,
     /// Where the frame's label sources go for the labels, when the map draws them.
     label_sources: Option<SharedLabelSources>,
+    /// Where the frame's building rise goes for the labels on the roofs.
+    building_rise: Option<buildings::SharedBuildingRise>,
     /// The atlas of the system's glyphs, when the text is set with the host's fonts.
-    system_glyphs: Option<SystemGlyphAtlas>,
     pipelines: FlatTilePipelines,
     loader: TileLoader,
     resident: HashMap<TileKey, Resident>,
@@ -390,7 +383,6 @@ pub struct FlatTilesSubsystem {
     morph: bool,
     /// The polar caps, north and south, and their colours.
     caps: [GridMesh; 2],
-    cap_colors: [[f32; 4]; 2],
     /// The style's tree colours, which the trees' frame reads.
     tree_palette: map_style::style::TreePalette,
     /// The storage buffer (WebGPU/native) or Rgba32Float data texture (WebGL2) holding the frame's palette.
@@ -578,10 +570,17 @@ impl FlatTilesSubsystem {
         self.replaced_buildings = Some(replaced);
     }
 
+    /// Has the frame's building rise written to `rise` as the buildings are
+    /// planned, for the labels standing on their roofs.
+    pub fn share_building_rise(&mut self, rise: buildings::SharedBuildingRise) {
+        self.building_rise = Some(rise);
+    }
+
     /// Has the glyphs of the tiles' names drawn into the system's atlas
-    /// before each tile is uploaded: the loader sets the text with its fonts.
+    /// by the loader's threads, before each tile lands: the loader sets the
+    /// text with its fonts.
     pub fn use_system_glyphs(&mut self, atlas: SystemGlyphAtlas) {
-        self.system_glyphs = Some(atlas);
+        self.loader.use_system_glyphs(atlas);
     }
 
     /// The world's frame bindings, its layout and its group: the camera,
@@ -852,7 +851,7 @@ impl FlatTilesSubsystem {
             queue: queue.clone(),
             is_webgl2,
             label_sources: None,
-            system_glyphs: None,
+            building_rise: None,
             pipelines,
             loader,
             resident: HashMap::new(),
@@ -866,7 +865,6 @@ impl FlatTilesSubsystem {
             globe_buffer,
             grids: HashMap::new(),
             caps,
-            cap_colors: cap_colors(&settings.style),
             tree_palette: super::loader::tree_palette(&settings.style),
             palette_store,
             lays_backdrop: true,
@@ -999,7 +997,6 @@ impl FlatTilesSubsystem {
         if self.loader.set_parse_settings(settings) == revision {
             return;
         }
-        self.cap_colors = cap_colors(&style);
         self.tree_palette = super::loader::tree_palette(&style);
         self.hillshade = style.theme.hillshade.clone();
         for resident in self.resident.values_mut() {
@@ -1059,16 +1056,10 @@ impl FlatTilesSubsystem {
             }
             match landed.outcome {
                 Outcome::Ready(mut prepared) => {
-                    // The names' glyphs held and drawn, and their vertices moved to them, before the upload.
-                    let glyphs = self.system_glyphs.as_ref().and_then(|atlas| {
-                        let started = std::time::Instant::now();
-                        let runs = label_runs(&prepared.meta).ok()?;
-                        let before = atlas.glyph_count();
-                        let lease = atlas.place(&mut prepared.arena, &runs);
-                        self.stats.glyphs_drawn += atlas.glyph_count().saturating_sub(before);
-                        self.stats.glyph_seconds += started.elapsed().as_secs_f64();
-                        Some(lease)
-                    });
+                    // The names' glyphs were held and drawn by the loader's thread, their vertices moved to them.
+                    let glyphs = prepared.glyphs.take();
+                    self.stats.glyphs_drawn += prepared.glyphs_drawn;
+                    self.stats.glyph_seconds += prepared.glyph_seconds;
                     match create_gpu_tile(&self.device, &self.queue, &self.pipelines.styles_layout, &self.building_pipelines.styles_layout, &prepared.arena, prepared.meta, self.is_webgl2) {
                         Ok(gpu) => {
                             self.resident.insert(tile_key, Resident { gpu: Some(gpu), last_used: self.use_clock, stale, _glyphs: glyphs });
@@ -1407,11 +1398,16 @@ impl FlatTilesSubsystem {
             let replaced = shared.lock().expect("not poisoned");
             self.hidden_buildings.update(&replaced);
         }
+        let mut coverage = self.building_rise.as_ref().map(|_| buildings::BuildingRiseCoverage::default());
         for placement in planned {
             let tile_key = key(placement.tile);
             let Some(extruded) = self.resident.get(&tile_key).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
                 continue;
             };
+            // The roofs' labels stand on every quarter the tile draws, in view or not.
+            if let Some(coverage) = &mut coverage {
+                coverage.add(placement.tile, placement.quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
+            }
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
             let mut quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
             if let Some(shared) = &self.replaced_buildings {
@@ -1456,6 +1452,9 @@ impl FlatTilesSubsystem {
             self.building_draws.push(BuildingDraw { tile: tile_key, quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
         }
         self.stats.buildings = keys.len();
+        if let (Some(shared), Some(coverage)) = (&self.building_rise, coverage) {
+            *shared.lock().expect("the building rise") = coverage;
+        }
     }
 
     /// The trees of the frame's placements on the plane (`TreeSubsystem.update`):
@@ -1523,7 +1522,7 @@ impl FlatTilesSubsystem {
     }
 
     /// The trees' tile uniforms and their frame, once a frame.
-    fn write_trees(&mut self, queue: &wgpu::Queue) {
+    fn write_trees(&mut self, queue: &wgpu::Queue, zoom: f64) {
         let Some(model) = &self.tree_model else { return };
         if self.tree_draws.is_empty() {
             return;
@@ -1533,7 +1532,7 @@ impl FlatTilesSubsystem {
             (self.tree_tiles, self.tree_tiles_group) = tree_tiles(&self.device, &self.tree_pipelines.tile_layout, slots.next_power_of_two());
         }
         queue.write_buffer(&self.tree_tiles, 0, &self.tree_slots);
-        queue.write_buffer(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction, &self.tree_palette, &model.contents));
+        queue.write_buffer(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction, &self.tree_palette, zoom, &model.contents));
     }
 
     /// The trees into the world pass after the buildings: the model's level,
@@ -2125,8 +2124,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.cap_records = None;
         if self.sphere {
             self.record_sphere_draws(context, &placements);
-            // The caps' records: each its colour in the first row.
-            let cap_colors = self.cap_colors;
+            // The caps' records: each its colour in the first row, made opaque, as the planet past the last tile row.
+            let cap_colors = [context.base_colors.north_cap, context.base_colors.south_cap].map(|color| [color[0], color[1], color[2], 1.0]);
             self.cap_records = Some(cap_colors.map(|color| {
                 let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
                 let mut values = [0.0f32; 20];
@@ -2217,7 +2216,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 self.ensure_relief_bind_group(disp, shad);
             }
         }
-        self.write_trees(queue);
+        self.write_trees(queue, context.planning_zoom);
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, _context: &FrameContext) {

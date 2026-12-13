@@ -152,7 +152,11 @@ fn lower_camel(snake: &str) -> String {
 pub(crate) enum Shape {
     /// `[r, g, b]`, `[x, y, z]`, `[first, second]`: the fields in order.
     Tuple,
-    /// `{ zoom: value }`: `ZoomCurve`'s stops, `NumberMap`'s entries.
+    /// `{ zoom: value, interpolation }`: the stops of `ZoomCurve`,
+    /// `RgbCurve` and `RgbaCurve`. A colour's curve of one stop at zoom 0 is
+    /// the bare colour.
+    Curve,
+    /// `{ number: value }`: `NumberMap`'s entries.
     NumberRecord,
     /// `{ name: value }`: `StringMap`.
     StringRecord,
@@ -167,7 +171,8 @@ pub(crate) enum Shape {
 pub(crate) fn shape(message: &MessageDescriptor) -> Shape {
     match message.name() {
         "Rgb" | "Rgba" | "Vector3" | "Pair" => Shape::Tuple,
-        "ZoomCurve" | "NumberMap" => Shape::NumberRecord,
+        "ZoomCurve" | "RgbCurve" | "RgbaCurve" => Shape::Curve,
+        "NumberMap" => Shape::NumberRecord,
         "StringMap" => Shape::StringRecord,
         _ if is_union(message) => Shape::Union,
         name if name.ends_with("List")

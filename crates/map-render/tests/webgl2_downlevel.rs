@@ -249,8 +249,8 @@ fn full_frame_renders_cleanly_on_webgl2_downlevel_path() {
     .with_overview(Arc::from(map_assets::OVERVIEW.bytes))
     .with_tree_model(Arc::from(map_assets::TREE_MODEL.bytes))
     .with_labels(LabelImages {
-        text_atlas: Arc::from(map_assets::TEXT_ATLAS.bytes),
-        thin_text_atlas: Arc::from(map_assets::THIN_TEXT_ATLAS.bytes),
+        text_atlas: Some(Arc::from(map_assets::TEXT_ATLAS.bytes)),
+        thin_text_atlas: Some(Arc::from(map_assets::THIN_TEXT_ATLAS.bytes)),
         poi_sprites: Arc::from(map_assets::POI_SPRITES.bytes),
     });
 

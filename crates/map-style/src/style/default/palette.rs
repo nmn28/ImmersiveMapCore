@@ -7,8 +7,7 @@
 //! worked out from the theme on the CPU when the palette is read, never by
 //! the rules. A colour the rules used to derive from the theme (a tunnel's
 //! tone, a casing, the vegetation's blend toward the shared green of the
-//! globe, the softened borders, a road's globe look) is a place of its own
-//! here, so the rules name a place and the frame reads the colour.
+//! coarse tiles, the softened borders) is a place of its own here, so the rules name a place and the frame reads the colour.
 //!
 //! The places follow `BasemapColor::all`, whatever the theme: a theme
 //! recoloured keeps every place, so the prepared tiles keep naming the
@@ -18,9 +17,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::style::default::{
-    BiomeStyles, LabelAppearance, LabelStyles, LayerStyles, PoiCategoryColors, ProtomapsBasemapDefaultMapStyle, ProtomapsBasemapTheme,
+    BiomeStyles, LabelAppearance, LabelStyles, PoiCategoryColors, ProtomapsBasemapDefaultMapStyle, ProtomapsBasemapTheme,
     RoadClass, RoadLayerStyles,
 };
+use crate::support::{RgbCurve, RgbaCurve};
 use crate::style::{ColorId, Palette, PaletteColor, RouteShieldAppearance, RouteShieldLook, RouteShieldSign};
 use crate::{Float3, Float4};
 
@@ -31,8 +31,6 @@ pub enum BasemapColor {
     Water,
     /// A culverted waterway: the water at the tunnel opacity.
     WaterTunnel,
-    /// A ferry route: the water, without the globe's own water.
-    Ferry,
     Sand,
     Ice,
     Residential,
@@ -42,32 +40,28 @@ pub enum BasemapColor {
     Farmland,
     Wetland,
     Aeroway,
-    /// A runway or a taxiway line: the aeroway, without the globe's own.
-    AerowayLine,
     /// The faint green of a protected area over the land.
     ProtectedArea,
     /// A class of the raster-derived land cover, blended toward the grass
     /// by a step of `VEGETATION_BLEND_AMOUNTS`.
     Vegetation(Vegetation, usize),
     Biome(Biome),
-    /// The overview's road network, the main roads (`true`) or the rest,
-    /// under the globe's veil.
+    /// The overview's road network, the main roads (`true`) or the rest.
     OverviewNetwork(bool),
     Boundary(Boundary),
     Building,
-    /// A road of the overview era, in a tunnel or not: the class's asphalt
-    /// on the plane, the overview network's tone under the veil on the
-    /// globe and up to the roads' look switch.
+    /// A road of the country view, a stroke among the ground's lines, in a
+    /// tunnel or not: the class's colour with every stop it has.
     OverviewRoad(RoadClass, bool),
-    /// A road of the street era: its asphalt, its tunnel and its casing.
+    /// A road on the road path, its tunnel and its casing: the class's
+    /// colour with the stops its tiles' zooms reach.
     Road(RoadClass),
     RoadTunnel(RoadClass),
     RoadCasing(RoadClass),
     RoadMarking,
     Rail,
     RailTunnel,
-    /// A slot of the theme's labels, its letters or its halo, with the
-    /// globe's labels' as its look on the globe.
+    /// A slot of the theme's labels, its letters or its halo.
     Label(LabelSlot, LabelPart),
     /// A house number's letters (`LabelStyles::address_fill_color`).
     Address,
@@ -165,20 +159,20 @@ impl PoiPlate {
         PoiPlate::Worship,
     ];
 
-    pub fn color(self, plates: &PoiCategoryColors) -> Float3 {
+    pub fn color(self, plates: &PoiCategoryColors) -> &RgbCurve {
         match self {
-            PoiPlate::Food => plates.food,
-            PoiPlate::Coffee => plates.coffee,
-            PoiPlate::Bar => plates.bar,
-            PoiPlate::Shop => plates.shop,
-            PoiPlate::Hotel => plates.hotel,
-            PoiPlate::Health => plates.health,
-            PoiPlate::Education => plates.education,
-            PoiPlate::Culture => plates.culture,
-            PoiPlate::Leisure => plates.leisure,
-            PoiPlate::Transport => plates.transport,
-            PoiPlate::Civic => plates.civic,
-            PoiPlate::Worship => plates.worship,
+            PoiPlate::Food => &plates.food,
+            PoiPlate::Coffee => &plates.coffee,
+            PoiPlate::Bar => &plates.bar,
+            PoiPlate::Shop => &plates.shop,
+            PoiPlate::Hotel => &plates.hotel,
+            PoiPlate::Health => &plates.health,
+            PoiPlate::Education => &plates.education,
+            PoiPlate::Culture => &plates.culture,
+            PoiPlate::Leisure => &plates.leisure,
+            PoiPlate::Transport => &plates.transport,
+            PoiPlate::Civic => &plates.civic,
+            PoiPlate::Worship => &plates.worship,
         }
     }
 }
@@ -253,25 +247,25 @@ impl Biome {
     ];
 
     /// The biome's tone in a theme's biomes.
-    pub fn color(self, biomes: &BiomeStyles) -> Float4 {
+    pub fn color(self, biomes: &BiomeStyles) -> &RgbaCurve {
         match self {
-            Biome::TropicalMoistForest => biomes.tropical_moist_forest,
-            Biome::TropicalDryForest => biomes.tropical_dry_forest,
-            Biome::TropicalConiferForest => biomes.tropical_conifer_forest,
-            Biome::TemperateBroadleafForest => biomes.temperate_broadleaf_forest,
-            Biome::TemperateConiferForest => biomes.temperate_conifer_forest,
-            Biome::BorealForest => biomes.boreal_forest,
-            Biome::TropicalGrassland => biomes.tropical_grassland,
-            Biome::TemperateGrassland => biomes.temperate_grassland,
-            Biome::FloodedGrassland => biomes.flooded_grassland,
-            Biome::MontaneGrassland => biomes.montane_grassland,
-            Biome::Tundra => biomes.tundra,
-            Biome::MediterraneanScrub => biomes.mediterranean_scrub,
-            Biome::Desert => biomes.desert,
-            Biome::Mangrove => biomes.mangrove,
-            Biome::ForestCover => biomes.forest_cover,
-            Biome::FarmlandCover => biomes.farmland_cover,
-            Biome::BarrenCover => biomes.barren_cover,
+            Biome::TropicalMoistForest => &biomes.tropical_moist_forest,
+            Biome::TropicalDryForest => &biomes.tropical_dry_forest,
+            Biome::TropicalConiferForest => &biomes.tropical_conifer_forest,
+            Biome::TemperateBroadleafForest => &biomes.temperate_broadleaf_forest,
+            Biome::TemperateConiferForest => &biomes.temperate_conifer_forest,
+            Biome::BorealForest => &biomes.boreal_forest,
+            Biome::TropicalGrassland => &biomes.tropical_grassland,
+            Biome::TemperateGrassland => &biomes.temperate_grassland,
+            Biome::FloodedGrassland => &biomes.flooded_grassland,
+            Biome::MontaneGrassland => &biomes.montane_grassland,
+            Biome::Tundra => &biomes.tundra,
+            Biome::MediterraneanScrub => &biomes.mediterranean_scrub,
+            Biome::Desert => &biomes.desert,
+            Biome::Mangrove => &biomes.mangrove,
+            Biome::ForestCover => &biomes.forest_cover,
+            Biome::FarmlandCover => &biomes.farmland_cover,
+            Biome::BarrenCover => &biomes.barren_cover,
         }
     }
 }
@@ -360,7 +354,6 @@ impl BasemapColor {
                 Land,
                 Water,
                 WaterTunnel,
-                Ferry,
                 Sand,
                 Ice,
                 Residential,
@@ -370,7 +363,6 @@ impl BasemapColor {
                 Farmland,
                 Wetland,
                 Aeroway,
-                AerowayLine,
                 ProtectedArea,
             ];
             for vegetation in self::Vegetation::ALL {
@@ -434,108 +426,92 @@ impl BasemapColor {
         Palette::new(colors)
     }
 
-    /// The colour of the place in a theme.
+    /// The colour of the place in a theme, with the stops the theme gives
+    /// it.
     pub fn palette_color(self, theme: &ProtomapsBasemapTheme) -> PaletteColor {
         let layers = &theme.layers;
-        let globe = theme.globe_layers.as_ref();
-        // A pick from the palette: the plane's from `layers`, the globe's
-        // from `globe_layers` where the theme has one.
-        let pick = |tone: &dyn Fn(&LayerStyles) -> Float4| {
-            PaletteColor::with_globe(tone(layers), globe.map(|globe| rgb(tone(globe))))
-        };
+        let plain = |color: &RgbaCurve| PaletteColor::new(color.clone());
         match self {
-            BasemapColor::Land => pick(&|l| l.land),
-            BasemapColor::Water => pick(&|l| l.water),
-            BasemapColor::WaterTunnel => pick(&|l| tunnel_tone(l.water)),
-            BasemapColor::Ferry => PaletteColor::new(layers.water),
-            BasemapColor::Sand => pick(&|l| l.sand),
-            BasemapColor::Ice => pick(&|l| l.ice),
-            BasemapColor::Residential => pick(&|l| l.residential),
-            BasemapColor::Industrial => pick(&|l| l.industrial),
-            BasemapColor::Wood => pick(&|l| l.wood),
-            BasemapColor::Grass => pick(&|l| l.grass),
-            BasemapColor::Farmland => pick(&|l| l.farmland),
-            BasemapColor::Wetland => pick(&|l| l.wetland),
-            BasemapColor::Aeroway => pick(&|l| l.aeroway),
-            BasemapColor::AerowayLine => PaletteColor::new(layers.aeroway),
-            BasemapColor::ProtectedArea => pick(&|l| blend(l.land, l.grass, 0.25)),
+            BasemapColor::Land => plain(&layers.land),
+            BasemapColor::Water => plain(&layers.water),
+            BasemapColor::WaterTunnel => PaletteColor::new(layers.water.map(tunnel_tone)),
+            BasemapColor::Sand => plain(&layers.sand),
+            BasemapColor::Ice => plain(&layers.ice),
+            BasemapColor::Residential => plain(&layers.residential),
+            BasemapColor::Industrial => plain(&layers.industrial),
+            BasemapColor::Wood => plain(&layers.wood),
+            BasemapColor::Grass => plain(&layers.grass),
+            BasemapColor::Farmland => plain(&layers.farmland),
+            BasemapColor::Wetland => plain(&layers.wetland),
+            BasemapColor::Aeroway => plain(&layers.aeroway),
+            BasemapColor::ProtectedArea => PaletteColor::blended(layers.land.clone(), layers.grass.clone(), 0.25),
             BasemapColor::Vegetation(vegetation, step) => {
                 let amount = Self::VEGETATION_BLEND_AMOUNTS[step.min(Self::VEGETATION_BLEND_AMOUNTS.len() - 1)];
-                match vegetation {
-                    Vegetation::Grassland => pick(&|l| blend(l.land, l.grass, amount)),
-                    Vegetation::Farmland => pick(&|l| blend(l.farmland, l.grass, amount)),
-                    Vegetation::Forest => pick(&|l| blend(l.wood, l.grass, amount * 0.75)),
-                }
+                let (own, amount) = match vegetation {
+                    Vegetation::Grassland => (&layers.land, amount),
+                    Vegetation::Farmland => (&layers.farmland, amount),
+                    Vegetation::Forest => (&layers.wood, amount * 0.75),
+                };
+                PaletteColor::blended(own.clone(), layers.grass.clone(), amount)
             }
-            BasemapColor::Biome(biome) => pick(&|l| biome.color(&l.biomes)),
-            BasemapColor::OverviewNetwork(major) => PaletteColor {
-                globe_alpha: theme.road_metrics.globe_opacity,
-                ..pick(&|l| if major { l.overview_roads.major } else { l.overview_roads.minor })
-            },
+            BasemapColor::Biome(biome) => plain(biome.color(&layers.biomes)),
+            BasemapColor::OverviewNetwork(major) => {
+                plain(if major { &layers.overview_roads.major } else { &layers.overview_roads.minor })
+            }
             BasemapColor::Boundary(boundary) => {
                 let (toward_white, alpha) = boundary.softening();
-                pick(&|l| softened_boundary_color(l.boundary, toward_white, alpha))
+                PaletteColor::new(layers.boundary.map(|color| softened_boundary_color(color, toward_white, alpha)))
             }
-            BasemapColor::Building => PaletteColor::new(theme.features.building_fill_color),
+            BasemapColor::Building => plain(&theme.features.building_fill_color),
             BasemapColor::OverviewRoad(road_class, tunnel) => {
-                let asphalt = overview_road_color(road_class, &layers.roads);
-                // The highway tones of the globe's palette, where the theme
-                // has one, as the overview's own network wears them.
-                let network = &globe.unwrap_or(layers).overview_roads;
-                let globe_tone = if matches!(road_class, RoadClass::Motorway | RoadClass::Trunk) {
-                    network.major
-                } else {
-                    network.minor
-                };
-                PaletteColor {
-                    color: if tunnel { tunnel_tone(asphalt) } else { asphalt },
-                    globe_color: Some(rgb(globe_tone)),
-                    globe_alpha: theme.road_metrics.globe_opacity,
-                    globe_look_until_zoom: Some(ProtomapsBasemapDefaultMapStyle::ROAD_LOOK_SWITCH_ZOOM),
-                }
+                let color = road_color(road_class, &layers.roads);
+                if tunnel { PaletteColor::new(color.map(tunnel_tone)) } else { plain(color) }
             }
-            BasemapColor::Road(road_class) => PaletteColor::new(street_road_color(road_class, &layers.roads)),
+            BasemapColor::Road(road_class) => PaletteColor::new(Self::path_road_color(road_class, theme)),
             BasemapColor::RoadTunnel(road_class) => {
-                PaletteColor::new(tunnel_tone(street_road_color(road_class, &layers.roads)))
+                PaletteColor::new(Self::path_road_color(road_class, theme).map(tunnel_tone))
             }
             BasemapColor::RoadCasing(road_class) => {
-                PaletteColor::new(road_casing_color(street_road_color(road_class, &layers.roads)))
+                PaletteColor::new(Self::path_road_color(road_class, theme).map(road_casing_color))
             }
-            BasemapColor::RoadMarking => PaletteColor::new(layers.roads.marking),
-            BasemapColor::Rail => PaletteColor::new(layers.roads.rail),
-            BasemapColor::RailTunnel => PaletteColor::new(tunnel_tone(layers.roads.rail)),
+            BasemapColor::RoadMarking => plain(&layers.roads.marking),
+            BasemapColor::Rail => plain(&layers.roads.rail),
+            BasemapColor::RailTunnel => PaletteColor::new(layers.roads.rail.map(tunnel_tone)),
             BasemapColor::Label(slot, part) => {
-                let tone = |labels: &LabelStyles| {
-                    let appearance = slot.appearance(labels);
-                    if part == LabelPart::Fill { appearance.fill_color } else { appearance.stroke_color }
-                };
-                PaletteColor::with_globe(opaque(tone(&theme.labels)), theme.globe_labels.as_ref().map(tone))
+                let appearance = slot.appearance(&theme.labels);
+                let tone = if part == LabelPart::Fill { &appearance.fill_color } else { &appearance.stroke_color };
+                PaletteColor::new(tone.map(opaque))
             }
-            BasemapColor::Address => PaletteColor::new(opaque(theme.labels.address_fill_color)),
-            BasemapColor::PoiPlate(plate) => PaletteColor::new(opaque(plate.color(&theme.labels.poi_categories))),
+            BasemapColor::Address => PaletteColor::new(theme.labels.address_fill_color.map(opaque)),
+            BasemapColor::PoiPlate(plate) => PaletteColor::new(plate.color(&theme.labels.poi_categories).map(opaque)),
             BasemapColor::Shield(slot, part) => {
                 let shields = &theme.route_shields;
-                let look = if slot < shields.rules.len() { shields.rules[slot].appearance } else { shields.fallback };
+                let look = if slot < shields.rules.len() { &shields.rules[slot].appearance } else { &shields.fallback };
                 // A rule that signs nothing keeps its four places, in white.
                 let Some(look) = look else { return PaletteColor::new([1.0; 4]) };
-                PaletteColor::new(opaque(match part {
-                    ShieldPart::Fill => look.fill_color,
-                    ShieldPart::Text => look.text_color,
-                    ShieldPart::Border => look.border_color,
-                    ShieldPart::Header => look.header_color.unwrap_or(look.fill_color),
-                }))
+                let tone = match part {
+                    ShieldPart::Fill => &look.fill_color,
+                    ShieldPart::Text => &look.text_color,
+                    ShieldPart::Border => &look.border_color,
+                    ShieldPart::Header => look.header_color.as_ref().unwrap_or(&look.fill_color),
+                };
+                PaletteColor::new(tone.map(opaque))
             }
         }
+    }
+
+    /// A road's colour as the road path reads it, from the first zoom its
+    /// tiles draw at. The stops below it are the country view's
+    /// (`OverviewRoad`): a veil there does not make the streets translucent,
+    /// which would cost them the pass that shades a pixel once.
+    fn path_road_color(road_class: RoadClass, theme: &ProtomapsBasemapTheme) -> RgbaCurve {
+        let zoom = f64::from(ProtomapsBasemapDefaultMapStyle::ROAD_PATH_MINIMUM_TILE_ZOOM);
+        road_color(road_class, &theme.layers.roads).from_zoom(zoom)
     }
 }
 
 // The tones the palette derives.
 
-fn rgb(color: Float4) -> Float3 {
-    [color[0], color[1], color[2]]
-}
-
-/// `base` moved toward `target` by `amount`.
 /// An RGB as a colour of the palette: opaque.
 fn opaque(color: Float3) -> Float4 {
     [color[0], color[1], color[2], 1.0]
@@ -553,18 +529,14 @@ pub fn shield_appearance(look: &RouteShieldLook, slot: usize) -> RouteShieldAppe
         border_em: look.border_em,
         corner_radius_em: look.corner_radius_em,
         padding_em: look.padding_em,
-        header_color: look.header_color.map(|_| BasemapColor::Shield(slot, ShieldPart::Header).id()),
+        header_color: look.header_color.as_ref().map(|_| BasemapColor::Shield(slot, ShieldPart::Header).id()),
         header_fraction: look.header_fraction,
     }
 }
 
-pub fn blend(base: Float4, target: Float4, amount: f32) -> Float4 {
-    [0, 1, 2, 3].map(|i| base[i] + (target[i] - base[i]) * amount)
-}
-
-/// `color` with the tunnel opacity in place of its own alpha.
+/// `color` at the tunnel opacity, under its own alpha.
 pub fn tunnel_tone(color: Float4) -> Float4 {
-    [color[0], color[1], color[2], ProtomapsBasemapDefaultMapStyle::TUNNEL_FILL_OPACITY]
+    [color[0], color[1], color[2], color[3] * ProtomapsBasemapDefaultMapStyle::TUNNEL_FILL_OPACITY]
 }
 
 /// The boundary tone moved toward white by `amount`, its alpha scaled by
@@ -585,29 +557,17 @@ pub fn road_casing_color(fill: Float4) -> Float4 {
     [(fill[0] - 0.13).max(0.0), (fill[1] - 0.13).max(0.0), (fill[2] - 0.13).max(0.0), 1.0]
 }
 
-/// The asphalt of a road class on the street map.
-pub fn street_road_color(road_class: RoadClass, roads: &RoadLayerStyles) -> Float4 {
+/// The colour of a road class.
+pub fn road_color(road_class: RoadClass, roads: &RoadLayerStyles) -> &RgbaCurve {
     match road_class {
-        RoadClass::Motorway => roads.motorway,
-        RoadClass::Trunk => roads.trunk,
-        RoadClass::Primary => roads.primary,
-        RoadClass::Secondary => roads.secondary,
-        RoadClass::Tertiary => roads.tertiary,
-        RoadClass::Minor | RoadClass::Other => roads.minor,
-        RoadClass::Service => roads.service,
-        RoadClass::Path => roads.path,
-    }
-}
-
-/// The class grey a road of the overview era draws in: the same asphalt as
-/// the street era, so no colour blends or steps on the way down.
-pub fn overview_road_color(road_class: RoadClass, roads: &RoadLayerStyles) -> Float4 {
-    match road_class {
-        RoadClass::Motorway => roads.motorway,
-        RoadClass::Trunk => roads.trunk,
-        RoadClass::Primary => roads.primary,
-        RoadClass::Secondary => roads.secondary,
-        _ => roads.tertiary,
+        RoadClass::Motorway => &roads.motorway,
+        RoadClass::Trunk => &roads.trunk,
+        RoadClass::Primary => &roads.primary,
+        RoadClass::Secondary => &roads.secondary,
+        RoadClass::Tertiary => &roads.tertiary,
+        RoadClass::Minor | RoadClass::Other => &roads.minor,
+        RoadClass::Service => &roads.service,
+        RoadClass::Path => &roads.path,
     }
 }
 

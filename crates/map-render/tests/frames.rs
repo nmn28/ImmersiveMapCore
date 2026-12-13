@@ -646,8 +646,8 @@ fn the_air_wraps_the_globe_and_lies_over_the_tilted_plane() {
 /// The label images as a host ships them, from the core's assets.
 fn label_images() -> map_render::labels::atlases::LabelImages {
     map_render::labels::atlases::LabelImages {
-        text_atlas: std::sync::Arc::from(map_assets::TEXT_ATLAS.bytes),
-        thin_text_atlas: std::sync::Arc::from(map_assets::THIN_TEXT_ATLAS.bytes),
+        text_atlas: Some(std::sync::Arc::from(map_assets::TEXT_ATLAS.bytes)),
+        thin_text_atlas: Some(std::sync::Arc::from(map_assets::THIN_TEXT_ATLAS.bytes)),
         poi_sprites: std::sync::Arc::from(map_assets::POI_SPRITES.bytes),
     }
 }
@@ -749,7 +749,7 @@ fn the_names_stand_on_the_globe_and_through_the_unroll() {
 #[test]
 fn images_that_do_not_decode_leave_the_map_without_labels() {
     let junk: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"not an image"[..]);
-    let images = map_render::labels::atlases::LabelImages { text_atlas: junk.clone(), ..label_images() };
+    let images = map_render::labels::atlases::LabelImages { text_atlas: Some(junk.clone()), ..label_images() };
     let Some(mut engine) = engine_with(&tile_settings().with_labels(images)) else { return };
     assert!(!engine.has_labels());
     validated_frame(&mut engine);
@@ -875,6 +875,20 @@ impl map_render::SystemFonts for BoxFonts {
     }
 }
 
+/// Where the glyphs come from is the style file's word: the host's fonts
+/// are used when the file asks for the system's glyphs, and only then.
+#[test]
+fn the_style_file_says_where_the_glyphs_come_from() {
+    use map_render::{GlyphChoice, LabelGlyphs};
+    let fonts = std::sync::Arc::new(BoxFonts::default());
+    let system = MapSettings { label_glyphs: LabelGlyphs::System, ..MapSettings::day("en") };
+    let baked = MapSettings { label_glyphs: LabelGlyphs::Baked, ..MapSettings::day("en") };
+    let with_fonts = tile_settings().with_system_fonts(fonts);
+    assert!(matches!(with_fonts.glyph_choice(&system), GlyphChoice::System(_)));
+    assert!(matches!(with_fonts.glyph_choice(&baked), GlyphChoice::Baked));
+    assert!(matches!(tile_settings().glyph_choice(&system), GlyphChoice::Baked), "a host without fonts draws the baked glyphs");
+}
+
 #[test]
 fn the_names_in_every_script_are_drawn_with_the_hosts_fonts() {
     if fixture_archive().is_none() {
@@ -882,7 +896,7 @@ fn the_names_in_every_script_are_drawn_with_the_hosts_fonts() {
         return;
     }
     let fonts = std::sync::Arc::new(BoxFonts::default());
-    let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images()).with_system_glyphs(fonts.clone())) else { return };
+    let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images()).with_system_fonts(fonts.clone())) else { return };
     assert!(engine.has_labels());
     starless(&mut engine);
     engine.set_camera_position(55.7539, 37.6208, 14.2, 0.0, 0.0).expect("Moscow");
@@ -1012,6 +1026,83 @@ fn the_trees_stand_in_the_parks_from_their_zoom() {
     engine.set_camera_position(55.7520, 37.6200, 13.5, 0.4, 0.9).expect("farther still");
     let far = frame_with_tiles(&mut engine);
     assert_eq!(far.tile_stats.trees, 0, "{far:?}");
+}
+
+/// Buildings off: their zoom out of reach.
+fn without_buildings(engine: &mut MapEngine) {
+    let mut scene = engine.scene_settings();
+    scene.extrusion.buildings_minimum_zoom = f64::INFINITY;
+    engine.set_scene_settings(scene);
+}
+
+fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x[..3] != y[..3]).count()
+}
+
+#[test]
+fn the_buildings_paint_over_the_road_names_behind_them_from_the_files_zoom() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the road names' depth test is skipped");
+        return;
+    }
+    let hiding = day();
+    assert_eq!(hiding.label_base.road_names_hide_behind_buildings_from_zoom, Some(16.0), "the day's file hides them from 16");
+    let mut never = day();
+    never.label_base.road_names_hide_behind_buildings_from_zoom = None;
+    let tiles = tile_settings().with_labels(label_images());
+    let (Some(mut hides), Some(mut shows)) = (engine_drawing(&tiles, &hiding), engine_drawing(&tiles, &never)) else { return };
+    // Kitay-gorod tilted from the south-west: the lanes run behind the blocks.
+    let frame = |engine: &mut MapEngine, zoom: f64| {
+        starless(engine);
+        engine.set_camera_position(55.7560, 37.6260, zoom, 0.6, 1.0).expect("Moscow");
+        let stats = frame_with_tiles(engine);
+        (stats, engine.read_pixels().expect("offscreen"))
+    };
+    let (hidden_stats, hidden) = frame(&mut hides, 16.5);
+    let (shown_stats, shown) = frame(&mut shows, 16.5);
+    keep_frame(&hidden, 1080, 1920, "road-names-hidden");
+    keep_frame(&shown, 1080, 1920, "road-names-shown");
+    let cut = differing_pixels(&hidden, &shown);
+    eprintln!("road names {} shown, {} pixels of them behind the buildings", hidden_stats.road_names_shown, cut);
+    // The same names keep their places: the walls cut some of their letters' pixels, a sliver of the frame.
+    assert!(hidden_stats.road_names_shown > 0, "{hidden_stats:?}");
+    assert_eq!(hidden_stats.road_names_shown, shown_stats.road_names_shown);
+    assert!(cut > 100 && cut < 1080 * 1920 / 50, "{cut}");
+
+    // Below the file's zoom, and with no buildings, nothing cuts them: the ground never does.
+    let (_, hidden) = frame(&mut hides, 15.5);
+    let (_, shown) = frame(&mut shows, 15.5);
+    assert_eq!(differing_pixels(&hidden, &shown), 0, "below 16 the frames keep no depth");
+    without_buildings(&mut hides);
+    without_buildings(&mut shows);
+    let (_, hidden) = frame(&mut hides, 16.5);
+    let (_, shown) = frame(&mut shows, 16.5);
+    assert_eq!(differing_pixels(&hidden, &shown), 0, "the ground hides no road name");
+}
+
+#[test]
+fn the_names_of_buildings_stand_on_their_roofs() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the roof test is skipped");
+        return;
+    }
+    let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images())) else { return };
+    starless(&mut engine);
+    // Red Square tilted: GUM, the cathedral and the Kremlin's towers name their buildings.
+    engine.set_camera_position(55.7539, 37.6208, 16.0, 0.5, 0.9).expect("Moscow");
+    let standing = frame_with_tiles(&mut engine);
+    let standing_pixels = engine.read_pixels().expect("offscreen");
+    keep_frame(&standing_pixels, 1080, 1920, "labels-on-roofs");
+    eprintln!("{} labels shown, {} on roofs", standing.labels_shown, standing.labels_on_roofs);
+    assert!(standing.labels_on_roofs > 0, "{standing:?}");
+    assert!(standing.labels_on_roofs < standing.labels_shown, "{standing:?}");
+    // Without the buildings every label stands on the ground.
+    without_buildings(&mut engine);
+    let ground = frame_with_tiles(&mut engine);
+    assert_eq!(ground.labels_on_roofs, 0, "{ground:?}");
+    // On the globe none do either.
+    engine.set_camera_position(55.75, 37.62, 3.0, 0.0, 0.0).expect("the globe");
+    assert_eq!(frame_with_tiles(&mut engine).labels_on_roofs, 0);
 }
 
 /// Frames until nothing is loading and nothing landed: where a host that draws on demand stops.

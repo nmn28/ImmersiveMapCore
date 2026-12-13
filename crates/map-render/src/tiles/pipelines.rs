@@ -78,7 +78,7 @@ pub enum SphereTileClass {
     Fills,
     /// The line ribbons whole.
     Ribbons,
-    /// The two phases a frame with a veiled stroke draws its ribbons in:
+    /// The two phases a frame with a translucent stroke draws its ribbons in:
     /// the cores write the rank under a strict test, the feathers blend over them.
     RibbonCores,
     RibbonFeathers,

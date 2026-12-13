@@ -15,15 +15,14 @@ pub struct TilePolygonStyle {
     /// The colour's place in the frame's palette (`ColorId`), which the
     /// shaders read the colour of this frame from.
     pub palette_index: u32,
-    /// `OPAQUE_FLAG` and `GLOBE_VEILED_FLAG`, as the palette stated them
-    /// when the tile was prepared. A palette that changes either prepares
-    /// the tiles again (`Palette::layout_fingerprint`).
+    /// `OPAQUE_FLAG`, as the palette stated it when the tile was prepared.
+    /// A palette that changes it prepares the tiles again
+    /// (`Palette::layout_fingerprint`).
     pub flags: u32,
 }
 
 impl TilePolygonStyle {
     pub const OPAQUE_FLAG: u32 = 1;
-    pub const GLOBE_VEILED_FLAG: u32 = 2;
     /// The bytes of one entry.
     pub const BYTES: usize = 8;
 
@@ -32,19 +31,13 @@ impl TilePolygonStyle {
         let entry = palette.get(color);
         TilePolygonStyle {
             palette_index: color.index() as u32,
-            flags: if entry.is_opaque() { Self::OPAQUE_FLAG } else { 0 }
-                | if entry.is_globe_veiled() { Self::GLOBE_VEILED_FLAG } else { 0 },
+            flags: if entry.is_opaque() { Self::OPAQUE_FLAG } else { 0 },
         }
     }
 
-    /// The colour is opaque on the plane.
+    /// The colour is opaque at every zoom.
     pub fn is_opaque(&self) -> bool {
         self.flags & Self::OPAQUE_FLAG != 0
-    }
-
-    /// The colour keeps less than its whole alpha on the globe.
-    pub fn is_globe_veiled(&self) -> bool {
-        self.flags & Self::GLOBE_VEILED_FLAG != 0
     }
 }
 

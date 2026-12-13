@@ -64,8 +64,7 @@ struct SphereTileDraw {
 @group(0) @binding(3) var<uniform> globe: GlobeFrame;
 @group(1) @binding(0) var<storage, read> draws: array<SphereTileDraw>;
 // The frame's palette (tile-shading.wgsl, `kTilePaletteBinding`): the colour
-// every style names, its globe look handed over to the plane's with the air
-// on the CPU.
+// every style names, resolved at the camera's zoom on the CPU.
 @group(0) @binding(9) var<storage, read> palette: array<vec4f>;
 @group(2) @binding(0) var<storage, read> styles: array<Style>;
 @group(2) @binding(1) var<storage, read> styleZoomFades: array<vec2f>;
@@ -127,9 +126,7 @@ fn tileSphereVertex(in: SphereVertexIn, @builtin(instance_index) drawIndex: u32)
     out.lineParameterRaw = f32(in.lineParameter);
     out.color = vec4f(0.0);
     if (!kTileLineFields) {
-        // The palette's colour for the frame (the globe's look of the fill,
-        // handed over to the plane's with the air on the CPU), the zoom fade
-        // folded into the alpha.
+        // The palette's colour for the frame, the zoom fade folded into the alpha.
         var color = palette[styles[in.styleIndex].paletteIndex];
         color.a *= tileStyleFade(styleZoomFades[in.styleIndex], overviewFade.cameraZoom);
         out.color = color;
@@ -156,8 +153,6 @@ fn tileSphereFragment(in: SphereFragmentIn) -> @location(0) vec4f {
                 discard;
             }
         }
-        // The globe's look of the stroke, its colour and its veil, is the
-        // palette's for the frame.
     }
     return vec4f(globeLitColor(color.rgb, in.sphereNormal, globe), color.a);
 }

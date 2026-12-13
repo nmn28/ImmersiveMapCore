@@ -53,6 +53,10 @@ export interface ImmersiveMapSettingsData {
     readonly archiveURL: string | null;
     readonly headers?: Readonly<Record<string, string>>;
   };
+  readonly landmarkArchive: {
+    readonly archiveURL: string | null;
+    readonly headers?: Readonly<Record<string, string>>;
+  };
   readonly presentation: {
     readonly isGlobeEnabled: boolean;
     readonly airHandoverStart: number;
@@ -129,6 +133,9 @@ function defaultSettingsData(styleBytes: Uint8Array): ImmersiveMapSettingsData {
       },
     },
     modelArchive: {
+      archiveURL: null,
+    },
+    landmarkArchive: {
       archiveURL: null,
     },
     presentation: {
@@ -270,6 +277,19 @@ export class ImmersiveMapSettings {
     return new ImmersiveMapSettings({
       ...this.data,
       modelArchive: {
+        archiveURL,
+        headers,
+      },
+    });
+  }
+
+  landmarkArchive(
+    archiveURL: string | null,
+    headers?: Readonly<Record<string, string>>,
+  ): ImmersiveMapSettings {
+    return new ImmersiveMapSettings({
+      ...this.data,
+      landmarkArchive: {
         archiveURL,
         headers,
       },

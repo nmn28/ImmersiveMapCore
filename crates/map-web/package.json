@@ -14,7 +14,8 @@
       "default": "./dist/index.js"
     },
     "./map_web.js": "./dist/map_web.js",
-    "./map_web_bg.wasm": "./dist/map_web_bg.wasm"
+    "./map_web_bg.wasm": "./dist/map_web_bg.wasm",
+    "./assets/*": "./dist/assets/*"
   },
   "files": [
     "dist"

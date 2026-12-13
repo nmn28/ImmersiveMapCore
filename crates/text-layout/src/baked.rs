@@ -30,6 +30,13 @@ impl BakedGlyphSource {
         BakedGlyphSource { bold: FontAtlas::new(bold), thin: FontAtlas::new(thin) }
     }
 
+    /// Builds a baked glyph source directly from externally loaded bold & thin atlas JSON strings.
+    pub fn from_json(bold_json: &str, thin_json: &str) -> Result<BakedGlyphSource, serde_json::Error> {
+        let bold = AtlasData::from_json(bold_json)?;
+        let thin = AtlasData::from_json(thin_json)?;
+        Ok(BakedGlyphSource::new(bold, thin))
+    }
+
     pub fn atlas(&self, weight: LabelFontWeight) -> &FontAtlas {
         match weight {
             LabelFontWeight::Bold => &self.bold,

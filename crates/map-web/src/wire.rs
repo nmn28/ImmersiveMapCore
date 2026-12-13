@@ -990,6 +990,65 @@ pub fn serialize_mvt_route_hits(hits: &[EndureMvtRouteHit]) -> String {
     serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_owned())
 }
 
+/// Decodes PNG bytes into straight (unpremultiplied) RGBA8 bytes with ZERO color-space
+/// conversion and ZERO alpha premultiplication, preserving exact RGB values even when
+/// `alpha == 0` (critical for procedural building facade atlases where alpha is a glass mask).
+pub fn decode_png_rgba_exact(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("failed to read PNG header: {e}"))?;
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG image dimensions overflow buffer size".to_owned())?;
+    let mut buf = vec![0u8; buf_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("failed to decode PNG frame: {e}"))?;
+    let raw = &buf[..info.buffer_size()];
+    let pixel_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or_else(|| "PNG pixel count overflow".to_owned())?;
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for p in raw.chunks_exact(3) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for p in raw.chunks_exact(2) {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+            out
+        }
+        png::ColorType::Indexed => {
+            return Err("unexpected unexpanded indexed PNG after Transformations::EXPAND".to_owned());
+        }
+    };
+
+    if rgba.len() != pixel_count * 4 {
+        return Err(format!(
+            "decoded PNG byte length {} != expected {}",
+            rgba.len(),
+            pixel_count * 4
+        ));
+    }
+    Ok((rgba, info.width, info.height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,5 +1216,72 @@ mod tests {
         assert_eq!(out[4], 1.0);
         assert_eq!(out[CLUSTER_OUTPUT_STRIDE + 3], 1.0);
         assert_eq!(out[CLUSTER_OUTPUT_STRIDE + 4], 0.0);
+    }
+
+    #[test]
+    fn decode_png_rgba_exact_preserves_straight_alpha_byte_for_byte() {
+        // 3x1 PNG containing:
+        //   (0, 0): alpha == 0 wall texel (2D canvas premultiply would zero RGB to [0,0,0,0]!)
+        //   (1, 0): 0 < alpha < 128 semi-transparent texel (canvas round-trip corrupts RGB!)
+        //   (2, 0): alpha == 255 glass texel
+        let expected_texels: [(u32, u32, [u8; 4]); 3] = [
+            (0, 0, [214, 192, 168, 0]),
+            (1, 0, [180, 140, 110, 64]),
+            (2, 0, [92, 128, 164, 255]),
+        ];
+        let raw_in: Vec<u8> = expected_texels.iter().flat_map(|(_, _, px)| *px).collect();
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 3, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("write PNG header");
+            writer.write_image_data(&raw_in).expect("write PNG pixels");
+        }
+
+        let (decoded, w, h) = decode_png_rgba_exact(&png_bytes).expect("decode RGBA PNG");
+        assert_eq!((w, h), (3, 1));
+        for &(x, y, expected) in &expected_texels {
+            let off = ((y * w + x) as usize) * 4;
+            let got = [decoded[off], decoded[off + 1], decoded[off + 2], decoded[off + 3]];
+            println!("B3 texel ({x}, {y}) -> RGBA {got:?} (expected {expected:?})");
+            assert_eq!(got, expected, "texel ({x}, {y}) must match byte-for-byte");
+        }
+
+        // Also verify RGB -> alpha 255, Grayscale, GrayscaleAlpha, and Indexed expansion.
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
+        }
+        let (rgb_dec, rw, rh) = decode_png_rgba_exact(&rgb_png).unwrap();
+        assert_eq!((rw, rh), (2, 1));
+        assert_eq!(rgb_dec, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        let mut ga_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut ga_png, 2, 1);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[177, 0, 99, 127]).unwrap();
+        }
+        let (ga_dec, gw, gh) = decode_png_rgba_exact(&ga_png).unwrap();
+        assert_eq!((gw, gh), (2, 1));
+        assert_eq!(ga_dec, vec![177, 177, 177, 0, 99, 99, 99, 127]);
+
+        let mut idx_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut idx_png, 2, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![201, 155, 111, 33, 66, 99]);
+            enc.set_trns(vec![0, 255]);
+            enc.write_header().unwrap().write_image_data(&[0, 1]).unwrap();
+        }
+        let (idx_dec, iw, ih) = decode_png_rgba_exact(&idx_png).unwrap();
+        assert_eq!((iw, ih), (2, 1));
+        assert_eq!(idx_dec, vec![201, 155, 111, 0, 33, 66, 99, 255]);
     }
 }

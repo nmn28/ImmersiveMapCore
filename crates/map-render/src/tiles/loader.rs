@@ -139,8 +139,8 @@ struct Shared {
     /// The settings the workers parse with, with their revision, bumped at each change.
     settings: Mutex<(u64, ParseSettings)>,
     /// The layout the labels are set with, `None` when they cannot be laid
-    /// out: the host shipped no images for them.
-    labels: Option<Arc<TextLayout>>,
+    /// out: the host shipped no images for them yet (can be hot-loaded via `set_text_layout`).
+    labels: Mutex<Option<Arc<TextLayout>>>,
     /// The atlas of the system's glyphs, when the text is drawn with the
     /// host's fonts: a parsed tile's glyphs are drawn into it here, on the
     /// worker's thread, and never on the thread that draws the frames.
@@ -182,7 +182,7 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
         ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)
     };
-    TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::bundled))
+    TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::empty))
 }
 
 /// The tileset's deepest zoom: the source's, an archive's once its header is
@@ -294,7 +294,8 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
     };
     let mvt = lay_overview(shared, z, x, y, mvt);
     let deepest = deepest_zoom(shared);
-    let parser = parser(&settings, shared.labels.as_ref(), deepest);
+    let labels_layout = shared.labels.lock().expect("not poisoned").clone();
+    let parser = parser(&settings, labels_layout.as_ref(), deepest);
     let outcome = match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
         Ok(prepared) => {
             let mut prepared = Prepared { arena: prepared.arena, meta: prepared.meta, glyphs: None, glyphs_drawn: 0, glyph_seconds: 0.0 };
@@ -377,7 +378,8 @@ pub fn merge_tiles(mut map: Vec<u8>, overview: &[u8]) -> Vec<u8> {
 fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
     let (mut revision, mut settings) = shared.settings.lock().expect("not poisoned").clone();
     let mut deepest = deepest_zoom(&shared);
-    let mut parser = parser(&settings, shared.labels.as_ref(), deepest);
+    let initial_labels = shared.labels.lock().expect("not poisoned").clone();
+    let mut parser = parser(&settings, initial_labels.as_ref(), deepest);
     loop {
         let tile = {
             let mut queue = shared.queue.lock().expect("not poisoned");
@@ -398,7 +400,8 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
         if current != revision || deepest_zoom(&shared) != deepest {
             (revision, settings) = shared.settings.lock().expect("not poisoned").clone();
             deepest = deepest_zoom(&shared);
-            parser = self::parser(&settings, shared.labels.as_ref(), deepest);
+            let labels_layout = shared.labels.lock().expect("not poisoned").clone();
+            parser = self::parser(&settings, labels_layout.as_ref(), deepest);
         }
         let started = web_time::Instant::now();
         let outcome = load(&shared, &parser, tile);
@@ -427,7 +430,7 @@ impl TileLoader {
             cache,
             cache_checked: std::sync::Once::new(),
             settings: Mutex::new((0, settings)),
-            labels,
+            labels: Mutex::new(labels),
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
         });
@@ -450,7 +453,7 @@ impl TileLoader {
             overview,
             overview_warned: std::sync::Once::new(),
             settings: Mutex::new((0, settings)),
-            labels,
+            labels: Mutex::new(labels),
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
         });
@@ -505,6 +508,16 @@ impl TileLoader {
             *current = (current.0 + 1, settings);
             self.shared.queue.lock().expect("not poisoned").wanted.clear();
         }
+        current.0
+    }
+
+    /// Hot-loads or replaces the baked `TextLayout` used when parsing tile labels
+    /// and bumps the style revision so resident tiles re-parse with labels seamlessly.
+    pub fn set_text_layout(&self, layout: Arc<TextLayout>) -> u64 {
+        *self.shared.labels.lock().expect("not poisoned") = Some(layout);
+        let mut current = self.shared.settings.lock().expect("not poisoned");
+        current.0 += 1;
+        self.shared.queue.lock().expect("not poisoned").wanted.clear();
         current.0
     }
 

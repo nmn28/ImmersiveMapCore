@@ -325,6 +325,7 @@ enum Target {
 pub struct MapEngine {
     gpu: GpuContext,
     target: Target,
+    formats: FrameFormats,
     frame_engine: FrameEngine,
     flat_tiles: FlatTilesSubsystem,
     /// Baked 3D model tiles from a PMTiles archive, rendered in `RenderLayer::SceneModels`.
@@ -342,6 +343,7 @@ pub struct MapEngine {
     tile_settings: TileSettings,
     overview_settings: OverviewSettings,
     ground_relief_settings: GroundReliefSettings,
+    label_base: crate::LabelBaseSettings,
     text_layout: Option<std::sync::Arc<text_layout::TextLayout>>,
     /// The screen labels, when the host shipped their images and they decoded.
     screen_labels: Option<ScreenLabelSubsystem>,
@@ -585,8 +587,16 @@ impl MapEngine {
             _ => None,
         };
         // Images that do not decode leave the map without labels, rather than without a map.
-        let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&gpu.device, &gpu.queue, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
-        let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
+        // On wasm32, label atlases + glyph JSONs are hot-loaded asynchronously via `set_label_assets`
+        // so `text_layout::bundled()` (and its 192 KB of JSON) is never linked into `map_web_bg.wasm`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (label_atlases, text) = {
+            let atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&gpu.device, &gpu.queue, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
+            let text = atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
+            (atlases, text)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (label_atlases, text): (Option<LabelAtlases>, Option<std::sync::Arc<text_layout::TextLayout>>) = (None, None);
         let mut shadows = ShadowResources::new(&gpu.device);
         shadows.ensure_mask_size(&gpu.device, width.max(1), height.max(1));
         let is_webgl2 = gpu.capabilities.is_webgl2;
@@ -638,6 +648,7 @@ impl MapEngine {
         MapEngine {
             gpu,
             target,
+            formats,
             frame_engine: FrameEngine::new(formats),
             flat_tiles,
             model_tiles,
@@ -649,6 +660,7 @@ impl MapEngine {
             tile_settings: tiles.clone(),
             overview_settings: settings.overview,
             ground_relief_settings: settings.ground_relief.clone(),
+            label_base: settings.label_base,
             text_layout: text,
             screen_labels,
             surface_labels,
@@ -1369,6 +1381,7 @@ impl MapEngine {
         self.set_map_style(settings.style);
         self.set_scene_settings(settings.scene);
         self.set_label_settings(settings.labels);
+        self.label_base = settings.label_base;
         if let Some(labels) = &mut self.screen_labels {
             labels.set_base_settings(settings.label_base);
         }
@@ -1432,6 +1445,85 @@ impl MapEngine {
     /// Configures an in-memory PMTiles 3D model archive (for tests).
     pub fn set_model_archive_memory(&mut self, name: impl Into<String>, bytes: std::sync::Arc<[u8]>) {
         self.model_tiles.set_archive_memory(name, bytes);
+    }
+
+    /// Configures a dedicated distant-horizon landmark PMTiles archive URL (HTTP(S), `file://`, or local path).
+    /// Passing `None` clears the dedicated horizon store and falls back to the primary model archive.
+    pub fn set_landmark_archive(&mut self, url: Option<String>) {
+        self.model_tiles.set_landmark_archive(url);
+    }
+
+    /// Configures an in-memory distant-horizon landmark PMTiles archive (for tests).
+    pub fn set_landmark_archive_memory(&mut self, name: impl Into<String>, bytes: std::sync::Arc<[u8]>) {
+        self.model_tiles.set_landmark_archive_memory(name, bytes);
+    }
+
+    /// Hot-loads the instanced tree mesh (`tree_broadleaf.immtree`) asynchronously after
+    /// engine creation without blocking the first 2D frame.
+    pub fn set_tree_model(&mut self, bytes: &[u8]) -> bool {
+        let loaded = self.flat_tiles.set_tree_model(bytes);
+        if loaded {
+            self.tile_settings.tree_model = Some(std::sync::Arc::from(bytes));
+        }
+        loaded
+    }
+
+    /// Hot-loads baked label atlases (`atlas.webp`, `atlas_thin.webp`, `poi_sprites.webp`) and
+    /// glyph metric JSONs (`atlas.json`, `atlas_thin.json`) asynchronously after engine creation,
+    /// wiring `SurfaceLabelSubsystem` + `ScreenLabelSubsystem` and seamlessly re-parsing resident tiles.
+    pub fn set_label_assets(
+        &mut self,
+        bold_webp: &[u8],
+        thin_webp: &[u8],
+        poi_webp: &[u8],
+        bold_json: &str,
+        thin_json: &str,
+    ) -> Result<(), String> {
+        let layout = text_layout::from_json(bold_json, thin_json)
+            .map_err(|e| format!("invalid label atlas JSON: {e}"))?;
+        let images = LabelImages {
+            text_atlas: Some(std::sync::Arc::from(bold_webp)),
+            thin_text_atlas: Some(std::sync::Arc::from(thin_webp)),
+            poi_sprites: std::sync::Arc::from(poi_webp),
+        };
+        let atlases = LabelAtlases::with_baked_layout(&self.gpu.device, &self.gpu.queue, &images, &layout)?;
+        let sources = SharedLabelSources::default();
+        let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
+        self.flat_tiles.share_label_sources(sources.clone());
+        self.flat_tiles.share_building_rise(building_rise.clone());
+        let is_webgl2 = self.gpu.capabilities.is_webgl2;
+        let opacity = crate::tiles::loader::label_opacity(&self.style);
+        let surface_labels = SurfaceLabelSubsystem::new(
+            &self.gpu.device,
+            self.formats,
+            self.flat_tiles.frame_bindings(),
+            &atlases,
+            sources.clone(),
+            self.gpu.capabilities.clip_distances,
+            is_webgl2,
+        )
+        .map_err(|why| log::warn!("no names painted on the map: {why}"))
+        .ok()
+        .map(|mut labels| {
+            labels.set_label_opacity(opacity.clone());
+            labels
+        });
+        let mut screen_labels = ScreenLabelSubsystem::new(
+            &self.gpu.device,
+            self.formats,
+            atlases,
+            sources,
+            building_rise,
+            self.label_base,
+            is_webgl2,
+        );
+        screen_labels.set_label_opacity(opacity);
+        self.tile_settings.label_images = Some(images);
+        self.text_layout = Some(layout.clone());
+        self.surface_labels = surface_labels;
+        self.screen_labels = Some(screen_labels);
+        self.flat_tiles.set_text_layout(layout);
+        Ok(())
     }
 
     /// Forces native ASTC upload (`true`) or CPU RGBA8 fallback decode (`false`) for subsequent model-tile archives.
@@ -1528,6 +1620,7 @@ impl MapEngine {
         self.set_map_style(settings.style.clone());
         self.set_scene_settings(settings.scene.clone());
         self.set_label_settings(settings.labels.clone());
+        self.label_base = settings.label_base;
         if let Some(labels) = &mut self.screen_labels {
             labels.set_base_settings(settings.label_base);
         }

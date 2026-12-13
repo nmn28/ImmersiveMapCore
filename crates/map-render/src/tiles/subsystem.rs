@@ -960,6 +960,35 @@ impl FlatTilesSubsystem {
         self.set_parse_settings(settings);
     }
 
+    /// Hot-loads the instanced tree mesh (`tree_broadleaf.immtree`) asynchronously after
+    /// `MapEngine::new` without blocking the first 2D frame. Re-parses resident tiles with
+    /// trees if trees are enabled in settings.
+    pub fn set_tree_model(&mut self, bytes: &[u8]) -> bool {
+        match TreeModelMesh::new(&self.device, bytes, self.is_webgl2) {
+            Ok(mesh) => {
+                self.tree_model = Some(mesh);
+                self.set_trees(self.tree_settings);
+                true
+            }
+            Err(why) => {
+                log::warn!("no trees: the tree model is malformed: {why}");
+                false
+            }
+        }
+    }
+
+    /// Hot-loads a `TextLayout` into the tile loader and marks resident tiles stale so they
+    /// seamlessly re-parse with labels while keeping existing tiles on screen.
+    pub fn set_text_layout(&mut self, layout: std::sync::Arc<text_layout::TextLayout>) {
+        self.loader.set_text_layout(layout);
+        for resident in self.resident.values_mut() {
+            if resident.gpu.is_some() {
+                resident.stale = true;
+            }
+        }
+        self.retry.reset();
+    }
+
     /// The sun the trees are lit by.
     pub fn set_light(&mut self, light: SceneLightSettings) {
         self.light = light;

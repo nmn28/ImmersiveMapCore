@@ -97,6 +97,7 @@ pub struct ModelTileSubsystem {
     draw_records: Vec<u8>,
     draw_items: Vec<ModelTileDrawItem>,
     store: Option<ModelTileStore>,
+    horizon_store: Option<ModelTileStore>,
     settings: ModelArchiveSettings,
     night_factor: f32,
     cache_dir: Option<PathBuf>,
@@ -137,6 +138,7 @@ impl ModelTileSubsystem {
             draw_records: Vec::new(),
             draw_items: Vec::new(),
             store: None,
+            horizon_store: None,
             settings: ModelArchiveSettings::default(),
             night_factor: 0.0,
             cache_dir,
@@ -175,6 +177,43 @@ impl ModelTileSubsystem {
         self.replaced_buildings.lock().expect("not poisoned").clear_model_archive();
         self.store = location.map(|loc| {
             let source = ModelTileSource::new(&loc, self.cache_dir.as_deref(), self.settings.disk_cache_bytes);
+            ModelTileStore::new(
+                self.device.clone(),
+                self.queue.clone(),
+                self.pipelines.texture_layout.clone(),
+                self.pipelines.sampler.clone(),
+                source,
+                self.use_astc,
+                self.settings.memory_budget_bytes,
+            )
+        });
+    }
+
+    /// Opens a dedicated distant-horizon landmark PMTiles archive by HTTP(S) URL, `file://` URL,
+    /// or local path, or clears it when `None` (falling back to the primary archive for horizon tiles).
+    pub fn set_landmark_archive(&mut self, url: Option<String>) {
+        let location = url.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| ModelArchiveLocation::from_url_or_path(trimmed.to_owned()))
+        });
+        self.set_landmark_archive_location(location);
+    }
+
+    /// Opens a dedicated distant-horizon landmark PMTiles archive from in-memory bytes (for tests).
+    pub fn set_landmark_archive_memory(&mut self, name: impl Into<String>, bytes: Arc<[u8]>) {
+        self.set_landmark_archive_location(Some(ModelArchiveLocation::Memory { name: name.into(), bytes }));
+    }
+
+    pub fn set_landmark_archive_location(&mut self, location: Option<ModelArchiveLocation>) {
+        self.draw_items.clear();
+        self.draw_records.clear();
+        self.horizon_store = location.map(|loc| {
+            let source = ModelTileSource::new_with_cache_subdir(
+                &loc,
+                self.cache_dir.as_deref(),
+                "immersivemap-landmark-tiles",
+                self.settings.disk_cache_bytes,
+            );
             ModelTileStore::new(
                 self.device.clone(),
                 self.queue.clone(),
@@ -229,6 +268,7 @@ impl ModelTileSubsystem {
 
     pub fn is_loading(&self) -> bool {
         self.store.as_ref().is_some_and(ModelTileStore::is_busy)
+            || self.horizon_store.as_ref().is_some_and(ModelTileStore::is_busy)
     }
 
     pub fn is_rising(&self) -> bool {
@@ -236,11 +276,18 @@ impl ModelTileSubsystem {
     }
 
     pub fn retry_after(&mut self) -> Option<Duration> {
-        self.store.as_mut().and_then(ModelTileStore::retry_after)
+        let a = self.store.as_mut().and_then(ModelTileStore::retry_after);
+        let b = self.horizon_store.as_mut().and_then(ModelTileStore::retry_after);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
     }
 
     pub fn network_returned(&mut self) -> bool {
-        self.store.as_mut().is_some_and(ModelTileStore::network_returned)
+        let near = self.store.as_mut().is_some_and(ModelTileStore::network_returned);
+        let horizon = self.horizon_store.as_mut().is_some_and(ModelTileStore::network_returned);
+        near || horizon
     }
 }
 
@@ -259,12 +306,17 @@ impl RenderSubsystem for ModelTileSubsystem {
         self.pending_tiles.clear();
         let mut replaced_by_zoom: HashMap<u32, HashSet<u64>> = HashMap::new();
 
-        let Some(store) = &mut self.store else {
+        if self.store.is_none() && self.horizon_store.is_none() {
             self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
             return;
-        };
+        }
 
-        store.poll_landed();
+        if let Some(store) = &mut self.store {
+            store.poll_landed();
+        }
+        if let Some(horizon_store) = &mut self.horizon_store {
+            horizon_store.poll_landed();
+        }
 
         let is_near_raised = context.view.presentation.surface_mode == SurfaceMode::Flat
             && context.planning_zoom >= self.settings.minimum_zoom;
@@ -275,16 +327,20 @@ impl RenderSubsystem for ModelTileSubsystem {
         self.detail = Some(detail);
 
         let near_wanted = if is_near_raised {
-            let visible_tiles: Vec<(i32, i32, i32, i32)> = context
-                .view
-                .content
-                .targets
-                .iter()
-                .map(|t| (t.tile.z, t.tile.x, t.tile.y, t.tile.wrap))
-                .collect();
-            match ModelTilePlanner::tile_zoom(detail, store.missing_zooms()) {
-                Some(zoom) => ModelTilePlanner::wanted_tiles(&visible_tiles, zoom, context.view.target_zoom),
-                None => Vec::new(),
+            if let Some(store) = &self.store {
+                let visible_tiles: Vec<(i32, i32, i32, i32)> = context
+                    .view
+                    .content
+                    .targets
+                    .iter()
+                    .map(|t| (t.tile.z, t.tile.x, t.tile.y, t.tile.wrap))
+                    .collect();
+                match ModelTilePlanner::tile_zoom(detail, store.missing_zooms()) {
+                    Some(zoom) => ModelTilePlanner::wanted_tiles(&visible_tiles, zoom, context.view.target_zoom),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
             }
         } else {
             Vec::new()
@@ -293,9 +349,13 @@ impl RenderSubsystem for ModelTileSubsystem {
         let flat = &context.view.presentation.flat;
         let frustum = &context.view.camera.frustum;
 
-        let horizon_wanted = if is_landmark_raised
-            && !store.missing_zooms().contains(&ModelTileDetail::Low.tile_zoom())
-        {
+        let horizon_missing_low = self
+            .horizon_store
+            .as_ref()
+            .or(self.store.as_ref())
+            .is_none_or(|s| s.missing_zooms().contains(&ModelTileDetail::Low.tile_zoom()));
+
+        let horizon_wanted = if is_landmark_raised && !horizon_missing_low {
             let camera_state = context.view.presentation.camera_state;
             let center_lat_rad = camera_state.latitude();
             let center_lat_deg = center_lat_rad.to_degrees();
@@ -326,69 +386,157 @@ impl RenderSubsystem for ModelTileSubsystem {
             Vec::new()
         };
 
-        let mut unique_tiles = Vec::with_capacity(near_wanted.len() + horizon_wanted.len());
-        let mut seen = HashSet::with_capacity(near_wanted.len() + horizon_wanted.len());
-        for w in near_wanted.iter().chain(horizon_wanted.iter()) {
-            if seen.insert(w.tile) {
-                unique_tiles.push(w.tile);
-            }
-        }
+        let mut drawn_entries: Vec<(WantedTile, bool, Arc<GpuModelTile>)> =
+            Vec::with_capacity(near_wanted.len() + horizon_wanted.len());
 
-        let (ready, pending) = store.meshes(&unique_tiles);
-        let mut meshes_by_tile: HashMap<ModelTileId, Arc<GpuModelTile>> = HashMap::with_capacity(ready.len());
-        for mesh in ready {
-            meshes_by_tile.insert(mesh.tile, mesh);
-        }
-        let ready_set: HashSet<ModelTileId> = meshes_by_tile.keys().copied().collect();
-        let pending_set: HashSet<ModelTileId> = pending.into_iter().collect();
-
-        let plan = ModelTilePlanner::plan(
-            &near_wanted,
-            |tile| {
-                if ready_set.contains(&tile) {
-                    ModelTileState::Ready
-                } else if pending_set.contains(&tile) {
-                    ModelTileState::Pending
-                } else {
-                    ModelTileState::Absent
+        if let Some(horizon_store) = &mut self.horizon_store {
+            // Dedicated horizon store: route near_wanted ONLY to self.store and
+            // horizon_wanted ONLY to self.horizon_store.
+            let mut near_meshes_by_tile: HashMap<ModelTileId, Arc<GpuModelTile>> = HashMap::new();
+            let near_drawn = if let Some(store) = &mut self.store {
+                let mut near_unique = Vec::with_capacity(near_wanted.len());
+                let mut seen = HashSet::with_capacity(near_wanted.len());
+                for w in &near_wanted {
+                    if seen.insert(w.tile) {
+                        near_unique.push(w.tile);
+                    }
                 }
-            },
-            |tile| {
-                let Some(mesh) = store.held_mesh(tile) else {
-                    return false;
-                };
-                meshes_by_tile.insert(tile, mesh);
-                true
-            },
-            &self.shown_tiles,
-        );
+                let (ready, pending) = store.meshes(&near_unique);
+                for mesh in ready {
+                    near_meshes_by_tile.insert(mesh.tile, mesh);
+                }
+                let ready_set: HashSet<ModelTileId> = near_meshes_by_tile.keys().copied().collect();
+                let pending_set: HashSet<ModelTileId> = pending.into_iter().collect();
+                let plan = ModelTilePlanner::plan(
+                    &near_wanted,
+                    |tile| {
+                        if ready_set.contains(&tile) {
+                            ModelTileState::Ready
+                        } else if pending_set.contains(&tile) {
+                            ModelTileState::Pending
+                        } else {
+                            ModelTileState::Absent
+                        }
+                    },
+                    |tile| {
+                        let Some(mesh) = store.held_mesh(tile) else {
+                            return false;
+                        };
+                        near_meshes_by_tile.insert(tile, mesh);
+                        true
+                    },
+                    &self.shown_tiles,
+                );
+                store.evict();
+                self.pending_tiles = plan.waiting;
+                let drawn = if is_near_raised { plan.drawn } else { Vec::new() };
+                self.shown_tiles = drawn.iter().copied().collect();
+                drawn
+            } else {
+                self.shown_tiles.clear();
+                Vec::new()
+            };
 
-        store.evict();
-
-        self.pending_tiles = plan.waiting;
-        let near_drawn = if is_near_raised { plan.drawn } else { Vec::new() };
-        self.shown_tiles = near_drawn.iter().copied().collect();
-
-        let mut drawn_entries: Vec<(WantedTile, bool)> =
-            Vec::with_capacity(near_drawn.len() + horizon_wanted.len());
-        for &tile in &near_drawn {
-            drawn_entries.push((tile, false));
-        }
-        for &tile in &horizon_wanted {
-            if near_drawn
-                .iter()
-                .any(|near| near.world_wrap == tile.world_wrap && near.tile.shares_ground(tile.tile))
-            {
-                continue;
+            let mut horizon_unique = Vec::with_capacity(horizon_wanted.len());
+            let mut seen_h = HashSet::with_capacity(horizon_wanted.len());
+            for w in &horizon_wanted {
+                if seen_h.insert(w.tile) {
+                    horizon_unique.push(w.tile);
+                }
             }
-            if ready_set.contains(&tile.tile) {
-                drawn_entries.push((tile, true));
-            } else if pending_set.contains(&tile.tile) {
-                self.pending_tiles.insert(tile.tile);
+            let (h_ready, h_pending) = horizon_store.meshes(&horizon_unique);
+            let mut horizon_meshes_by_tile: HashMap<ModelTileId, Arc<GpuModelTile>> =
+                HashMap::with_capacity(h_ready.len());
+            for mesh in h_ready {
+                horizon_meshes_by_tile.insert(mesh.tile, mesh);
+            }
+            let h_pending_set: HashSet<ModelTileId> = h_pending.into_iter().collect();
+            horizon_store.evict();
+
+            for &tile in &near_drawn {
+                if let Some(mesh) = near_meshes_by_tile.get(&tile.tile) {
+                    drawn_entries.push((tile, false, mesh.clone()));
+                }
+            }
+            for &tile in &horizon_wanted {
+                if near_drawn
+                    .iter()
+                    .any(|near| near.world_wrap == tile.world_wrap && near.tile.shares_ground(tile.tile))
+                {
+                    continue;
+                }
+                if let Some(mesh) = horizon_meshes_by_tile.get(&tile.tile) {
+                    drawn_entries.push((tile, true, mesh.clone()));
+                } else if h_pending_set.contains(&tile.tile) {
+                    self.pending_tiles.insert(tile.tile);
+                }
+            }
+        } else if let Some(store) = &mut self.store {
+            // Fallback when horizon_store is None: single primary store serves both near & horizon.
+            let mut unique_tiles = Vec::with_capacity(near_wanted.len() + horizon_wanted.len());
+            let mut seen = HashSet::with_capacity(near_wanted.len() + horizon_wanted.len());
+            for w in near_wanted.iter().chain(horizon_wanted.iter()) {
+                if seen.insert(w.tile) {
+                    unique_tiles.push(w.tile);
+                }
+            }
+
+            let (ready, pending) = store.meshes(&unique_tiles);
+            let mut meshes_by_tile: HashMap<ModelTileId, Arc<GpuModelTile>> = HashMap::with_capacity(ready.len());
+            for mesh in ready {
+                meshes_by_tile.insert(mesh.tile, mesh);
+            }
+            let ready_set: HashSet<ModelTileId> = meshes_by_tile.keys().copied().collect();
+            let pending_set: HashSet<ModelTileId> = pending.into_iter().collect();
+
+            let plan = ModelTilePlanner::plan(
+                &near_wanted,
+                |tile| {
+                    if ready_set.contains(&tile) {
+                        ModelTileState::Ready
+                    } else if pending_set.contains(&tile) {
+                        ModelTileState::Pending
+                    } else {
+                        ModelTileState::Absent
+                    }
+                },
+                |tile| {
+                    let Some(mesh) = store.held_mesh(tile) else {
+                        return false;
+                    };
+                    meshes_by_tile.insert(tile, mesh);
+                    true
+                },
+                &self.shown_tiles,
+            );
+
+            store.evict();
+
+            self.pending_tiles = plan.waiting;
+            let near_drawn = if is_near_raised { plan.drawn } else { Vec::new() };
+            self.shown_tiles = near_drawn.iter().copied().collect();
+
+            for &tile in &near_drawn {
+                if let Some(mesh) = meshes_by_tile.get(&tile.tile) {
+                    drawn_entries.push((tile, false, mesh.clone()));
+                }
+            }
+            for &tile in &horizon_wanted {
+                if near_drawn
+                    .iter()
+                    .any(|near| near.world_wrap == tile.world_wrap && near.tile.shares_ground(tile.tile))
+                {
+                    continue;
+                }
+                if let Some(mesh) = meshes_by_tile.get(&tile.tile) {
+                    drawn_entries.push((tile, true, mesh.clone()));
+                } else if pending_set.contains(&tile.tile) {
+                    self.pending_tiles.insert(tile.tile);
+                }
             }
         }
 
-        let all_drawn_tiles: Vec<WantedTile> = drawn_entries.iter().map(|&(t, _)| t).collect();
+        let all_drawn_tiles: Vec<WantedTile> = drawn_entries.iter().map(|(t, _, _)| *t).collect();
         self.rise.advance(&all_drawn_tiles, context.time_seconds, self.rise_seconds, |a, b| {
             a.world_wrap == b.world_wrap && a.tile.shares_ground(b.tile)
         });
@@ -404,10 +552,9 @@ impl RenderSubsystem for ModelTileSubsystem {
         let mut named_full_tiles = HashSet::new();
         let mut named_landmark_tiles = HashSet::new();
 
-        for &(drawn_tile, landmarks_only) in &drawn_entries {
-            let Some(mesh) = meshes_by_tile.get(&drawn_tile.tile) else {
-                continue;
-            };
+        for (drawn_tile, landmarks_only, mesh) in &drawn_entries {
+            let drawn_tile = *drawn_tile;
+            let landmarks_only = *landmarks_only;
             let has_regular = !landmarks_only && !mesh.regular_index_ranges.is_empty();
             let has_landmark = !mesh.landmark_index_ranges.is_empty();
             if !has_regular && !has_landmark {

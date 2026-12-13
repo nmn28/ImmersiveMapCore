@@ -65,12 +65,15 @@ export interface ImmersiveMapCameraPosition {
 
 export type ImmersiveMapCameraOption = Partial<MapView> | ImmersiveMapCameraPosition;
 
+const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+
 export function viewFromCameraPosition(position: ImmersiveMapCameraPosition): MapView {
   return {
     center: [position.longitudeDegrees, position.latitudeDegrees],
     zoom: position.zoom,
-    bearing: position.bearing,
-    pitch: position.pitch,
+    bearing: position.bearing * RAD_TO_DEG,
+    pitch: position.pitch * RAD_TO_DEG,
   };
 }
 
@@ -83,8 +86,8 @@ export function cameraPositionFromOption(
     longitudeDegrees: option.center?.[0] ?? current.longitudeDegrees,
     latitudeDegrees: option.center?.[1] ?? current.latitudeDegrees,
     zoom: option.zoom ?? current.zoom,
-    bearing: option.bearing ?? current.bearing,
-    pitch: option.pitch ?? current.pitch,
+    bearing: option.bearing !== undefined ? option.bearing * DEG_TO_RAD : current.bearing,
+    pitch: option.pitch !== undefined ? option.pitch * DEG_TO_RAD : current.pitch,
   };
 }
 

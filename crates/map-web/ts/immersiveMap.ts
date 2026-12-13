@@ -38,6 +38,77 @@ import {
 
 export type { ImmersiveMapBackend } from './types.js';
 
+const RAD_TO_DEG = 180 / Math.PI;
+
+interface LoadedLabelAssets {
+  readonly boldWebp: Uint8Array;
+  readonly thinWebp: Uint8Array;
+  readonly poiWebp: Uint8Array;
+  readonly boldJson: string;
+  readonly thinJson: string;
+}
+
+let treeModelAssetPromise: Promise<Uint8Array> | null = null;
+let labelAssetsPromise: Promise<LoadedLabelAssets> | null = null;
+
+async function fetchBytesAsset(url: URL): Promise<Uint8Array> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch map asset ${url.pathname} (${res.status})`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function fetchTextAsset(url: URL): Promise<string> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch map asset ${url.pathname} (${res.status})`);
+  }
+  return res.text();
+}
+
+function startTreeModelAssetFetch(): Promise<Uint8Array> {
+  if (!treeModelAssetPromise) {
+    // Literal URL required for Webpack 5 static asset emission.
+    const url = new URL('./assets/tree_broadleaf.immtree', import.meta.url);
+    treeModelAssetPromise = fetchBytesAsset(url).catch((err) => {
+      treeModelAssetPromise = null;
+      throw err;
+    });
+  }
+  return treeModelAssetPromise;
+}
+
+function startLabelAssetsFetch(): Promise<LoadedLabelAssets> {
+  if (!labelAssetsPromise) {
+    // Literal URLs required for Webpack 5 static asset emission.
+    const boldWebpUrl = new URL('./assets/atlas.webp', import.meta.url);
+    const thinWebpUrl = new URL('./assets/atlas_thin.webp', import.meta.url);
+    const poiWebpUrl = new URL('./assets/poi_sprites.webp', import.meta.url);
+    const boldJsonUrl = new URL('./assets/atlas.json', import.meta.url);
+    const thinJsonUrl = new URL('./assets/atlas_thin.json', import.meta.url);
+    labelAssetsPromise = Promise.all([
+      fetchBytesAsset(boldWebpUrl),
+      fetchBytesAsset(thinWebpUrl),
+      fetchBytesAsset(poiWebpUrl),
+      fetchTextAsset(boldJsonUrl),
+      fetchTextAsset(thinJsonUrl),
+    ])
+      .then(([boldWebp, thinWebp, poiWebp, boldJson, thinJson]) => ({
+        boldWebp,
+        thinWebp,
+        poiWebp,
+        boldJson,
+        thinJson,
+      }))
+      .catch((err) => {
+        labelAssetsPromise = null;
+        throw err;
+      });
+  }
+  return labelAssetsPromise;
+}
+
 /**
  * Parses the `?backend=webgl2|webgpu|auto` query parameter from `search`
  * (or `window.location.search` when omitted).
@@ -138,6 +209,11 @@ export class ImmersiveMap {
   private prevPinchCenterY = 0;
 
   static async create(options: ImmersiveMapOptions): Promise<ImmersiveMap> {
+    // Kick off parallel external asset fetches immediately alongside WASM instantiation
+    // without blocking engine creation or the first 2D frame.
+    const treeFetch = startTreeModelAssetFetch();
+    const labelsFetch = startLabelAssetsFetch();
+
     const wasm = await ensureWasmLoaded(options.wasmUrl);
     const settings = ImmersiveMapSettings.of(options.settings);
 
@@ -189,6 +265,23 @@ export class ImmersiveMap {
       cssH,
       dpr,
     );
+
+    // Hot-load external tree model and label atlases asynchronously as they arrive.
+    void treeFetch
+      .then((treeBytes) => {
+        instance.applyTreeModelAsset(treeBytes);
+      })
+      .catch((err) => {
+        console.warn('[map-web] external tree model load failed:', err);
+      });
+    void labelsFetch
+      .then((assets) => {
+        instance.applyLabelAssets(assets);
+      })
+      .catch((err) => {
+        console.warn('[map-web] external label assets load failed:', err);
+      });
+
     return instance;
   }
 
@@ -276,8 +369,8 @@ export class ImmersiveMap {
     return {
       center: [s[1], s[0]],
       zoom: s[2],
-      bearing: s[3],
-      pitch: s[4],
+      bearing: s[3] * RAD_TO_DEG,
+      pitch: s[4] * RAD_TO_DEG,
     };
   }
 
@@ -455,10 +548,14 @@ export class ImmersiveMap {
       engine.set_ground_relief(gr.isEnabled, gr.exaggeration);
     }
 
-    // 4. Model archive
+    // 4. Model archive & dedicated distant landmark horizon archive
     const ma = next.data.modelArchive.archiveURL;
     if (prev === null || ma !== prev.data.modelArchive.archiveURL) {
       engine.set_model_archive(ma ?? undefined);
+    }
+    const la = next.data.landmarkArchive.archiveURL;
+    if (prev === null || la !== prev.data.landmarkArchive.archiveURL) {
+      engine.set_landmark_archive(la ?? undefined);
     }
 
     // 5. Globe presentation
@@ -479,6 +576,32 @@ export class ImmersiveMap {
         prev.data.scene.extrusion.buildingsMinimumZoom
     ) {
       engine.set_buildings_minimum_zoom(next.data.scene.extrusion.buildingsMinimumZoom);
+    }
+  }
+
+  private applyTreeModelAsset(bytes: Uint8Array): void {
+    if (this.destroyed || !this.engine) return;
+    try {
+      this.engine.set_tree_model(bytes);
+      this.requestFrame();
+    } catch (err) {
+      console.warn('[map-web] set_tree_model failed:', err);
+    }
+  }
+
+  private applyLabelAssets(assets: LoadedLabelAssets): void {
+    if (this.destroyed || !this.engine) return;
+    try {
+      this.engine.set_label_assets(
+        assets.boldWebp,
+        assets.thinWebp,
+        assets.poiWebp,
+        assets.boldJson,
+        assets.thinJson,
+      );
+      this.requestFrame();
+    } catch (err) {
+      console.warn('[map-web] set_label_assets failed:', err);
     }
   }
 

@@ -3,23 +3,20 @@
 
 //! `wasm-bindgen` bindings for `MapEngine` with automatic WebGPU -> WebGL2 fallback.
 
-use std::sync::Arc;
-
 use js_sys::{Object, Reflect};
-use map_render::labels::atlases::LabelImages;
 use map_render::{MapEngine, MapSettings, TileSettings, route_activity_color};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 use web_time::Instant;
 
 use crate::wire::{
-    RequestedBackend, cluster_points_flat_vec, endure_style_bytes_for_name, parse_circles_2d_json,
-    parse_draped_routes_json, parse_endure_environment_json, parse_endure_style_preset,
-    parse_forced_backend, parse_instanced_batch_json, parse_mvt_route_overlay_json,
-    parse_overlay_volumes_json, parse_pins_2d_json, parse_polygons_2d_json,
-    parse_polylines_2d_json, parse_procedural_covered_tiles_json, parse_terrain_encoding,
-    parse_weather_state_json, resolve_style_bytes, serialize_mvt_route_hits,
-    serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
+    RequestedBackend, cluster_points_flat_vec, decode_png_rgba_exact, endure_style_bytes_for_name,
+    parse_circles_2d_json, parse_draped_routes_json, parse_endure_environment_json,
+    parse_endure_style_preset, parse_forced_backend, parse_instanced_batch_json,
+    parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
+    parse_polygons_2d_json, parse_polylines_2d_json, parse_procedural_covered_tiles_json,
+    parse_terrain_encoding, parse_weather_state_json, resolve_style_bytes,
+    serialize_mvt_route_hits, serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
 };
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -31,13 +28,10 @@ fn set_prop(obj: &Object, key: &str, value: JsValue) {
 }
 
 fn default_tile_settings() -> TileSettings {
+    // Externalized assets (label atlases, POI sprites, tree model) are fetched in parallel
+    // and hot-loaded asynchronously via `set_tree_model` / `set_label_assets` so `map_web_bg.wasm`
+    // stays lean and the first 2D frame renders with zero WebP decode stall.
     TileSettings::new(None)
-        .with_tree_model(Arc::from(map_assets::TREE_MODEL.bytes))
-        .with_labels(LabelImages {
-            text_atlas: Some(Arc::from(map_assets::TEXT_ATLAS.bytes)),
-            thin_text_atlas: Some(Arc::from(map_assets::THIN_TEXT_ATLAS.bytes)),
-            poi_sprites: Arc::from(map_assets::POI_SPRITES.bytes),
-        })
 }
 
 async fn try_create_webgpu(
@@ -328,6 +322,31 @@ impl MapWebEngine {
         }
     }
 
+    pub fn set_landmark_archive(&mut self, url: Option<String>) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_landmark_archive(url);
+        }
+    }
+
+    pub fn set_tree_model(&mut self, bytes: &[u8]) -> bool {
+        self.engine
+            .as_mut()
+            .is_some_and(|e| e.set_tree_model(bytes))
+    }
+
+    pub fn set_label_assets(
+        &mut self,
+        bold_webp: &[u8],
+        thin_webp: &[u8],
+        poi_webp: &[u8],
+        bold_json: &str,
+        thin_json: &str,
+    ) -> Result<(), JsValue> {
+        self.engine_mut()?
+            .set_label_assets(bold_webp, thin_webp, poi_webp, bold_json, thin_json)
+            .map_err(js_err)
+    }
+
     pub fn set_labels_enabled(&mut self, enabled: bool) {
         if let Some(engine) = self.engine.as_mut() {
             let mut labels = engine.label_settings();
@@ -614,6 +633,23 @@ impl MapWebEngine {
         if let Some(engine) = self.engine.as_mut() {
             engine.set_procedural_building_textures(pal_rgba, pal_w, pal_h, fac_rgba, fac_w, fac_h);
         }
+    }
+
+    /// Decodes raw PNG bytes in pure Rust with ZERO premultiplication or color-space
+    /// conversion and uploads the palette + facade atlas v2 textures directly to the GPU.
+    pub fn set_procedural_building_textures_png(
+        &mut self,
+        palette_png: &[u8],
+        facade_png: &[u8],
+    ) -> Result<(), JsValue> {
+        let (pal_rgba, pal_w, pal_h) = decode_png_rgba_exact(palette_png)
+            .map_err(|e| js_err(format!("palette PNG decode failed: {e}")))?;
+        let (fac_rgba, fac_w, fac_h) = decode_png_rgba_exact(facade_png)
+            .map_err(|e| js_err(format!("facade PNG decode failed: {e}")))?;
+        self.engine_mut()?.set_procedural_building_textures(
+            &pal_rgba, pal_w, pal_h, &fac_rgba, fac_w, fac_h,
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

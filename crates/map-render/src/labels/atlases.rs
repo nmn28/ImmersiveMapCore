@@ -107,6 +107,28 @@ impl LabelAtlases {
     /// (`system`) the text is drawn from their atlas, and the baked text
     /// atlases are neither decoded nor uploaded.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, images: &LabelImages, system: Option<&SystemGlyphAtlas>) -> Result<LabelAtlases, String> {
+        let bundled = system.is_none().then(text_layout::bundled);
+        Self::create_inner(device, queue, images, system, bundled.as_deref())
+    }
+
+    /// Decodes and uploads baked label atlases + POI sprites using an externally supplied
+    /// `TextLayout` (never referencing `text_layout::bundled()`).
+    pub fn with_baked_layout(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &LabelImages,
+        layout: &text_layout::TextLayout,
+    ) -> Result<LabelAtlases, String> {
+        Self::create_inner(device, queue, images, None, Some(layout))
+    }
+
+    fn create_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &LabelImages,
+        system: Option<&SystemGlyphAtlas>,
+        baked_layout: Option<&text_layout::TextLayout>,
+    ) -> Result<LabelAtlases, String> {
         let mut named = vec![("label POI sprites", &images.poi_sprites)];
         if system.is_none() {
             let text = images.text_atlas.as_ref().ok_or("the style file asks for the baked glyphs, and the host ships no text atlas")?;
@@ -154,7 +176,8 @@ impl LabelAtlases {
             None => {
                 let text = upload(named[1].0, decoded.pop().ok_or("the text atlas")??);
                 let thin_text = upload(named[2].0, decoded.pop().ok_or("the thin text atlas")??);
-                (text, thin_text, GlyphField::of(&text_layout::bundled(), 4))
+                let layout = baked_layout.ok_or("missing baked text layout")?;
+                (text, thin_text, GlyphField::of(layout, 4))
             }
         };
         Ok(LabelAtlases {

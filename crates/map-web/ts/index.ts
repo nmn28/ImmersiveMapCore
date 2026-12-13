@@ -55,9 +55,16 @@ export {
   endureStyleBytes,
   ensureWasmLoaded,
   getLoadedWasm,
+  getWasmLoadTimings,
+  preloadMapWasm,
   routeActivityColor,
 } from './wasmBridge.js';
-export type { WasmMapEngine, WasmMapWebModule, WasmRenderStats } from './wasmBridge.js';
+export type {
+  WasmLoadTimings,
+  WasmMapEngine,
+  WasmMapWebModule,
+  WasmRenderStats,
+} from './wasmBridge.js';
 
 export {
   ENDURE_CLUSTER_OUTPUT_STRIDE,

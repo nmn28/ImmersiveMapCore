@@ -62,13 +62,13 @@ export interface CameraFitBoundsOptions {
   readonly duration?: number;
 }
 
-/** Where the camera is: `[longitude, latitude]`, zoom, and radians of bearing and pitch. */
+/** Where the camera is: `[longitude, latitude]`, zoom, and degrees of bearing and pitch. */
 export interface MapView {
   readonly center: readonly [longitude: number, latitude: number];
   readonly zoom: number;
-  /** Radians from north, clockwise as the map turns. */
+  /** Degrees from north, clockwise as the map turns. */
   readonly bearing: number;
-  /** Radians from straight down. */
+  /** Degrees from straight down. */
   readonly pitch: number;
 }
 
@@ -328,7 +328,8 @@ export const ENDURE_MAX_MVT_LRU_TILES = 128;
 export type EndureTextureSource =
   | ImageBitmap
   | HTMLCanvasElement
-  | { readonly rgba: Uint8Array; readonly width: number; readonly height: number };
+  | { readonly rgba: Uint8Array; readonly width: number; readonly height: number }
+  | { readonly png: Uint8Array };
 
 export interface EndureAvatarCutout {
   readonly screenX: number;

@@ -9,14 +9,17 @@ description = "Unified WebAssembly (WebGPU with automatic WebGL2 fallback) bindi
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-map-assets = { path = "../map-assets" }
 map-frame = { path = "../map-frame" }
 map-render = { path = "../map-render" }
 map-style-file = { path = "../map-style-file" }
 mvt = { workspace = true }
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "30", features = ["webgpu", "webgl"] }

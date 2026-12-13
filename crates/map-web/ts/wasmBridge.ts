@@ -39,6 +39,15 @@ export interface WasmMapEngine {
   set_terrain_source(template: string, max_zoom: number, encoding: string): void;
   set_ground_relief(enabled: boolean, exaggeration: number): void;
   set_model_archive(url: string | undefined): void;
+  set_landmark_archive(url: string | undefined): void;
+  set_tree_model(bytes: Uint8Array): boolean;
+  set_label_assets(
+    bold_webp: Uint8Array,
+    thin_webp: Uint8Array,
+    poi_webp: Uint8Array,
+    bold_json: string,
+    thin_json: string,
+  ): void;
   set_labels_enabled(enabled: boolean): void;
   set_buildings_minimum_zoom(min_zoom: number): void;
   elevation(lng: number, lat: number): number | undefined;
@@ -123,6 +132,7 @@ export interface WasmMapEngine {
     fac_w: number,
     fac_h: number,
   ): void;
+  set_procedural_building_textures_png(palette_png: Uint8Array, facade_png: Uint8Array): void;
   upsert_procedural_building_tile(
     key: string,
     lat: number,
@@ -214,11 +224,118 @@ export interface WasmMapWebModule {
   route_activity_color_rgba(activity_type: string): Float32Array;
 }
 
+/** Exact fetch & compile timings for the `map-web` WebAssembly module. */
+export interface WasmLoadTimings {
+  readonly wasmFetchStartMs: number | null;
+  readonly wasmFetchedMs: number | null;
+  readonly wasmCompiledMs: number | null;
+  readonly wasPreloaded: boolean;
+}
+
 let loadedWasm: WasmMapWebModule | null = null;
 let loadPromise: Promise<WasmMapWebModule> | null = null;
+let compiledModulePromise: Promise<WebAssembly.Module> | null = null;
+let compiledModuleUrlKey: string | null = null;
+
+let wasmFetchStartMs: number | null = null;
+let wasmFetchedMs: number | null = null;
+let wasmCompiledMs: number | null = null;
+let wasPreloadedFlag = false;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function resolveWasmUrl(customWasmUrl?: string | URL): string | URL {
+  return customWasmUrl ?? new URL('./map_web_bg.wasm', import.meta.url);
+}
+
+function compileMapWasmInternal(
+  customWasmUrl: string | URL | undefined,
+  isPreloadCall: boolean,
+): Promise<WebAssembly.Module> {
+  const url = resolveWasmUrl(customWasmUrl);
+  const urlKey = String(url);
+  if (compiledModulePromise && compiledModuleUrlKey === urlKey) {
+    return compiledModulePromise;
+  }
+  if (isPreloadCall) {
+    wasPreloadedFlag = true;
+  }
+  compiledModuleUrlKey = urlKey;
+  wasmFetchStartMs = nowMs();
+  wasmFetchedMs = null;
+  wasmCompiledMs = null;
+
+  const promise = (async (): Promise<WebAssembly.Module> => {
+    const fetchResponse = async (): Promise<Response> => {
+      const res = await fetch(url);
+      wasmFetchedMs = nowMs();
+      if (!res.ok) {
+        throw new Error(`Failed to fetch map-web WASM (${res.status}): ${urlKey}`);
+      }
+      return res;
+    };
+
+    let compiled: WebAssembly.Module;
+    if (typeof WebAssembly.compileStreaming === 'function') {
+      try {
+        compiled = await WebAssembly.compileStreaming(fetchResponse());
+      } catch {
+        // Fallback when server lacks `application/wasm` MIME type or streaming is unsupported.
+        const res = await fetch(url);
+        wasmFetchedMs = nowMs();
+        if (!res.ok) {
+          throw new Error(`Failed to fetch map-web WASM (${res.status}): ${urlKey}`);
+        }
+        const buf = await res.arrayBuffer();
+        compiled = await WebAssembly.compile(buf);
+      }
+    } else {
+      const res = await fetchResponse();
+      const buf = await res.arrayBuffer();
+      compiled = await WebAssembly.compile(buf);
+    }
+
+    wasmCompiledMs = nowMs();
+    return compiled;
+  })().catch((err) => {
+    if (compiledModulePromise === promise) {
+      compiledModulePromise = null;
+      compiledModuleUrlKey = null;
+    }
+    throw err;
+  });
+
+  compiledModulePromise = promise;
+  return promise;
+}
 
 /**
- * Loads and initializes the `map-web` WebAssembly module once.
+ * Starts streaming fetch + compilation of `map_web_bg.wasm` early via
+ * `WebAssembly.compileStreaming` (deduplicated singleton). Subsequent calls to
+ * `ImmersiveMap.create()` / `ensureWasmLoaded()` reuse the already-compiled
+ * (or in-flight) `WebAssembly.Module` without re-fetching or re-compiling.
+ */
+export function preloadMapWasm(customWasmUrl?: string | URL): Promise<WebAssembly.Module> {
+  return compileMapWasmInternal(customWasmUrl, true);
+}
+
+/** Returns exact WASM fetch/compile timestamps and whether `preloadMapWasm` ran first. */
+export function getWasmLoadTimings(): WasmLoadTimings {
+  return {
+    wasmFetchStartMs,
+    wasmFetchedMs,
+    wasmCompiledMs,
+    wasPreloaded: wasPreloadedFlag,
+  };
+}
+
+/**
+ * Loads and initializes the `map-web` WebAssembly module once, reusing any
+ * preloaded `WebAssembly.Module` from `preloadMapWasm()`.
  * Uses `new URL('./map_web_bg.wasm', import.meta.url)` so Webpack 5, Turbopack,
  * Vite, and native ESM browsers all resolve the adjacent `.wasm` asset cleanly.
  */
@@ -226,10 +343,12 @@ export async function ensureWasmLoaded(customWasmUrl?: string | URL): Promise<Wa
   if (loadedWasm) return loadedWasm;
   if (!loadPromise) {
     loadPromise = (async () => {
-      // @ts-ignore: ./map_web.js is copied alongside the compiled dist output by build.sh
-      const mod = (await import('./map_web.js')) as unknown as WasmMapWebModule;
-      const wasmUrl = customWasmUrl ?? new URL('./map_web_bg.wasm', import.meta.url);
-      await mod.default({ module_or_path: wasmUrl });
+      const [mod, compiledModule] = await Promise.all([
+        // @ts-ignore: ./map_web.js is copied alongside the compiled dist output by build.sh
+        import('./map_web.js') as unknown as Promise<WasmMapWebModule>,
+        compileMapWasmInternal(customWasmUrl, false),
+      ]);
+      await mod.default({ module_or_path: compiledModule });
       loadedWasm = mod;
       return mod;
     })().catch((err) => {

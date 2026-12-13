@@ -61,6 +61,9 @@ interface ExtractedRgba {
 }
 
 function textureSourceToRgba(source: EndureTextureSource): ExtractedRgba | null {
+  if ('png' in source) {
+    return null;
+  }
   if ('rgba' in source) {
     return { rgba: source.rgba, width: source.width, height: source.height };
   }
@@ -975,6 +978,10 @@ export class ImmersiveMapEndureController {
   private readonly buildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
   private readonly waterBodyTypesByTile = new Map<string, readonly string[]>();
   private readonly instancedBatchMeta = new Map<string, StoredBatchMeta>();
+  private pendingBuildingTextures: {
+    readonly palette: EndureTextureSource;
+    readonly facadeAtlas: EndureTextureSource;
+  } | null = null;
 
   /** Active GPU backend (`"webgpu"` or `"webgl2"`). */
   get backendName(): string {
@@ -996,6 +1003,11 @@ export class ImmersiveMapEndureController {
     this.getDpr = getDpr;
     this.requestFrameFn = requestFrame;
     this.onStylePresetFn = onStylePreset;
+    if (engine && this.pendingBuildingTextures) {
+      const pending = this.pendingBuildingTextures;
+      this.pendingBuildingTextures = null;
+      this.setProceduralBuildingTextures(pending.palette, pending.facadeAtlas);
+    }
   }
 
   /** @internal */
@@ -1063,20 +1075,35 @@ export class ImmersiveMapEndureController {
   setProceduralBuildingTextures(
     palette: EndureTextureSource,
     facadeAtlas: EndureTextureSource,
-  ): void {
-    if (!this.engine) return;
-    const pal = textureSourceToRgba(palette);
-    const fac = textureSourceToRgba(facadeAtlas);
-    if (!pal || !fac) return;
-    this.engine.set_procedural_building_textures(
-      pal.rgba,
-      pal.width,
-      pal.height,
-      fac.rgba,
-      fac.width,
-      fac.height,
-    );
-    this.requestFrameFn?.();
+  ): boolean {
+    if (!this.engine) {
+      this.pendingBuildingTextures = { palette, facadeAtlas };
+      return false;
+    }
+    this.pendingBuildingTextures = null;
+    try {
+      if ('png' in palette && 'png' in facadeAtlas) {
+        this.engine.set_procedural_building_textures_png(palette.png, facadeAtlas.png);
+        this.requestFrameFn?.();
+        return true;
+      }
+      const pal = textureSourceToRgba(palette);
+      const fac = textureSourceToRgba(facadeAtlas);
+      if (!pal || !fac) return false;
+      this.engine.set_procedural_building_textures(
+        pal.rgba,
+        pal.width,
+        pal.height,
+        fac.rgba,
+        fac.width,
+        fac.height,
+      );
+      this.requestFrameFn?.();
+      return true;
+    } catch (err) {
+      console.warn('[map-web] setProceduralBuildingTextures failed:', err);
+      return false;
+    }
   }
 
   upsertProceduralBuildingTile(tile: EndureProceduralBuildingTileInput): void {
@@ -1376,6 +1403,7 @@ export class ImmersiveMapEndureController {
     this.buildingSpansByTile.clear();
     this.waterBodyTypesByTile.clear();
     this.instancedBatchMeta.clear();
+    this.pendingBuildingTextures = null;
     this.engine = null;
     this.requestFrameFn = null;
   }

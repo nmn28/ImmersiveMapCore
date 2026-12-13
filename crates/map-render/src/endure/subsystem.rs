@@ -121,6 +121,157 @@ fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
     }
 }
 
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Generates a full straight-alpha mipmap chain in linear RGB + straight alpha so
+/// `alpha == 0` wall RGB is never premultiplied or darkened during downsampling.
+fn build_straight_alpha_srgb_mips(rgba: &[u8], width: u32, height: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let expected = (w0 as usize) * (h0 as usize) * 4;
+    let level0 = if rgba.len() >= expected {
+        rgba[..expected].to_vec()
+    } else {
+        vec![255u8; expected]
+    };
+    let mut levels = vec![(w0, h0, level0)];
+    let (mut cur_w, mut cur_h) = (w0, h0);
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let prev = &levels.last().expect("at least level 0").2;
+        let mut next = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+        for y in 0..next_h {
+            let sy0 = (y * 2).min(cur_h - 1);
+            let sy1 = (y * 2 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (x * 2 + 1).min(cur_w - 1);
+                let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+                let mut r_sum = 0.0f32;
+                let mut g_sum = 0.0f32;
+                let mut b_sum = 0.0f32;
+                let mut a_sum = 0.0f32;
+                for (sx, sy) in coords {
+                    let idx = ((sy * cur_w + sx) as usize) * 4;
+                    r_sum += srgb_u8_to_linear(prev[idx]);
+                    g_sum += srgb_u8_to_linear(prev[idx + 1]);
+                    b_sum += srgb_u8_to_linear(prev[idx + 2]);
+                    a_sum += f32::from(prev[idx + 3]);
+                }
+                let dst = ((y * next_w + x) as usize) * 4;
+                next[dst] = linear_to_srgb_u8(r_sum * 0.25);
+                next[dst + 1] = linear_to_srgb_u8(g_sum * 0.25);
+                next[dst + 2] = linear_to_srgb_u8(b_sum * 0.25);
+                next[dst + 3] = (a_sum * 0.25).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        levels.push((next_w, next_h, next));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    levels
+}
+
+fn create_srgb_texture_no_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, u64) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected = (w as usize) * (h as usize) * 4;
+    let fallback;
+    let data = if rgba.len() >= expected {
+        &rgba[..expected]
+    } else {
+        fallback = vec![255u8; expected];
+        &fallback
+    };
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        data,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view, expected as u64)
+}
+
+fn create_srgb_straight_alpha_mipmapped_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, u64) {
+    let mips = build_straight_alpha_srgb_mips(rgba, width, height);
+    let w0 = mips[0].0;
+    let h0 = mips[0].1;
+    let mip_level_count = mips.len() as u32;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w0, height: h0, depth_or_array_layers: 1 },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut total_bytes = 0u64;
+    for (level, (mw, mh, data)) in mips.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mw * 4),
+                rows_per_image: Some(*mh),
+            },
+            wgpu::Extent3d { width: *mw, height: *mh, depth_or_array_layers: 1 },
+        );
+        total_bytes += data.len() as u64;
+    }
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view, total_bytes)
+}
+
 fn create_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -252,6 +403,8 @@ pub struct EndureWorldSubsystem {
     env: EndureEnvironmentConfig,
     env_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    palette_sampler: wgpu::Sampler,
+    facade_sampler: wgpu::Sampler,
 
     // Procedural buildings
     building_camera_layout: wgpu::BindGroupLayout,
@@ -347,12 +500,30 @@ impl EndureWorldSubsystem {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let palette_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("endure palette nearest sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let facade_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("endure facade mipmap linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
 
         // ---- 1. Procedural Buildings ----
         let (palette_tex, palette_view, pal_bytes) =
-            create_rgba_texture(device, queue, "endure palette fallback", &[210, 210, 215, 255], 1, 1);
+            create_srgb_texture_no_mips(device, queue, "endure palette fallback", &[210, 210, 215, 255], 1, 1);
         let (facade_tex, facade_view, fac_bytes) =
-            create_rgba_texture(device, queue, "endure facade fallback", &[200, 200, 200, 0], 1, 1);
+            create_srgb_straight_alpha_mipmapped_texture(device, queue, "endure facade fallback", &[200, 200, 200, 0], 1, 1);
 
         let building_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("endure building camera"),
@@ -362,6 +533,7 @@ impl EndureWorldSubsystem {
                 tex2d_entry(2, S::FRAGMENT),
                 tex2d_entry(3, S::FRAGMENT),
                 sampler_entry(4, S::FRAGMENT),
+                sampler_entry(5, S::FRAGMENT),
             ],
         });
         let building_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -380,13 +552,13 @@ impl EndureWorldSubsystem {
         let building_camera_near_buffer = make_bcam_buf("endure building cam near");
         let building_camera_far_buffer = make_bcam_buf("endure building cam far");
         let building_camera_world_group = Self::make_building_camera_group(
-            device, &building_camera_layout, &building_camera_world_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+            device, &building_camera_layout, &building_camera_world_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
         );
         let building_camera_near_group = Self::make_building_camera_group(
-            device, &building_camera_layout, &building_camera_near_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+            device, &building_camera_layout, &building_camera_near_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
         );
         let building_camera_far_group = Self::make_building_camera_group(
-            device, &building_camera_layout, &building_camera_far_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+            device, &building_camera_layout, &building_camera_far_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
         );
 
         let building_src = map_shaders::module("endure/endure-buildings.wgsl")
@@ -429,7 +601,7 @@ impl EndureWorldSubsystem {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -514,7 +686,7 @@ impl EndureWorldSubsystem {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1031,6 +1203,8 @@ impl EndureWorldSubsystem {
             env,
             env_buffer,
             sampler,
+            palette_sampler,
+            facade_sampler,
             building_camera_layout,
             building_tile_layout,
             building_camera_world_buffer,
@@ -1094,6 +1268,7 @@ impl EndureWorldSubsystem {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_building_camera_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -1101,7 +1276,8 @@ impl EndureWorldSubsystem {
         env_buf: &wgpu::Buffer,
         palette_view: &wgpu::TextureView,
         facade_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
+        palette_sampler: &wgpu::Sampler,
+        facade_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("endure building camera"),
@@ -1111,7 +1287,8 @@ impl EndureWorldSubsystem {
                 wgpu::BindGroupEntry { binding: 1, resource: env_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(palette_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(facade_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(palette_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(facade_sampler) },
             ],
         })
     }
@@ -1130,7 +1307,8 @@ impl EndureWorldSubsystem {
         self.env.highlight_seed = seed;
     }
 
-    /// Uploads the procedural building palette texture and facade atlas v2 texture (RGBA8).
+    /// Uploads the procedural building palette texture (sRGB, Nearest + ClampToEdge) and
+    /// facade atlas v2 texture (sRGB, full CPU straight-alpha linear mipmap chain, Linear + MipmapLinear).
     pub fn set_procedural_building_textures(
         &mut self,
         palette_rgba: &[u8],
@@ -1141,9 +1319,9 @@ impl EndureWorldSubsystem {
         fac_h: u32,
     ) {
         let (pal_tex, pal_view, pal_bytes) =
-            create_rgba_texture(&self.device, &self.queue, "endure palette", palette_rgba, pal_w, pal_h);
+            create_srgb_texture_no_mips(&self.device, &self.queue, "endure palette", palette_rgba, pal_w, pal_h);
         let (fac_tex, fac_view, fac_bytes) =
-            create_rgba_texture(&self.device, &self.queue, "endure facade atlas v2", facade_rgba, fac_w, fac_h);
+            create_srgb_straight_alpha_mipmapped_texture(&self.device, &self.queue, "endure facade atlas v2", facade_rgba, fac_w, fac_h);
         self._palette_tex = pal_tex;
         self.palette_view = pal_view;
         self._facade_tex = fac_tex;
@@ -1151,15 +1329,15 @@ impl EndureWorldSubsystem {
         self.building_textures_bytes = pal_bytes + fac_bytes;
         self.building_camera_world_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
-            &self.palette_view, &self.facade_view, &self.sampler,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
         );
         self.building_camera_near_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_near_buffer, &self.env_buffer,
-            &self.palette_view, &self.facade_view, &self.sampler,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
         );
         self.building_camera_far_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_far_buffer, &self.env_buffer,
-            &self.palette_view, &self.facade_view, &self.sampler,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
         );
     }
 
@@ -2188,6 +2366,28 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn straight_alpha_srgb_mips_preserve_zero_alpha_wall_rgb() {
+        // 4x4 uniform warm plaster wall with alpha = 0 (wall texels in facade atlas v2).
+        let wall_texel = [214u8, 192, 168, 0];
+        let rgba: Vec<u8> = (0..16).flat_map(|_| wall_texel).collect();
+        let mips = build_straight_alpha_srgb_mips(&rgba, 4, 4);
+        assert_eq!(mips.len(), 3); // 4x4, 2x2, 1x1
+        assert_eq!((mips[1].0, mips[1].1), (2, 2));
+        assert_eq!((mips[2].0, mips[2].1), (1, 1));
+        for &(w, h, ref data) in &mips {
+            assert_eq!(data.len(), (w * h * 4) as usize);
+            for px in data.chunks_exact(4) {
+                assert_eq!(px, &wall_texel, "zero-alpha wall RGB must never darken in mips");
+            }
         }
     }
 }

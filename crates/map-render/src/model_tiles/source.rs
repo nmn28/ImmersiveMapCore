@@ -180,18 +180,14 @@ struct ModelTileDiskCache {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ModelTileDiskCache {
-    fn open(root: &Path, archive_identity: &str, byte_budget: u64) -> std::io::Result<Self> {
+    fn open(root: &Path, subdir: &str, archive_identity: &str, byte_budget: u64) -> std::io::Result<Self> {
         let mut hasher = DefaultHasher::new();
         archive_identity.hash(&mut hasher);
         let name = format!("{:016x}", hasher.finish());
-        let dir = root.join("immersivemap-model-tiles");
-        std::fs::create_dir_all(dir.join(&name))?;
-        for entry in std::fs::read_dir(&dir)?.flatten() {
-            if entry.file_name() != name.as_str() {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        let cache = Self { folder: dir.join(name) };
+        let dir = root.join(subdir);
+        let folder = dir.join(&name);
+        std::fs::create_dir_all(&folder)?;
+        let cache = Self { folder };
         cache.trim(byte_budget);
         Ok(cache)
     }
@@ -285,12 +281,21 @@ pub struct ModelTileSource {
 
 impl ModelTileSource {
     pub fn new(location: &ModelArchiveLocation, cache_dir: Option<&Path>, disk_cache_bytes: u64) -> Self {
+        Self::new_with_cache_subdir(location, cache_dir, "immersivemap-model-tiles", disk_cache_bytes)
+    }
+
+    pub fn new_with_cache_subdir(
+        location: &ModelArchiveLocation,
+        cache_dir: Option<&Path>,
+        cache_subdir: &str,
+        disk_cache_bytes: u64,
+    ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let archive = ModelTileArchive::from_location(location);
             let cache = if disk_cache_bytes > 0 {
                 cache_dir.and_then(|dir| {
-                    ModelTileDiskCache::open(dir, &archive.identity(), disk_cache_bytes)
+                    ModelTileDiskCache::open(dir, cache_subdir, &archive.identity(), disk_cache_bytes)
                         .map_err(|why| log::warn!("no model-tile disk cache in {}: {why}", dir.display()))
                         .ok()
                 })
@@ -301,7 +306,7 @@ impl ModelTileSource {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (cache_dir, disk_cache_bytes);
+            let _ = (cache_dir, cache_subdir, disk_cache_bytes);
             let wasm = match location {
                 ModelArchiveLocation::Url(url) => WasmModelSource::Remote {
                     url: url.clone(),
@@ -430,5 +435,30 @@ mod tests {
             other => panic!("expected Tile, got {other:?}"),
         }
         assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disk_cache_preserves_sibling_archives_and_isolates_landmark_subdir() {
+        let root = std::env::temp_dir().join(format!(
+            "immersive-model-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let tile = ModelTileId { z: 14, x: 100, y: 200 };
+        let c1 = ModelTileDiskCache::open(&root, "immersivemap-model-tiles", "archive-a", 1 << 20).unwrap();
+        c1.put(tile, b"payload-a");
+        let c2 = ModelTileDiskCache::open(&root, "immersivemap-model-tiles", "archive-b", 1 << 20).unwrap();
+        c2.put(tile, b"payload-b");
+        let c_lmk = ModelTileDiskCache::open(&root, "immersivemap-landmark-tiles", "landmark-a", 1 << 20).unwrap();
+        c_lmk.put(tile, b"payload-landmark");
+
+        // Opening sibling archive or landmark cache must NOT wipe previously cached archives!
+        assert_eq!(c1.get(tile).as_deref(), Some(b"payload-a".as_slice()));
+        assert_eq!(c2.get(tile).as_deref(), Some(b"payload-b".as_slice()));
+        assert_eq!(c_lmk.get(tile).as_deref(), Some(b"payload-landmark".as_slice()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

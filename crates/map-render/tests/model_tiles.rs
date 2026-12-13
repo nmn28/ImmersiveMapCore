@@ -659,3 +659,104 @@ fn offscreen_landmark_horizon_draws_below_z14_with_landmark_only_replaced_buildi
     assert!(replaced_z15.contains(&111_001), "regular building should be suppressed at z15");
     assert!(replaced_z15.contains(&222_002), "landmark building should be suppressed at z15");
 }
+
+#[test]
+fn offscreen_dedicated_horizon_store_routes_landmarks_independently() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    // Landmark-only archive at z14 (tx, ty) replacing 555_001.
+    let lmk_immt = build_mixed_model_tile(14, tx, ty, center_lat, center_lon, 444_001, 555_001);
+    let landmark_archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&lmk_immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("landmark archive")
+    .into();
+
+    // Primary archive with a DIFFERENT tile (tx+10, ty) so it does NOT contain (tx, ty).
+    let primary_immt = build_test_model_tile(14, tx + 10, ty, center_lat, center_lon, 777_001);
+    let primary_archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx + 10, y: ty, data: gzip_bytes(&primary_immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("primary archive")
+    .into();
+
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    let mut engine = match pollster::block_on(MapEngine::offscreen(256, 256, &tiles, &settings)) {
+        Ok(engine) => engine,
+        Err(EngineError::NoAdapter(why)) => {
+            eprintln!("no GPU adapter, skipping C6 horizon_store test: {why}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+
+    engine.set_frame_time(Some(0.0));
+    engine.set_model_tile_use_astc(false);
+
+    // 1. Dedicated horizon store works even with NO primary model archive!
+    engine.set_landmark_archive_memory("horizon-only", landmark_archive.clone());
+    engine.set_camera_position(center_lat, center_lon, 12.5, 0.0, 0.45).expect("camera z12.5");
+    wait_for_model_draw(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 1, "horizon_store alone should draw landmark at z12.5");
+    assert!(engine.model_archive_replaced_osm_ids().contains(&555_001));
+    assert!(!engine.model_archive_replaced_osm_ids().contains(&444_001));
+
+    // 2. With BOTH primary archive (lacking tx,ty) and horizon_store (having tx,ty),
+    // horizon_wanted routes ONLY to horizon_store and draws the landmark cleanly.
+    engine.set_model_archive_memory("primary-other", primary_archive);
+    engine.set_landmark_archive_memory("horizon-dedicated", landmark_archive);
+    wait_for_model_draw(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 1);
+    assert!(engine.model_archive_replaced_osm_ids().contains(&555_001));
+
+    // 3. Clearing horizon_store falls back to primary archive (which has no tile at tx,ty) -> 0 draws.
+    engine.set_landmark_archive(None);
+    validated_frame(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 0);
+}
+
+#[test]
+fn offscreen_engine_hot_loads_tree_model_and_label_assets() {
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    let mut engine = match pollster::block_on(MapEngine::offscreen(128, 128, &tiles, &settings)) {
+        Ok(engine) => engine,
+        Err(EngineError::NoAdapter(why)) => {
+            eprintln!("no GPU adapter, skipping C1 hot-load test: {why}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+
+    assert!(!engine.has_labels(), "engine starts with no labels before hot-load");
+    validated_frame(&mut engine);
+
+    assert!(engine.set_tree_model(map_assets::TREE_MODEL.bytes), "tree model hot-load succeeds");
+    let bold_json = std::str::from_utf8(map_assets::TEXT_ATLAS_METRICS.bytes).expect("utf8 bold json");
+    let thin_json = std::str::from_utf8(map_assets::THIN_TEXT_ATLAS_METRICS.bytes).expect("utf8 thin json");
+    engine
+        .set_label_assets(
+            map_assets::TEXT_ATLAS.bytes,
+            map_assets::THIN_TEXT_ATLAS.bytes,
+            map_assets::POI_SPRITES.bytes,
+            bold_json,
+            thin_json,
+        )
+        .expect("label assets hot-load succeeds");
+    assert!(engine.has_labels(), "engine has labels after hot-load");
+    validated_frame(&mut engine);
+}

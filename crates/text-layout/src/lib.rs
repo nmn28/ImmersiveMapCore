@@ -52,6 +52,44 @@ pub const PREPARED_TILE_TEXT_REVISION: u32 = 8;
 const BOLD_ATLAS_JSON: &str = include_str!("../../map-assets/labels/atlas.json");
 const THIN_ATLAS_JSON: &str = include_str!("../../map-assets/labels/atlas_thin.json");
 
+/// A minimal zero-data glyph source used before label atlases are loaded
+/// (avoids pulling bundled atlas JSON into binaries that load label assets externally).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmptyGlyphSource;
+
+impl GlyphSource for EmptyGlyphSource {
+    fn shape(&self, _text: &str, _weight: map_style::style::LabelFontWeight, _letter_spacing: f32, _glyphs: &mut Vec<ShapedGlyph>) {}
+
+    fn line_metrics(&self, _weight: map_style::style::LabelFontWeight) -> GlyphLineMetrics {
+        GlyphLineMetrics { em_size: 1.0, line_height: 1.2 }
+    }
+
+    fn atlas_geometry(&self, _weight: map_style::style::LabelFontWeight) -> GlyphAtlasGeometry {
+        GlyphAtlasGeometry { em_texels: 64.0, distance_range: 8.0 }
+    }
+
+    fn glyph_coverage(&self) -> map_style::adaptation::GlyphCoverage {
+        map_style::adaptation::GlyphCoverage::new([])
+    }
+
+    fn prepared_tile_identity(&self) -> String {
+        "empty".to_owned()
+    }
+}
+
+/// Builds a `TextLayout` from externally supplied bold & thin atlas JSON strings
+/// without embedding the bundled atlas JSONs in the binary.
+pub fn from_json(bold_json: &str, thin_json: &str) -> Result<Arc<TextLayout>, serde_json::Error> {
+    let source = BakedGlyphSource::from_json(bold_json, thin_json)?;
+    Ok(Arc::new(TextLayout::with_source(Arc::new(source))))
+}
+
+/// A lightweight empty `TextLayout` for parses with labels disabled.
+pub fn empty() -> Arc<TextLayout> {
+    static EMPTY: OnceLock<Arc<TextLayout>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(TextLayout::with_source(Arc::new(EmptyGlyphSource)))).clone()
+}
+
 /// The source of the package's baked atlases, read once per process.
 pub fn bundled_source() -> Arc<BakedGlyphSource> {
     static SOURCE: OnceLock<Arc<BakedGlyphSource>> = OnceLock::new();

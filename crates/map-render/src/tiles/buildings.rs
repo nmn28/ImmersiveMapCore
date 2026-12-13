@@ -295,7 +295,11 @@ pub struct BuildingPipelines {
     pub styles_layout: wgpu::BindGroupLayout,
     /// The relief's lifts (group 3): bound empty off the relief.
     pub lifts_layout: wgpu::BindGroupLayout,
+    /// Empty bind group for shadow-caster passes (avoids binding `shadowMap` for read while writing it).
+    pub empty_group: wgpu::BindGroup,
     pub building: wgpu::RenderPipeline,
+    /// Depth-only shadow caster pipeline (`tileExtrudedShadowVertex`).
+    pub building_shadow: wgpu::RenderPipeline,
 }
 
 pub const BUILDING_LIFT_UNIFORM_BYTES: u64 = 16;
@@ -371,7 +375,43 @@ impl BuildingPipelines {
             multiview_mask: None,
             cache: None,
         });
-        BuildingPipelines { standing_frame_layout, styles_layout, lifts_layout, building }
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile extruded shadow empty"),
+            entries: &[],
+        });
+        let empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile extruded shadow empty"),
+            layout: &empty_layout,
+            entries: &[],
+        });
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tile extruded shadow"),
+            bind_group_layouts: &[Some(&empty_layout), Some(draw_layout), Some(&empty_layout), Some(&lifts_layout)],
+            immediate_size: 0,
+        });
+        let building_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tile extruded shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("tileExtrudedShadowVertex"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: EXTRUDED_VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &EXTRUDED_VERTEX_ATTRIBUTES })],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        BuildingPipelines { standing_frame_layout, styles_layout, lifts_layout, empty_group, building, building_shadow }
     }
 }
 
@@ -508,11 +548,24 @@ impl HiddenBuildingIndexBuffers {
         {
             return;
         }
+        // Whole tile (or ancestor) covered by procedural buildings: suppress atomically.
+        if self.replaced.is_tile_procedurally_covered(tile.0, tile.1, tile.2) {
+            self.entries.insert(
+                tile,
+                HiddenEntry {
+                    generation: self.generation,
+                    runs: Some(Vec::new()),
+                    indices: CachedBuildingIndices::None,
+                },
+            );
+            return;
+        }
         let zoom = u32::try_from(tile.0).unwrap_or(0);
-        let runs = self
-            .replaced
-            .ids_for_map_tile_zoom(zoom)
-            .and_then(|ids| extruded.kept_index_runs(ids));
+        let runs = if self.replaced.has_id_filters_for_zoom(zoom) {
+            extruded.kept_index_runs_with(|fid| self.replaced.is_feature_hidden(zoom, fid))
+        } else {
+            None
+        };
 
         if let Some(entry) = self.entries.get_mut(&tile)
             && entry.runs == runs

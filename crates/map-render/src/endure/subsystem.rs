@@ -1,0 +1,2150 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+
+//! Native wgpu `EndureWorldSubsystem` implementing T1–T7 rendering inside
+//! `FrameEngine` (sharing the world depth buffer and 2-cascade CSM shadow passes):
+//! - Procedural buildings (`endure-buildings.wgsl`) + contact AO rings + shadow casters
+//! - Instanced T1 kit modules & T3 environment props (`endure-kits.wgsl`) + shadow casters
+//! - Ground water tiles (`endure-water.wgsl`)
+//! - Volumetric weather: 3600 GPU precip particles, cloud dome, lightning bolts (`endure-weather.wgsl`)
+//! - Terrain-draped 3D routes & extruded hazard/AQI volumes (`endure-overlays.wgsl`)
+//! - Exact screen-ray picking across props, buildings, water, and terrain heightfield
+
+use std::collections::{BTreeMap, HashMap};
+
+use map_camera::SurfaceMode;
+use map_geo::FlatRenderState;
+use map_geo::matrix::{self, Mat4};
+use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_meter};
+use wgpu::util::DeviceExt;
+
+use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
+use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::tiles::pipelines::stencil;
+
+use super::geometry::{
+    build_cloud_dome_mesh, build_draped_route_mesh, build_overlay_volume_mesh, compute_vertex_aabb,
+    flat_world_to_geo, geo_to_flat_world, instance_world_matrix, ray_aabb_intersect,
+    raycast_building_tile_local, tile_local_model_matrix, transform_dir, transform_point,
+    unproject_screen_ray,
+};
+use super::types::{
+    ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
+    ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES, ENDURE_KIT_VERTEX_FLOATS,
+    ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE,
+    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureOverlayVolume,
+    EndurePickKind, EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig,
+};
+
+const BUILDING_CAMERA_BYTES: u64 = 144;
+const TILE_UNIFORM_BYTES: u64 = 80;
+const KIT_CAMERA_BYTES: u64 = 144;
+const WATER_CAMERA_BYTES: u64 = 80;
+const WEATHER_CAMERA_BYTES: u64 = 128;
+const OVERLAY_CAMERA_BYTES: u64 = 96;
+
+const STANDARD_PROP_CULL_METRES: f64 = 600.0;
+const LANDMARK_PROP_CULL_METRES: f64 = 4500.0;
+
+const ALPHA_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+fn storage_ro_entry(binding: u32, visibility: wgpu::ShaderStages, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+fn tex2d_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn create_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, u64) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected = (w as usize) * (h as usize) * 4;
+    let fallback;
+    let data = if rgba.len() >= expected {
+        &rgba[..expected]
+    } else {
+        fallback = vec![255u8; expected];
+        &fallback
+    };
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        data,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view, expected as u64)
+}
+
+fn f32_slice_as_bytes(slice: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+struct ProceduralBuildingTile {
+    tile_lat: f64,
+    tile_lng: f64,
+    vertex_buffer: wgpu::Buffer,
+    opaque_index_buffer: Option<wgpu::Buffer>,
+    opaque_index_count: u32,
+    contact_index_buffer: Option<wgpu::Buffer>,
+    contact_index_count: u32,
+    tile_uniform_buffer: wgpu::Buffer,
+    tile_bind_group: wgpu::BindGroup,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
+    cpu_vertices: Vec<f32>,
+    cpu_opaque_indices: Vec<u32>,
+    byte_size: u64,
+    last_used: u64,
+}
+
+struct GroundWaterTile {
+    tile_lat: f64,
+    tile_lng: f64,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    tile_uniform_buffer: wgpu::Buffer,
+    tile_bind_group: wgpu::BindGroup,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
+    byte_size: u64,
+}
+
+struct RegisteredInstancedMesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    _texture: Option<wgpu::Texture>,
+    texture_group: wgpu::BindGroup,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
+    byte_size: u64,
+}
+
+struct InstancedBatch {
+    asset_id: String,
+    inputs: Vec<EndureInstanceInput>,
+    instance_buffer: wgpu::Buffer,
+    instance_group: wgpu::BindGroup,
+    active_count: u32,
+    has_wind: bool,
+    byte_size: u64,
+}
+
+struct DynamicMeshBuffer {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    byte_size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LastFrameCamera {
+    cpu_projection_view: Mat4,
+    flat: FlatRenderState,
+    relief: FrameRelief,
+    eye: [f64; 3],
+    world_units_per_meter: f64,
+}
+
+/// Unified native wgpu Endure world subsystem (T1–T7).
+pub struct EndureWorldSubsystem {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    env: EndureEnvironmentConfig,
+    env_buffer: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+
+    // Procedural buildings
+    building_camera_layout: wgpu::BindGroupLayout,
+    building_tile_layout: wgpu::BindGroupLayout,
+    building_camera_world_buffer: wgpu::Buffer,
+    building_camera_near_buffer: wgpu::Buffer,
+    building_camera_far_buffer: wgpu::Buffer,
+    building_camera_world_group: wgpu::BindGroup,
+    building_camera_near_group: wgpu::BindGroup,
+    building_camera_far_group: wgpu::BindGroup,
+    _palette_tex: wgpu::Texture,
+    palette_view: wgpu::TextureView,
+    _facade_tex: wgpu::Texture,
+    facade_view: wgpu::TextureView,
+    building_textures_bytes: u64,
+    building_opaque_pipeline: wgpu::RenderPipeline,
+    building_contact_pipeline: wgpu::RenderPipeline,
+    building_shadow_pipeline: wgpu::RenderPipeline,
+    building_tiles: BTreeMap<String, ProceduralBuildingTile>,
+    building_lru_clock: u64,
+
+    // Instanced kits & T3 environment props
+    kit_instances_layout: wgpu::BindGroupLayout,
+    kit_texture_layout: wgpu::BindGroupLayout,
+    kit_camera_world_buffer: wgpu::Buffer,
+    kit_camera_near_buffer: wgpu::Buffer,
+    kit_camera_far_buffer: wgpu::Buffer,
+    kit_camera_world_group: wgpu::BindGroup,
+    kit_camera_near_group: wgpu::BindGroup,
+    kit_camera_far_group: wgpu::BindGroup,
+    _white_tex: wgpu::Texture,
+    white_texture_group: wgpu::BindGroup,
+    kit_pipeline: wgpu::RenderPipeline,
+    kit_shadow_pipeline: wgpu::RenderPipeline,
+    instanced_meshes: HashMap<String, RegisteredInstancedMesh>,
+    instanced_batches: BTreeMap<String, InstancedBatch>,
+    instance_scratch: Vec<u8>,
+
+    // Ground water tiles
+    water_tile_layout: wgpu::BindGroupLayout,
+    water_camera_buffer: wgpu::Buffer,
+    water_camera_group: wgpu::BindGroup,
+    water_pipeline: wgpu::RenderPipeline,
+    water_tiles: BTreeMap<String, GroundWaterTile>,
+
+    // Volumetric weather (precip + clouds + lightning)
+    weather: EndureWeatherConfig,
+    weather_camera_buffer: wgpu::Buffer,
+    weather_camera_group: wgpu::BindGroup,
+    precip_pipeline: wgpu::RenderPipeline,
+    cloud_pipeline: wgpu::RenderPipeline,
+    lightning_pipeline: wgpu::RenderPipeline,
+    cloud_dome_vb: wgpu::Buffer,
+    cloud_dome_ib: wgpu::Buffer,
+    cloud_dome_index_count: u32,
+    lightning_vb: Option<wgpu::Buffer>,
+    lightning_vertex_count: u32,
+
+    // Terrain-draped routes & 3D overlay volumes
+    overlay_camera_buffer: wgpu::Buffer,
+    overlay_camera_group: wgpu::BindGroup,
+    route_pipeline: wgpu::RenderPipeline,
+    volume_pipeline: wgpu::RenderPipeline,
+    routes: Vec<EndureDrapedRoute>,
+    route_mesh: Option<DynamicMeshBuffer>,
+    volumes: Vec<EndureOverlayVolume>,
+    volume_mesh: Option<DynamicMeshBuffer>,
+    overlay_elev_provider: Option<Box<dyn Fn(f64, f64) -> Option<f32> + Send + Sync>>,
+
+    // Last frame camera state for raycast picking & dynamic overlay builds
+    last_camera: Option<LastFrameCamera>,
+    has_flat_frame: bool,
+}
+
+impl EndureWorldSubsystem {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats) -> Self {
+        use wgpu::ShaderStages as S;
+        let both = S::VERTEX | S::FRAGMENT;
+
+        let env = EndureEnvironmentConfig::default();
+        let env_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure env uniform"),
+            contents: &env.to_uniform_bytes(0.0, 1.0, 1.0),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("endure linear sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        // ---- 1. Procedural Buildings ----
+        let (palette_tex, palette_view, pal_bytes) =
+            create_rgba_texture(device, queue, "endure palette fallback", &[210, 210, 215, 255], 1, 1);
+        let (facade_tex, facade_view, fac_bytes) =
+            create_rgba_texture(device, queue, "endure facade fallback", &[200, 200, 200, 0], 1, 1);
+
+        let building_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure building camera"),
+            entries: &[
+                uniform_entry(0, both, BUILDING_CAMERA_BYTES),
+                uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+                tex2d_entry(2, S::FRAGMENT),
+                tex2d_entry(3, S::FRAGMENT),
+                sampler_entry(4, S::FRAGMENT),
+            ],
+        });
+        let building_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure building tile"),
+            entries: &[uniform_entry(0, S::VERTEX, TILE_UNIFORM_BYTES)],
+        });
+        let make_bcam_buf = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: BUILDING_CAMERA_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let building_camera_world_buffer = make_bcam_buf("endure building cam world");
+        let building_camera_near_buffer = make_bcam_buf("endure building cam near");
+        let building_camera_far_buffer = make_bcam_buf("endure building cam far");
+        let building_camera_world_group = Self::make_building_camera_group(
+            device, &building_camera_layout, &building_camera_world_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+        );
+        let building_camera_near_group = Self::make_building_camera_group(
+            device, &building_camera_layout, &building_camera_near_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+        );
+        let building_camera_far_group = Self::make_building_camera_group(
+            device, &building_camera_layout, &building_camera_far_buffer, &env_buffer, &palette_view, &facade_view, &sampler,
+        );
+
+        let building_src = map_shaders::module("endure/endure-buildings.wgsl")
+            .expect("map-shaders has endure/endure-buildings.wgsl");
+        let building_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure buildings"),
+            source: wgpu::ShaderSource::Wgsl(building_src.into()),
+        });
+        let building_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure buildings"),
+            bind_group_layouts: &[Some(&building_camera_layout), Some(&building_tile_layout)],
+            immediate_size: 0,
+        });
+        let building_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 32, shader_location: 3 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+        ];
+        let surface_stencil = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        let building_opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure buildings opaque"),
+            layout: Some(&building_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &building_mod,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &building_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState {
+                    front: surface_stencil,
+                    back: surface_stencil,
+                    read_mask: stencil::PRIORITY_MASK,
+                    write_mask: stencil::SURFACE_MASK_BIT,
+                },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &building_mod,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let building_contact_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure buildings contact"),
+            layout: Some(&building_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &building_mod,
+                entry_point: Some("vs_contact"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &building_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: -1, slope_scale: -1.0, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &building_mod,
+                entry_point: Some("fs_contact"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let building_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure buildings shadow"),
+            layout: Some(&building_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &building_mod,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &building_attrs[..1],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // ---- 2. Instanced Kits & Props ----
+        let kit_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure kit camera"),
+            entries: &[
+                uniform_entry(0, both, KIT_CAMERA_BYTES),
+                uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+            ],
+        });
+        let kit_instances_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure kit instances"),
+            entries: &[storage_ro_entry(0, S::VERTEX, ENDURE_INSTANCE_BYTES)],
+        });
+        let kit_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure kit texture"),
+            entries: &[tex2d_entry(0, S::FRAGMENT), sampler_entry(1, S::FRAGMENT)],
+        });
+        let make_kcam = |label: &str| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: KIT_CAMERA_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let grp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &kit_camera_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+                ],
+            });
+            (buf, grp)
+        };
+        let (kit_camera_world_buffer, kit_camera_world_group) = make_kcam("endure kit cam world");
+        let (kit_camera_near_buffer, kit_camera_near_group) = make_kcam("endure kit cam near");
+        let (kit_camera_far_buffer, kit_camera_far_group) = make_kcam("endure kit cam far");
+
+        let (white_tex, white_view, _) =
+            create_rgba_texture(device, queue, "endure white fallback", &[255, 255, 255, 255], 1, 1);
+        let white_texture_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure white texture"),
+            layout: &kit_texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&white_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+
+        let kit_src = map_shaders::module("endure/endure-kits.wgsl")
+            .expect("map-shaders has endure/endure-kits.wgsl");
+        let kit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure kits"),
+            source: wgpu::ShaderSource::Wgsl(kit_src.into()),
+        });
+        let kit_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure kits"),
+            bind_group_layouts: &[Some(&kit_camera_layout), Some(&kit_instances_layout), Some(&kit_texture_layout)],
+            immediate_size: 0,
+        });
+        let kit_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 32, shader_location: 3 },
+        ];
+        let kit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure kits"),
+            layout: Some(&kit_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &kit_mod,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_KIT_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &kit_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState {
+                    front: surface_stencil,
+                    back: surface_stencil,
+                    read_mask: stencil::PRIORITY_MASK,
+                    write_mask: stencil::SURFACE_MASK_BIT,
+                },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &kit_mod,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let kit_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure kits shadow"),
+            layout: Some(&kit_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &kit_mod,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_KIT_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &kit_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // ---- 3. Ground Water ----
+        let water_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure water camera"),
+            entries: &[
+                uniform_entry(0, both, WATER_CAMERA_BYTES),
+                uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+            ],
+        });
+        let water_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure water tile"),
+            entries: &[uniform_entry(0, S::VERTEX, TILE_UNIFORM_BYTES)],
+        });
+        let water_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure water camera"),
+            size: WATER_CAMERA_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let water_camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure water camera"),
+            layout: &water_camera_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: water_camera_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+            ],
+        });
+        let water_src = map_shaders::module("endure/endure-water.wgsl")
+            .expect("map-shaders has endure/endure-water.wgsl");
+        let water_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure water"),
+            source: wgpu::ShaderSource::Wgsl(water_src.into()),
+        });
+        let water_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure water"),
+            bind_group_layouts: &[Some(&water_camera_layout), Some(&water_tile_layout)],
+            immediate_size: 0,
+        });
+        let water_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 24, shader_location: 2 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 36, shader_location: 3 },
+        ];
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure water"),
+            layout: Some(&water_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &water_mod,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: ENDURE_WATER_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &water_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: -1, slope_scale: -1.0, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &water_mod,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // ---- 4. Volumetric Weather ----
+        let weather_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure weather camera"),
+            entries: &[
+                uniform_entry(0, both, WEATHER_CAMERA_BYTES),
+                uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+            ],
+        });
+        let weather_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure weather camera"),
+            size: WEATHER_CAMERA_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let weather_camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure weather camera"),
+            layout: &weather_camera_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: weather_camera_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+            ],
+        });
+        let weather_src = map_shaders::module("endure/endure-weather.wgsl")
+            .expect("map-shaders has endure/endure-weather.wgsl");
+        let weather_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure weather"),
+            source: wgpu::ShaderSource::Wgsl(weather_src.into()),
+        });
+        let weather_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure weather"),
+            bind_group_layouts: &[Some(&weather_camera_layout)],
+            immediate_size: 0,
+        });
+        let translucent_depth = wgpu::DepthStencilState {
+            format: formats.world_depth_stencil,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
+        let precip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure precip"),
+            layout: Some(&weather_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &weather_mod,
+                entry_point: Some("vs_precip"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: Some(translucent_depth.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &weather_mod,
+                entry_point: Some("fs_precip"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let cloud_attrs = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let cloud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure clouds"),
+            layout: Some(&weather_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &weather_mod,
+                entry_point: Some("vs_clouds"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &cloud_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(translucent_depth.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &weather_mod,
+                entry_point: Some("fs_clouds"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bolt_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 12, shader_location: 1 },
+        ];
+        let lightning_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure lightning"),
+            layout: Some(&weather_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &weather_mod,
+                entry_point: Some("vs_lightning"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &bolt_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
+            depth_stencil: Some(translucent_depth.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &weather_mod,
+                entry_point: Some("fs_lightning"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ADDITIVE_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let (dome_v, dome_i) = build_cloud_dome_mesh(12, 24);
+        let cloud_dome_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure cloud dome vb"),
+            contents: &f32_slice_as_bytes(&dome_v),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let cloud_dome_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure cloud dome ib"),
+            contents: &u32_slice_as_bytes(&dome_i),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // ---- 5. Overlays (Draped Routes + 3D Volumes) ----
+        let overlay_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure overlay camera"),
+            entries: &[
+                uniform_entry(0, both, OVERLAY_CAMERA_BYTES),
+                uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+            ],
+        });
+        let overlay_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure overlay camera"),
+            size: OVERLAY_CAMERA_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let overlay_camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure overlay camera"),
+            layout: &overlay_camera_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: overlay_camera_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+            ],
+        });
+        let overlay_src = map_shaders::module("endure/endure-overlays.wgsl")
+            .expect("map-shaders has endure/endure-overlays.wgsl");
+        let overlay_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure overlays"),
+            source: wgpu::ShaderSource::Wgsl(overlay_src.into()),
+        });
+        let overlay_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure overlays"),
+            bind_group_layouts: &[Some(&overlay_camera_layout)],
+            immediate_size: 0,
+        });
+        let route_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 20, shader_location: 2 },
+        ];
+        let route_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure draped routes"),
+            layout: Some(&overlay_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_mod,
+                entry_point: Some("vs_route"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 36,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &route_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(translucent_depth.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_mod,
+                entry_point: Some("fs_route"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let volume_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 24, shader_location: 2 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 40, shader_location: 3 },
+        ];
+        let volume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure overlay volumes"),
+            layout: Some(&overlay_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_mod,
+                entry_point: Some("vs_volume"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 44,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &volume_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(translucent_depth),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_mod,
+                entry_point: Some("fs_volume"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(ALPHA_BLEND),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            env,
+            env_buffer,
+            sampler,
+            building_camera_layout,
+            building_tile_layout,
+            building_camera_world_buffer,
+            building_camera_near_buffer,
+            building_camera_far_buffer,
+            building_camera_world_group,
+            building_camera_near_group,
+            building_camera_far_group,
+            _palette_tex: palette_tex,
+            palette_view,
+            _facade_tex: facade_tex,
+            facade_view,
+            building_textures_bytes: pal_bytes + fac_bytes,
+            building_opaque_pipeline,
+            building_contact_pipeline,
+            building_shadow_pipeline,
+            building_tiles: BTreeMap::new(),
+            building_lru_clock: 0,
+            kit_instances_layout,
+            kit_texture_layout,
+            kit_camera_world_buffer,
+            kit_camera_near_buffer,
+            kit_camera_far_buffer,
+            kit_camera_world_group,
+            kit_camera_near_group,
+            kit_camera_far_group,
+            _white_tex: white_tex,
+            white_texture_group,
+            kit_pipeline,
+            kit_shadow_pipeline,
+            instanced_meshes: HashMap::new(),
+            instanced_batches: BTreeMap::new(),
+            instance_scratch: Vec::new(),
+            water_tile_layout,
+            water_camera_buffer,
+            water_camera_group,
+            water_pipeline,
+            water_tiles: BTreeMap::new(),
+            weather: EndureWeatherConfig::default(),
+            weather_camera_buffer,
+            weather_camera_group,
+            precip_pipeline,
+            cloud_pipeline,
+            lightning_pipeline,
+            cloud_dome_vb,
+            cloud_dome_ib,
+            cloud_dome_index_count: dome_i.len() as u32,
+            lightning_vb: None,
+            lightning_vertex_count: 0,
+            overlay_camera_buffer,
+            overlay_camera_group,
+            route_pipeline,
+            volume_pipeline,
+            routes: Vec::new(),
+            route_mesh: None,
+            volumes: Vec::new(),
+            volume_mesh: None,
+            overlay_elev_provider: None,
+            last_camera: None,
+            has_flat_frame: false,
+        }
+    }
+
+    fn make_building_camera_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        cam_buf: &wgpu::Buffer,
+        env_buf: &wgpu::Buffer,
+        palette_view: &wgpu::TextureView,
+        facade_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure building camera"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: env_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(palette_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(facade_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+
+    /// Updates the Endure environment configuration (lighting, fog, snow/wetness, water, FX).
+    pub fn set_environment(&mut self, env: EndureEnvironmentConfig) {
+        self.env = env;
+    }
+
+    pub fn environment(&self) -> &EndureEnvironmentConfig {
+        &self.env
+    }
+
+    /// Updates only the highlighted procedural building seed (`0.0` clears highlight).
+    pub fn set_highlighted_building_seed(&mut self, seed: f32) {
+        self.env.highlight_seed = seed;
+    }
+
+    /// Uploads the procedural building palette texture and facade atlas v2 texture (RGBA8).
+    pub fn set_procedural_building_textures(
+        &mut self,
+        palette_rgba: &[u8],
+        pal_w: u32,
+        pal_h: u32,
+        facade_rgba: &[u8],
+        fac_w: u32,
+        fac_h: u32,
+    ) {
+        let (pal_tex, pal_view, pal_bytes) =
+            create_rgba_texture(&self.device, &self.queue, "endure palette", palette_rgba, pal_w, pal_h);
+        let (fac_tex, fac_view, fac_bytes) =
+            create_rgba_texture(&self.device, &self.queue, "endure facade atlas v2", facade_rgba, fac_w, fac_h);
+        self._palette_tex = pal_tex;
+        self.palette_view = pal_view;
+        self._facade_tex = fac_tex;
+        self.facade_view = fac_view;
+        self.building_textures_bytes = pal_bytes + fac_bytes;
+        self.building_camera_world_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.sampler,
+        );
+        self.building_camera_near_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_near_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.sampler,
+        );
+        self.building_camera_far_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_far_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.sampler,
+        );
+    }
+
+    /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        byte_budget_bytes: usize,
+    ) {
+        self.building_lru_clock += 1;
+        if vertices.len() < ENDURE_BUILDING_VERTEX_FLOATS || (opaque_indices.is_empty() && contact_indices.is_empty()) {
+            self.building_tiles.remove(&key);
+            return;
+        }
+        let v_bytes = f32_slice_as_bytes(vertices);
+        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure building tile vb"),
+            contents: &v_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let opaque_index_buffer = (!opaque_indices.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure building tile opaque ib"),
+                contents: &u32_slice_as_bytes(opaque_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            })
+        });
+        let contact_index_buffer = (!contact_indices.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure building tile contact ib"),
+                contents: &u32_slice_as_bytes(contact_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            })
+        });
+        let tile_uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure building tile uniform"),
+            size: TILE_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure building tile"),
+            layout: &self.building_tile_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: tile_uniform_buffer.as_entire_binding() }],
+        });
+        let byte_size = v_bytes.len() as u64
+            + (opaque_indices.len() * 4) as u64
+            + (contact_indices.len() * 4) as u64
+            + TILE_UNIFORM_BYTES;
+        let local_aabb = compute_vertex_aabb(vertices, ENDURE_BUILDING_VERTEX_FLOATS);
+        self.building_tiles.insert(
+            key.clone(),
+            ProceduralBuildingTile {
+                tile_lat,
+                tile_lng,
+                vertex_buffer,
+                opaque_index_buffer,
+                opaque_index_count: opaque_indices.len() as u32,
+                contact_index_buffer,
+                contact_index_count: contact_indices.len() as u32,
+                tile_uniform_buffer,
+                tile_bind_group,
+                local_aabb,
+                cpu_vertices: vertices.to_vec(),
+                cpu_opaque_indices: opaque_indices.to_vec(),
+                byte_size,
+                last_used: self.building_lru_clock,
+            },
+        );
+
+        if byte_budget_bytes > 0 {
+            let budget = byte_budget_bytes as u64;
+            let mut total: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
+            while total > budget && self.building_tiles.len() > 1 {
+                let oldest = self
+                    .building_tiles
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, t)| t.last_used)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest else { break };
+                if let Some(removed) = self.building_tiles.remove(&evict_key) {
+                    total = total.saturating_sub(removed.byte_size);
+                }
+            }
+        }
+    }
+
+    pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
+        self.building_tiles.remove(key).is_some()
+    }
+
+    /// Uploads or replaces a procedural ground water tile (`pos3 + normal3 + color3 + material_id1`).
+    pub fn upsert_ground_water_tile(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        indices: &[u32],
+    ) {
+        if vertices.len() < ENDURE_WATER_VERTEX_FLOATS || indices.is_empty() {
+            self.water_tiles.remove(&key);
+            return;
+        }
+        let v_bytes = f32_slice_as_bytes(vertices);
+        let i_bytes = u32_slice_as_bytes(indices);
+        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure water vb"),
+            contents: &v_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure water ib"),
+            contents: &i_bytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let tile_uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure water tile uniform"),
+            size: TILE_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure water tile"),
+            layout: &self.water_tile_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: tile_uniform_buffer.as_entire_binding() }],
+        });
+        let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + TILE_UNIFORM_BYTES;
+        let local_aabb = compute_vertex_aabb(vertices, ENDURE_WATER_VERTEX_FLOATS);
+        self.water_tiles.insert(
+            key,
+            GroundWaterTile {
+                tile_lat,
+                tile_lng,
+                vertex_buffer,
+                index_buffer,
+                index_count: indices.len() as u32,
+                tile_uniform_buffer,
+                tile_bind_group,
+                local_aabb,
+                byte_size,
+            },
+        );
+    }
+
+    pub fn remove_ground_water_tile(&mut self, key: &str) -> bool {
+        self.water_tiles.remove(key).is_some()
+    }
+
+    /// Registers an instanced mesh asset (`pos3 + normal3 + uv2 + wind_flex1`) for T1 kits & T3 props.
+    pub fn register_instanced_mesh(
+        &mut self,
+        asset_id: String,
+        vertices: &[f32],
+        indices: &[u32],
+        texture_rgba: Option<(&[u8], u32, u32)>,
+    ) {
+        if vertices.len() < ENDURE_KIT_VERTEX_FLOATS || indices.is_empty() {
+            self.instanced_meshes.remove(&asset_id);
+            return;
+        }
+        let v_bytes = f32_slice_as_bytes(vertices);
+        let i_bytes = u32_slice_as_bytes(indices);
+        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit mesh vb"),
+            contents: &v_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit mesh ib"),
+            contents: &i_bytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let (tex_opt, texture_group, tex_bytes) = match texture_rgba {
+            Some((rgba, w, h)) if w > 0 && h > 0 => {
+                let (tex, view, bytes) =
+                    create_rgba_texture(&self.device, &self.queue, "endure kit albedo", rgba, w, h);
+                let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("endure kit texture"),
+                    layout: &self.kit_texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    ],
+                });
+                (Some(tex), grp, bytes)
+            }
+            _ => (None, self.white_texture_group.clone(), 0),
+        };
+        let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + tex_bytes;
+        let local_aabb = compute_vertex_aabb(vertices, ENDURE_KIT_VERTEX_FLOATS);
+        self.instanced_meshes.insert(
+            asset_id,
+            RegisteredInstancedMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count: indices.len() as u32,
+                _texture: tex_opt,
+                texture_group,
+                local_aabb,
+                byte_size,
+            },
+        );
+    }
+
+    /// Sets or replaces an instanced placement batch for `asset_id`.
+    pub fn set_instanced_batch(
+        &mut self,
+        batch_key: String,
+        asset_id: String,
+        instances: Vec<EndureInstanceInput>,
+    ) {
+        if instances.is_empty() {
+            self.instanced_batches.remove(&batch_key);
+            return;
+        }
+        let has_wind = instances.iter().any(|i| (i.flags & ENDURE_FLAG_WIND_ENABLED) != 0);
+        let cap = instances.len().max(1) as u64;
+        let byte_size = cap * ENDURE_INSTANCE_BYTES;
+        let instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure kit instances"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instance_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure kit instances"),
+            layout: &self.kit_instances_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: instance_buffer.as_entire_binding() }],
+        });
+        self.instanced_batches.insert(
+            batch_key,
+            InstancedBatch {
+                asset_id,
+                inputs: instances,
+                instance_buffer,
+                instance_group,
+                active_count: 0,
+                has_wind,
+                byte_size,
+            },
+        );
+    }
+
+    pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        self.instanced_batches.remove(batch_key).is_some()
+    }
+
+    /// Updates volumetric precipitation, clouds, and lightning bolt state.
+    pub fn set_weather_state(&mut self, weather: EndureWeatherConfig) {
+        self.env.cloud_cover = weather.cloud_cover;
+        self.env.lightning_flash = weather.lightning_flash;
+        if weather.precip_species == EndurePrecipSpecies::Rain {
+            self.env.rain_intensity = weather.precip_intensity;
+        }
+        self.weather = weather;
+    }
+
+    /// Returns `true` when dynamic weather, water animation, or wind sway requires continuous frames.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.weather.is_animating()
+            || !self.water_tiles.is_empty()
+            || self.instanced_batches.values().any(|b| b.has_wind)
+            || !self.routes.is_empty()
+    }
+
+    /// Sets terrain-draped 3D route ribbons.
+    pub fn set_draped_routes(&mut self, routes: Vec<EndureDrapedRoute>) {
+        self.routes = routes;
+        if self.routes.is_empty() {
+            self.route_mesh = None;
+        }
+    }
+
+    /// Sets extruded 3D atmospheric/hazard overlay volumes.
+    pub fn set_overlay_volumes(&mut self, volumes: Vec<EndureOverlayVolume>) {
+        self.volumes = volumes;
+        if self.volumes.is_empty() {
+            self.volume_mesh = None;
+        }
+    }
+
+    /// Rebuilds terrain-draped route & volume meshes for the current frame using `elev_sampler`.
+    pub fn rebuild_overlays_with_elevation(
+        &mut self,
+        flat: &FlatRenderState,
+        relief: FrameRelief,
+        elev_sampler: &dyn Fn(f64, f64) -> Option<f32>,
+    ) {
+        // Routes
+        if self.routes.is_empty() {
+            self.route_mesh = None;
+        } else {
+            let mut all_v = Vec::new();
+            let mut all_i = Vec::new();
+            for route in &self.routes {
+                let (verts, idxs) = build_draped_route_mesh(route, flat, relief, elev_sampler);
+                if idxs.is_empty() {
+                    continue;
+                }
+                let base = (all_v.len() / 9) as u32;
+                all_v.extend_from_slice(&verts);
+                all_i.extend(idxs.into_iter().map(|idx| idx + base));
+            }
+            if all_i.is_empty() {
+                self.route_mesh = None;
+            } else {
+                let vb = f32_slice_as_bytes(&all_v);
+                let ib = u32_slice_as_bytes(&all_i);
+                let byte_size = (vb.len() + ib.len()) as u64;
+                self.route_mesh = Some(DynamicMeshBuffer {
+                    vertex_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure draped routes vb"),
+                        contents: &vb,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    index_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure draped routes ib"),
+                        contents: &ib,
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                    index_count: all_i.len() as u32,
+                    byte_size,
+                });
+            }
+        }
+
+        // Volumes
+        if self.volumes.is_empty() {
+            self.volume_mesh = None;
+        } else {
+            let mut all_v = Vec::new();
+            let mut all_i = Vec::new();
+            for vol in &self.volumes {
+                let (verts, idxs) = build_overlay_volume_mesh(vol, flat, relief, elev_sampler);
+                if idxs.is_empty() {
+                    continue;
+                }
+                let base = (all_v.len() / 11) as u32;
+                all_v.extend_from_slice(&verts);
+                all_i.extend(idxs.into_iter().map(|idx| idx + base));
+            }
+            if all_i.is_empty() {
+                self.volume_mesh = None;
+            } else {
+                let vb = f32_slice_as_bytes(&all_v);
+                let ib = u32_slice_as_bytes(&all_i);
+                let byte_size = (vb.len() + ib.len()) as u64;
+                self.volume_mesh = Some(DynamicMeshBuffer {
+                    vertex_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure overlay volumes vb"),
+                        contents: &vb,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    index_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure overlay volumes ib"),
+                        contents: &ib,
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                    index_count: all_i.len() as u32,
+                    byte_size,
+                });
+            }
+        }
+    }
+
+    /// Total resident GPU buffer & texture memory owned by the Endure world subsystem (bytes).
+    pub fn gpu_bytes(&self) -> u64 {
+        let buildings: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
+        let water: u64 = self.water_tiles.values().map(|t| t.byte_size).sum();
+        let meshes: u64 = self.instanced_meshes.values().map(|m| m.byte_size).sum();
+        let batches: u64 = self.instanced_batches.values().map(|b| b.byte_size).sum();
+        let routes = self.route_mesh.as_ref().map_or(0, |m| m.byte_size);
+        let volumes = self.volume_mesh.as_ref().map_or(0, |m| m.byte_size);
+        self.building_textures_bytes + buildings + water + meshes + batches + routes + volumes
+    }
+
+    /// Screen-ray pick across registered instanced props -> procedural buildings -> ground water -> terrain.
+    pub fn pick(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+        elev_sampler: impl Fn(f64, f64) -> Option<f32>,
+    ) -> Option<EndurePickResult> {
+        let cam = self.last_camera?;
+        let (ray_origin, ray_dir) =
+            unproject_screen_ray(screen_x, screen_y, viewport_w, viewport_h, &cam.cpu_projection_view, cam.eye)?;
+        let meters_per_unit = 1.0 / cam.world_units_per_meter.max(1e-12);
+
+        let mut best: Option<(f64, EndurePickResult)> = None;
+        let mut consider = |t_world: f64, res: EndurePickResult| {
+            if t_world > 0.0 && best.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
+                best = Some((t_world, res));
+            }
+        };
+
+        // 1. Registered instanced props (transformed AABB ray test).
+        for (batch_key, batch) in &self.instanced_batches {
+            let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
+            let Some((lmin, lmax)) = mesh.local_aabb else { continue };
+            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
+            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
+            for inst in &batch.inputs {
+                let (model, _, _) = instance_world_matrix(inst, &cam.flat, cam.relief);
+                let Some(inv_model) = matrix::inverted(&model) else { continue };
+                let local_orig = transform_point(&inv_model, ray_origin);
+                let local_dir = transform_dir(&inv_model, ray_dir);
+                if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+                    let hit_world = [
+                        ray_origin[0] + ray_dir[0] * t,
+                        ray_origin[1] + ray_dir[1] * t,
+                        ray_origin[2] + ray_dir[2] * t,
+                    ];
+                    let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                    consider(
+                        t,
+                        EndurePickResult {
+                            kind: EndurePickKind::InstancedProp,
+                            id: inst.pick_id,
+                            seed: 0.0,
+                            tile_key: batch_key.clone(),
+                            lng,
+                            lat,
+                            elev_m: inst.elev_m,
+                            distance_m: (t * meters_per_unit) as f32,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2. Procedural building tiles (AABB reject + exact triangle raycast).
+        for (tile_key, tile) in &self.building_tiles {
+            let Some((lmin, lmax)) = tile.local_aabb else { continue };
+            let (model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+            let Some(inv_model) = matrix::inverted(&model) else { continue };
+            let local_orig = transform_point(&inv_model, ray_origin);
+            let local_dir = transform_dir(&inv_model, ray_dir);
+            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
+            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
+            if ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max).is_none() {
+                continue;
+            }
+            if let Some((t, seed)) =
+                raycast_building_tile_local(local_orig, local_dir, &tile.cpu_vertices, &tile.cpu_opaque_indices)
+            {
+                let hit_world = [
+                    ray_origin[0] + ray_dir[0] * t,
+                    ray_origin[1] + ray_dir[1] * t,
+                    ray_origin[2] + ray_dir[2] * t,
+                ];
+                let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                let hit_local_z = local_orig[2] + local_dir[2] * t;
+                consider(
+                    t,
+                    EndurePickResult {
+                        kind: EndurePickKind::ProceduralBuilding,
+                        id: 0,
+                        seed,
+                        tile_key: tile_key.clone(),
+                        lng,
+                        lat,
+                        elev_m: hit_local_z as f32,
+                        distance_m: (t * meters_per_unit) as f32,
+                    },
+                );
+            }
+        }
+
+        // 3. Ground water tiles (local AABB test).
+        for (tile_key, tile) in &self.water_tiles {
+            let Some((lmin, lmax)) = tile.local_aabb else { continue };
+            let (model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+            let Some(inv_model) = matrix::inverted(&model) else { continue };
+            let local_orig = transform_point(&inv_model, ray_origin);
+            let local_dir = transform_dir(&inv_model, ray_dir);
+            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2]) - 0.5];
+            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2]) + 0.5];
+            if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+                let hit_world = [
+                    ray_origin[0] + ray_dir[0] * t,
+                    ray_origin[1] + ray_dir[1] * t,
+                    ray_origin[2] + ray_dir[2] * t,
+                ];
+                let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                consider(
+                    t,
+                    EndurePickResult {
+                        kind: EndurePickKind::GroundWater,
+                        id: 0,
+                        seed: 0.0,
+                        tile_key: tile_key.clone(),
+                        lng,
+                        lat,
+                        elev_m: 0.0,
+                        distance_m: (t * meters_per_unit) as f32,
+                    },
+                );
+            }
+        }
+
+        if let Some((_, res)) = best {
+            return Some(res);
+        }
+
+        // 4. Terrain heightfield raymarch (with flat z=0 plane fallback).
+        if ray_dir[2] < -1e-6 {
+            let max_t = (-ray_origin[2] / ray_dir[2]).clamp(0.0, 20.0) * 2.0;
+            let steps = 64usize;
+            let dt = max_t / steps as f64;
+            let mut prev_t = 0.0;
+            for i in 1..=steps {
+                let t = dt * i as f64;
+                let p = [
+                    ray_origin[0] + ray_dir[0] * t,
+                    ray_origin[1] + ray_dir[1] * t,
+                    ray_origin[2] + ray_dir[2] * t,
+                ];
+                let (lng, lat) = flat_world_to_geo([p[0], p[1]], &cam.flat);
+                let terrain_m = elev_sampler(lng, lat).map_or(0.0, f64::from);
+                let terrain_z = if cam.relief.is_active {
+                    (terrain_m - cam.relief.datum_metres) * cam.relief.strength * cam.relief.world_units_per_meter
+                } else {
+                    0.0
+                };
+                if p[2] <= terrain_z {
+                    // Binary refinement between prev_t and t.
+                    let mut lo = prev_t;
+                    let mut hi = t;
+                    for _ in 0..8 {
+                        let mid = 0.5 * (lo + hi);
+                        let mp = [
+                            ray_origin[0] + ray_dir[0] * mid,
+                            ray_origin[1] + ray_dir[1] * mid,
+                            ray_origin[2] + ray_dir[2] * mid,
+                        ];
+                        let (mlng, mlat) = flat_world_to_geo([mp[0], mp[1]], &cam.flat);
+                        let mm = elev_sampler(mlng, mlat).map_or(0.0, f64::from);
+                        let mz = if cam.relief.is_active {
+                            (mm - cam.relief.datum_metres) * cam.relief.strength * cam.relief.world_units_per_meter
+                        } else {
+                            0.0
+                        };
+                        if mp[2] <= mz {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    let hit_t = 0.5 * (lo + hi);
+                    let hp = [
+                        ray_origin[0] + ray_dir[0] * hit_t,
+                        ray_origin[1] + ray_dir[1] * hit_t,
+                        ray_origin[2] + ray_dir[2] * hit_t,
+                    ];
+                    let (hlng, hlat) = flat_world_to_geo([hp[0], hp[1]], &cam.flat);
+                    let helev = elev_sampler(hlng, hlat).unwrap_or(0.0);
+                    return Some(EndurePickResult {
+                        kind: EndurePickKind::Terrain,
+                        id: 0,
+                        seed: 0.0,
+                        tile_key: String::new(),
+                        lng: hlng,
+                        lat: hlat,
+                        elev_m: helev,
+                        distance_m: (hit_t * meters_per_unit) as f32,
+                    });
+                }
+                prev_t = t;
+            }
+        }
+        None
+    }
+
+    fn write_camera_with_light(
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+        pv: &[f32; 16],
+        eye: [f64; 3],
+        meters_per_unit: f32,
+        light_pv: &[f64; 16],
+    ) {
+        let mut bytes = [0u8; BUILDING_CAMERA_BYTES as usize];
+        let mut floats = Vec::with_capacity(36);
+        floats.extend_from_slice(pv);
+        floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+        for &v in light_pv {
+            floats.push(v as f32);
+        }
+        for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(buf, 0, &bytes);
+    }
+
+    fn write_tile_uniform(
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+        model: &Mat4,
+        origin_or_metres: [f32; 4],
+    ) {
+        let mut bytes = [0u8; TILE_UNIFORM_BYTES as usize];
+        let mut floats = Vec::with_capacity(20);
+        for &v in model {
+            floats.push(v as f32);
+        }
+        floats.extend_from_slice(&origin_or_metres);
+        for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(buf, 0, &bytes);
+    }
+}
+
+impl RenderSubsystem for EndureWorldSubsystem {
+    fn name(&self) -> &'static str {
+        "endure world"
+    }
+
+    fn layers(&self) -> &'static [RenderLayer] {
+        &[
+            RenderLayer::ShadowCasters,
+            RenderLayer::FarShadowCasters,
+            RenderLayer::BuildingExtrusion,
+            RenderLayer::SceneModels,
+            RenderLayer::AppLayers,
+        ]
+    }
+
+    fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
+        self.has_flat_frame = context.view.presentation.surface_mode == SurfaceMode::Flat;
+        if !self.has_flat_frame {
+            return;
+        }
+
+        let flat = context.view.presentation.flat;
+        let lat = latitude_from_normalized_world_y(context.view.presentation.camera_state.center_world_mercator[1]);
+        let u = world_units_per_meter(lat, flat.render_map_size);
+        let meters_per_unit = (1.0 / u.max(1e-12)) as f32;
+        let aspect = context.draw_width as f32 / context.draw_height.max(1) as f32;
+        let eye = context.view.camera.eye;
+
+        self.last_camera = Some(LastFrameCamera {
+            cpu_projection_view: context.view.camera.projection_view,
+            flat,
+            relief: context.relief,
+            eye,
+            world_units_per_meter: u,
+        });
+
+        // 1. Upload shared EndureEnvironmentUniform.
+        let env_bytes = self.env.to_uniform_bytes(context.time_seconds as f32, meters_per_unit, aspect);
+        queue.write_buffer(&self.env_buffer, 0, &env_bytes);
+
+        // 2. Upload camera uniforms (world + near/far shadow cascades).
+        Self::write_camera_with_light(
+            queue, &self.building_camera_world_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+        );
+        Self::write_camera_with_light(
+            queue, &self.kit_camera_world_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+        );
+        if context.shadow.is_active {
+            Self::write_camera_with_light(
+                queue, &self.building_camera_near_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+            );
+            Self::write_camera_with_light(
+                queue, &self.building_camera_far_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.far_light_proj_view,
+            );
+            Self::write_camera_with_light(
+                queue, &self.kit_camera_near_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+            );
+            Self::write_camera_with_light(
+                queue, &self.kit_camera_far_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.far_light_proj_view,
+            );
+        }
+
+        // 3. Update procedural building tile transforms.
+        self.building_lru_clock += 1;
+        for tile in self.building_tiles.values_mut() {
+            tile.last_used = self.building_lru_clock;
+            let (model, origin, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+            Self::write_tile_uniform(
+                queue,
+                &tile.tile_uniform_buffer,
+                &model,
+                [origin[0] as f32, origin[1] as f32, origin[2] as f32, tile_u as f32],
+            );
+        }
+
+        // 4. Update instanced kit & prop batches (float64 -> float32 + 600m / 4500m culling).
+        for batch in self.instanced_batches.values_mut() {
+            if !self.instanced_meshes.contains_key(&batch.asset_id) {
+                batch.active_count = 0;
+                continue;
+            }
+            self.instance_scratch.clear();
+            let mut active = 0u32;
+            for inst in &batch.inputs {
+                let (model, pos, _) = instance_world_matrix(inst, &flat, context.relief);
+                let dx = pos[0] - eye[0];
+                let dy = pos[1] - eye[1];
+                let dz = pos[2] - eye[2];
+                let dist_m = (dx * dx + dy * dy + dz * dz).sqrt() / u.max(1e-12);
+                let max_dist = if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
+                    LANDMARK_PROP_CULL_METRES
+                } else {
+                    STANDARD_PROP_CULL_METRES
+                };
+                if dist_m > max_dist {
+                    continue;
+                }
+                for &v in &model {
+                    self.instance_scratch.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                self.instance_scratch.extend_from_slice(&inst.tint_rgb[0].to_le_bytes());
+                self.instance_scratch.extend_from_slice(&inst.tint_rgb[1].to_le_bytes());
+                self.instance_scratch.extend_from_slice(&inst.tint_rgb[2].to_le_bytes());
+                self.instance_scratch.extend_from_slice(&(inst.flags as f32).to_le_bytes());
+                active += 1;
+            }
+            batch.active_count = active;
+            if !self.instance_scratch.is_empty() {
+                queue.write_buffer(&batch.instance_buffer, 0, &self.instance_scratch);
+            }
+        }
+
+        // 5. Update ground water tiles.
+        if !self.water_tiles.is_empty() {
+            let mut wcam = [0u8; WATER_CAMERA_BYTES as usize];
+            let mut floats = Vec::with_capacity(20);
+            floats.extend_from_slice(&context.projection_view);
+            floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+            for (chunk, v) in wcam.chunks_exact_mut(4).zip(floats) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&self.water_camera_buffer, 0, &wcam);
+            for tile in self.water_tiles.values() {
+                let (model, origin, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+                let origin_m_x = (origin[0] / tile_u.max(1e-12)) as f32;
+                let origin_m_y = (origin[1] / tile_u.max(1e-12)) as f32;
+                Self::write_tile_uniform(
+                    queue,
+                    &tile.tile_uniform_buffer,
+                    &model,
+                    [origin_m_x, origin_m_y, tile_u as f32, 0.0],
+                );
+            }
+        }
+
+        // 6. Update weather camera & lightning bolt vertices.
+        if self.weather.is_animating() {
+            let bearing = context.view.presentation.camera_state.bearing;
+            let right = [bearing.cos() as f32, -bearing.sin() as f32, 0.0f32];
+            let up = [0.0f32, 0.0, 1.0];
+            let species = self.weather.precip_species.shader_species_index().unwrap_or(0) as f32;
+            let mut wbytes = [0u8; WEATHER_CAMERA_BYTES as usize];
+            let mut floats = Vec::with_capacity(32);
+            floats.extend_from_slice(&context.projection_view);
+            floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+            floats.extend_from_slice(&[right[0], right[1], right[2], u as f32]);
+            floats.extend_from_slice(&[up[0], up[1], up[2], self.weather.particle_count as f32]);
+            floats.extend_from_slice(&[
+                species,
+                self.weather.precip_intensity.clamp(0.0, 1.0),
+                self.weather.cloud_altitude_m.max(400.0),
+                self.weather.lightning_flash.clamp(0.0, 2.0),
+            ]);
+            for (chunk, v) in wbytes.chunks_exact_mut(4).zip(floats) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&self.weather_camera_buffer, 0, &wbytes);
+
+            if !self.weather.lightning_bolts.is_empty() {
+                let mut bolt_v = Vec::new();
+                for bolt in &self.weather.lightning_bolts {
+                    for &(a, b, intensity) in &bolt.segments {
+                        let (pa, _) = geo_to_flat_world(a[0], a[1], a[2], &flat, context.relief);
+                        let (pb, _) = geo_to_flat_world(b[0], b[1], b[2], &flat, context.relief);
+                        bolt_v.extend_from_slice(&[pa[0] as f32, pa[1] as f32, pa[2] as f32, intensity]);
+                        bolt_v.extend_from_slice(&[pb[0] as f32, pb[1] as f32, pb[2] as f32, intensity]);
+                    }
+                }
+                if bolt_v.is_empty() {
+                    self.lightning_vb = None;
+                    self.lightning_vertex_count = 0;
+                } else {
+                    self.lightning_vertex_count = (bolt_v.len() / 4) as u32;
+                    self.lightning_vb = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure lightning vb"),
+                        contents: &f32_slice_as_bytes(&bolt_v),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }));
+                }
+            } else {
+                self.lightning_vb = None;
+                self.lightning_vertex_count = 0;
+            }
+        }
+
+        // 7. Update overlay camera uniform (routes + 3D volumes).
+        if !self.routes.is_empty() || !self.volumes.is_empty() {
+            let active_progress = self.routes.first().map_or(1.0, |r| r.active_progress);
+            let mut obytes = [0u8; OVERLAY_CAMERA_BYTES as usize];
+            let mut floats = Vec::with_capacity(24);
+            floats.extend_from_slice(&context.projection_view);
+            floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+            floats.extend_from_slice(&[active_progress, 1.0, 1.0, 1.0]);
+            for (chunk, v) in obytes.chunks_exact_mut(4).zip(floats) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&self.overlay_camera_buffer, 0, &obytes);
+            if let Some(provider) = &self.overlay_elev_provider {
+                let provider_ref: &dyn Fn(f64, f64) -> Option<f32> = provider.as_ref();
+                // Rebuilding inline isn't needed when MapEngine calls rebuild_overlays_with_elevation before frame().
+                let _ = provider_ref;
+            }
+        }
+    }
+
+    fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
+        if !self.has_flat_frame {
+            return;
+        }
+        let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
+        if has_kits {
+            availability.scene_models_enabled = true;
+        }
+        let has_app = !self.water_tiles.is_empty()
+            || self.weather.is_animating()
+            || self.route_mesh.is_some()
+            || self.volume_mesh.is_some();
+        if has_app {
+            availability.app_layers_enabled = true;
+        }
+    }
+
+    fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, _context: &FrameContext) {
+        if !self.has_flat_frame {
+            return;
+        }
+        match layer {
+            RenderLayer::ShadowCasters | RenderLayer::FarShadowCasters => {
+                let is_near = layer == RenderLayer::ShadowCasters;
+                if !self.building_tiles.is_empty() {
+                    pass.set_pipeline(&self.building_shadow_pipeline);
+                    pass.set_bind_group(
+                        0,
+                        if is_near { &self.building_camera_near_group } else { &self.building_camera_far_group },
+                        &[],
+                    );
+                    for tile in self.building_tiles.values() {
+                        let Some(ib) = &tile.opaque_index_buffer else { continue };
+                        if tile.opaque_index_count == 0 {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+                    }
+                }
+                let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
+                if has_kits {
+                    pass.set_pipeline(&self.kit_shadow_pipeline);
+                    pass.set_bind_group(
+                        0,
+                        if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
+                        &[],
+                    );
+                    for batch in self.instanced_batches.values() {
+                        if batch.active_count == 0 {
+                            continue;
+                        }
+                        let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
+                        pass.set_bind_group(1, &batch.instance_group, &[]);
+                        pass.set_bind_group(2, &mesh.texture_group, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
+                    }
+                }
+            }
+            RenderLayer::BuildingExtrusion => {
+                if self.building_tiles.is_empty() {
+                    return;
+                }
+                pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+                pass.set_pipeline(&self.building_opaque_pipeline);
+                pass.set_bind_group(0, &self.building_camera_world_group, &[]);
+                for tile in self.building_tiles.values() {
+                    let Some(ib) = &tile.opaque_index_buffer else { continue };
+                    if tile.opaque_index_count == 0 {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                    pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+                }
+                // Contact-shadow AO rings
+                let any_contact = self.building_tiles.values().any(|t| t.contact_index_count > 0);
+                if any_contact {
+                    pass.set_pipeline(&self.building_contact_pipeline);
+                    pass.set_bind_group(0, &self.building_camera_world_group, &[]);
+                    for tile in self.building_tiles.values() {
+                        let Some(ib) = &tile.contact_index_buffer else { continue };
+                        if tile.contact_index_count == 0 {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
+                    }
+                }
+            }
+            RenderLayer::SceneModels => {
+                let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
+                if !has_kits {
+                    return;
+                }
+                pass.set_pipeline(&self.kit_pipeline);
+                pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
+                pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+                for batch in self.instanced_batches.values() {
+                    if batch.active_count == 0 {
+                        continue;
+                    }
+                    let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
+                    pass.set_bind_group(1, &batch.instance_group, &[]);
+                    pass.set_bind_group(2, &mesh.texture_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
+                }
+            }
+            RenderLayer::AppLayers => {
+                // 1. Ground water tiles
+                if !self.water_tiles.is_empty() {
+                    pass.set_pipeline(&self.water_pipeline);
+                    pass.set_bind_group(0, &self.water_camera_group, &[]);
+                    for tile in self.water_tiles.values() {
+                        pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                        pass.set_index_buffer(tile.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..tile.index_count, 0, 0..1);
+                    }
+                }
+                // 2. Terrain-draped 3D routes
+                if let Some(mesh) = &self.route_mesh {
+                    pass.set_pipeline(&self.route_pipeline);
+                    pass.set_bind_group(0, &self.overlay_camera_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+                // 3. 3D hazard/AQI overlay volumes
+                if let Some(mesh) = &self.volume_mesh {
+                    pass.set_pipeline(&self.volume_pipeline);
+                    pass.set_bind_group(0, &self.overlay_camera_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+                // 4. Cloud strata dome
+                if self.weather.cloud_cover > 0.02 {
+                    pass.set_pipeline(&self.cloud_pipeline);
+                    pass.set_bind_group(0, &self.weather_camera_group, &[]);
+                    pass.set_vertex_buffer(0, self.cloud_dome_vb.slice(..));
+                    pass.set_index_buffer(self.cloud_dome_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.cloud_dome_index_count, 0, 0..1);
+                }
+                // 5. Instanced precipitation particles
+                if self.weather.precip_species != EndurePrecipSpecies::None
+                    && self.weather.precip_intensity > 0.01
+                    && self.weather.particle_count > 0
+                {
+                    pass.set_pipeline(&self.precip_pipeline);
+                    pass.set_bind_group(0, &self.weather_camera_group, &[]);
+                    pass.draw(0..6, 0..self.weather.particle_count);
+                }
+                // 6. Additive lightning bolts
+                if let Some(vb) = &self.lightning_vb
+                    && self.lightning_vertex_count > 0
+                    && self.weather.lightning_flash > 0.01
+                {
+                    pass.set_pipeline(&self.lightning_pipeline);
+                    pass.set_bind_group(0, &self.weather_camera_group, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..self.lightning_vertex_count, 0..1);
+                }
+            }
+            _ => {}
+        }
+    }
+}

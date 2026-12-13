@@ -84,6 +84,16 @@ fn rotation_x(radians: f64) -> Mat4 {
     ]
 }
 
+fn rotation_y(radians: f64) -> Mat4 {
+    let (s, c) = radians.sin_cos();
+    [
+        c, 0.0, -s, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        s, 0.0, c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
 fn uniform_scale(s: f64) -> Mat4 {
     [
         s, 0.0, 0.0, 0.0,
@@ -114,6 +124,37 @@ pub fn resolve_anchor(
     latitude_deg: f64,
     altitude_m: f32,
     bearing_deg: f32,
+    scale: f32,
+    presentation: &Presentation,
+    camera_eye: [f64; 3],
+    relief: FrameRelief,
+    ground_elevation_m: Option<f32>,
+) -> ResolvedAnchor {
+    resolve_anchor_oriented(
+        longitude_deg,
+        latitude_deg,
+        altitude_m,
+        bearing_deg,
+        0.0,
+        0.0,
+        scale,
+        presentation,
+        camera_eye,
+        relief,
+        ground_elevation_m,
+    )
+}
+
+/// Resolves a scene model's world matrix with full heading (`bearing_deg`),
+/// pitch (`pitch_deg`), and roll (`roll_deg`) orientation in the local ENU tangent frame.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_anchor_oriented(
+    longitude_deg: f64,
+    latitude_deg: f64,
+    altitude_m: f32,
+    bearing_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
     scale: f32,
     presentation: &Presentation,
     camera_eye: [f64; 3],
@@ -214,11 +255,15 @@ pub fn resolve_anchor(
         1.0,
     ];
     let heading = rotation_z(-f64::from(bearing_deg).to_radians());
+    let pitch = rotation_x(f64::from(pitch_deg).to_radians());
+    let roll = rotation_y(f64::from(roll_deg).to_radians());
     let y_up_to_z_up = rotation_x(FRAC_PI_2);
     let scaling = uniform_scale(world_scale);
 
     let m1 = matrix::multiply(&tangent_and_translation, &heading);
-    let m2 = matrix::multiply(&m1, &y_up_to_z_up);
+    let m1p = matrix::multiply(&m1, &pitch);
+    let m1r = matrix::multiply(&m1p, &roll);
+    let m2 = matrix::multiply(&m1r, &y_up_to_z_up);
     let model_matrix = matrix::multiply(&m2, &scaling);
 
     ResolvedAnchor {

@@ -44,6 +44,10 @@ use map_frame::view::{FrameView, ViewInput, ViewSettings};
 use map_geo::matrix;
 use map_visibility::rule_sets::RingRuleSets;
 
+use crate::endure::{
+    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureOverlayVolume,
+    EndurePickResult, EndureWeatherConfig, EndureWorldSubsystem,
+};
 use crate::frame::{FrameContext, FrameEngine, FrameFormats, FrameSetup, RenderSubsystem};
 use crate::gpu::GpuContext;
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
@@ -57,6 +61,7 @@ use crate::model_tiles::ModelTileSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::scene_models::{SceneModelError, SceneModelSubsystem};
 use crate::settings::{GestureSettings, GroundReliefSettings, MapSettings};
+use crate::shadows::{ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 use crate::starfield::StarfieldSubsystem;
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit};
@@ -290,8 +295,13 @@ pub struct MapEngine {
     flat_tiles: FlatTilesSubsystem,
     /// Baked 3D model tiles from a PMTiles archive, rendered in `RenderLayer::SceneModels`.
     model_tiles: ModelTileSubsystem,
-    /// Skinned 3D scene models rendered in `RenderLayer::SceneModels`.
+    /// Skinned & static 3D scene models rendered in `RenderLayer::SceneModels`.
     scene_models: SceneModelSubsystem,
+    /// Endure T1–T7 world subsystem (procedural buildings, kits, water, weather, routes, volumes, picking).
+    endure: EndureWorldSubsystem,
+    /// 2-cascade directional shadow map & ground shadow mask resources.
+    shadows: ShadowResources,
+    shadows_enabled: bool,
     /// Host tile settings and text layout retained so `set_tile_addresses` / `set_terrain_source` can rebuild loaders.
     tile_settings: TileSettings,
     overview_settings: OverviewSettings,
@@ -423,7 +433,9 @@ impl MapEngine {
         // Images that do not decode leave the map without labels, rather than without a map.
         let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&gpu.device, &gpu.queue, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
-        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings);
+        let mut shadows = ShadowResources::new(&gpu.device);
+        shadows.ensure_mask_size(&gpu.device, width.max(1), height.max(1));
+        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings, &shadows);
         let model_tiles = ModelTileSubsystem::new(
             &gpu.device,
             &gpu.queue,
@@ -436,6 +448,7 @@ impl MapEngine {
         );
         flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances);
+        let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats);
         let sources = SharedLabelSources::default();
         if label_atlases.is_some() {
             flat_tiles.share_label_sources(sources.clone());
@@ -471,6 +484,9 @@ impl MapEngine {
             flat_tiles,
             model_tiles,
             scene_models,
+            endure,
+            shadows,
+            shadows_enabled: true,
             tile_settings: tiles.clone(),
             overview_settings: settings.overview,
             ground_relief_settings: settings.ground_relief.clone(),
@@ -588,6 +604,287 @@ impl MapEngine {
     /// Removes a skinned scene model by ID.
     pub fn remove_skinned_model(&mut self, id: &str) -> bool {
         self.scene_models.remove_skinned_model(id)
+    }
+
+    /// Registers or replaces a static or skinned GLB scene model by numeric `u32` ID
+    /// with full geographic placement, orientation (`bearing_deg`, `pitch_deg`, `roll_deg`),
+    /// uniform `scale`, and `visible` flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scene_model_from_glb(
+        &mut self,
+        id: u32,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+    ) -> Result<(), SceneModelError> {
+        self.scene_models.set_scene_model_from_glb(
+            id,
+            glb_bytes,
+            lng,
+            lat,
+            elevation_m,
+            bearing_deg,
+            pitch_deg,
+            roll_deg,
+            scale,
+            visible,
+        )
+    }
+
+    /// Updates a numeric-ID static or skinned scene model's pose, visibility, and optional joint matrices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scene_model(
+        &mut self,
+        id: u32,
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+        joint_matrices: Option<&[f32]>,
+    ) -> bool {
+        self.scene_models.update_scene_model(
+            id,
+            lng,
+            lat,
+            elevation_m,
+            bearing_deg,
+            pitch_deg,
+            roll_deg,
+            scale,
+            visible,
+            joint_matrices,
+        )
+    }
+
+    /// Toggles visibility of a numeric-ID scene model.
+    pub fn set_scene_model_visible(&mut self, id: u32, visible: bool) -> bool {
+        self.scene_models.set_scene_model_visible(id, visible)
+    }
+
+    /// Removes a numeric-ID scene model.
+    pub fn remove_scene_model(&mut self, id: u32) -> bool {
+        self.scene_models.remove_scene_model(id)
+    }
+
+    /// Suppresses plain extruded buildings for the given OSM IDs (raw 44-bit or Protomaps feature IDs).
+    pub fn set_hidden_building_ids(&mut self, ids: Vec<u64>) {
+        self.model_tiles
+            .replaced_buildings()
+            .lock()
+            .expect("not poisoned")
+            .set_app_hidden_osm_ids(ids);
+    }
+
+    /// Suppresses plain extruded buildings atomically for every `(z, x, y)` tile covered by
+    /// procedural Endure buildings (including z15 children of z14 quartered tiles).
+    pub fn set_procedural_covered_tiles(&mut self, tiles: Vec<(u8, u32, u32)>) {
+        self.model_tiles
+            .replaced_buildings()
+            .lock()
+            .expect("not poisoned")
+            .set_procedural_covered_tiles(tiles);
+    }
+
+    /// Returns the sorted, deduplicated 44-bit OSM IDs currently replaced by drawn 3D model tiles
+    /// so the client can skip them when generating procedural building meshes or props.
+    pub fn model_archive_replaced_osm_ids(&self) -> Vec<u64> {
+        self.model_tiles
+            .replaced_buildings()
+            .lock()
+            .expect("not poisoned")
+            .model_archive_replaced_osm_ids()
+    }
+
+    /// Enables or disables 2-cascade directional CSM shadows.
+    pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.shadows_enabled = enabled;
+    }
+
+    /// Whether 2-cascade directional CSM shadows are enabled.
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows_enabled
+    }
+
+    /// Updates the Endure environment uniform AND syncs the map's sun direction,
+    /// ground fog / replay haze, and horizon sky/stars settings.
+    pub fn set_endure_environment(&mut self, env: EndureEnvironmentConfig) {
+        self.endure.set_environment(env);
+        let mut scene = self.scene.clone();
+        scene.light.direction = env.sun_dir;
+        scene.fog.is_enabled = true;
+        scene.fog.sky_color = env.sky_color.map(f64::from);
+        scene.fog.horizon_color = env.horizon_color.map(f64::from);
+        scene.ground_fog.color = Some(env.fog_color.map(f64::from));
+        scene.ground_fog.is_enabled = env.fog_far_m > env.fog_near_m;
+        self.set_scene_settings(scene);
+    }
+
+    /// Uploads the procedural building palette texture and facade atlas v2 texture (RGBA8).
+    pub fn set_procedural_building_textures(
+        &mut self,
+        palette_rgba: &[u8],
+        pal_w: u32,
+        pal_h: u32,
+        facade_rgba: &[u8],
+        fac_w: u32,
+        fac_h: u32,
+    ) {
+        self.endure
+            .set_procedural_building_textures(palette_rgba, pal_w, pal_h, facade_rgba, fac_w, fac_h);
+    }
+
+    /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        byte_budget_bytes: usize,
+    ) {
+        self.endure.upsert_procedural_building_tile(
+            key,
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            byte_budget_bytes,
+        );
+    }
+
+    /// Removes a procedural building tile by key.
+    pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
+        self.endure.remove_procedural_building_tile(key)
+    }
+
+    /// Uploads or replaces a ground water tile.
+    pub fn upsert_ground_water_tile(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        indices: &[u32],
+    ) {
+        self.endure
+            .upsert_ground_water_tile(key, tile_lat, tile_lng, vertices, indices);
+    }
+
+    /// Removes a ground water tile by key.
+    pub fn remove_ground_water_tile(&mut self, key: &str) -> bool {
+        self.endure.remove_ground_water_tile(key)
+    }
+
+    /// Registers an instanced mesh asset for T1 kits & T3 props.
+    pub fn register_instanced_mesh(
+        &mut self,
+        asset_id: String,
+        vertices: &[f32],
+        indices: &[u32],
+        texture_rgba: Option<(&[u8], u32, u32)>,
+    ) {
+        self.endure
+            .register_instanced_mesh(asset_id, vertices, indices, texture_rgba);
+    }
+
+    /// Sets or replaces an instanced placement batch for `asset_id`.
+    pub fn set_instanced_batch(
+        &mut self,
+        batch_key: String,
+        asset_id: String,
+        instances: Vec<EndureInstanceInput>,
+    ) {
+        self.endure.set_instanced_batch(batch_key, asset_id, instances);
+    }
+
+    /// Removes an instanced placement batch by key.
+    pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        self.endure.remove_instanced_batch(batch_key)
+    }
+
+    /// Updates volumetric precipitation, clouds, and lightning bolt state.
+    pub fn set_weather_state(&mut self, weather: EndureWeatherConfig) {
+        self.endure.set_weather_state(weather);
+    }
+
+    /// Sets terrain-draped 3D route ribbons (sampled against `ReliefStore` elevation).
+    pub fn set_draped_routes(&mut self, routes: Vec<EndureDrapedRoute>) {
+        self.endure.set_draped_routes(routes);
+    }
+
+    /// Sets 3D extruded hazard/AQI/smoke overlay volumes.
+    pub fn set_overlay_volumes(&mut self, volumes: Vec<EndureOverlayVolume>) {
+        self.endure.set_overlay_volumes(volumes);
+    }
+
+    /// Unprojects `(screen_x, screen_y)` in device pixels and tests instanced props ->
+    /// procedural buildings -> ground water -> terrain heightfield raymarch.
+    pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<EndurePickResult> {
+        self.endure
+            .pick(screen_x, screen_y, self.width, self.height, |lng, lat| {
+                self.flat_tiles.elevation(lng, lat)
+            })
+    }
+
+    /// Starts a smooth camera flight to `(lat, lon)` in degrees, `zoom`, `bearing` (radians),
+    /// `pitch` (radians), over `duration_sec` seconds using `CameraFlightAnimator`.
+    pub fn fly_to(
+        &mut self,
+        lat: f64,
+        lon: f64,
+        zoom: f64,
+        bearing: f64,
+        pitch: f64,
+        duration_sec: f64,
+    ) -> bool {
+        let start = self.camera.camera_state();
+        self.pan_inertia.cancel();
+        if duration_sec <= 0.0 {
+            self.flight.cancel();
+            return self.camera.set_camera_position(lat, lon, zoom, bearing, pitch).is_ok();
+        }
+        let target_center = map_geo::projection::world_mercator(lat.to_radians(), lon.to_radians());
+        let mut scratch = CameraStateController::new(self.camera_settings);
+        scratch.set_camera_state(CameraState::new(target_center, zoom, bearing, pitch));
+        let target = scratch.camera_state();
+        let now = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+        self.flight.start(
+            start,
+            target,
+            duration_sec,
+            FlightRoute::MercatorShortestPath,
+            FlightAltitude::Direct,
+            now,
+        )
+    }
+
+    /// Sets the highlighted procedural building seed (`0.0` clears highlight).
+    pub fn set_highlighted_building_seed(&mut self, seed: f32) {
+        self.endure.set_highlighted_building_seed(seed);
+    }
+
+    /// Total GPU memory currently used by the Endure world subsystem (bytes).
+    pub fn endure_gpu_bytes(&self) -> u64 {
+        self.endure.gpu_bytes()
+    }
+
+    /// Returns `true` when dynamic weather, water, wind sway, or active routes require continuous redraws.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.endure.needs_continuous_redraw() || self.is_fading()
     }
 
     /// Configures the PMTiles 3D model archive URL (HTTP(S), `file://`, or local path).
@@ -984,31 +1281,56 @@ impl MapEngine {
             Target::Texture(texture) => (None, texture.create_view(&wgpu::TextureViewDescriptor::default())),
         };
         // The GPU's far plane is far past the CPU's, which the coverage is cut by.
-        let projection_view = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view).map(|value| value as f32);
+        let gpu_pv = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view);
+        let projection_view = gpu_pv.map(|value| value as f32);
         self.frame_number += 1;
         let globe_handover = self.settings.presentation.air_handover(view.presentation.globe.transition);
         let ground_handover = if view.presentation.surface_mode == map_camera::SurfaceMode::Spherical { self.settings.presentation.air_handover(view.presentation.transition) } else { 1.0 };
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
+        let wupm = map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size);
         let ground_fog = ground_fog::resolve(&GroundFogInput {
             fog: &self.scene.ground_fog,
             sky: &self.scene.fog,
             presentation: &self.settings.presentation,
             surface: view.presentation.surface_mode,
             eye: view.camera.eye,
-            world_units_per_meter: map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size),
+            world_units_per_meter: wupm,
             zoom: planning_zoom,
         });
         let building_fog = if self.scene.ground_fog.veils_buildings { ground_fog } else { ground_fog::GroundFogUniform::DISABLED };
         let relief = self.flat_tiles.settle_relief(&view, planning_zoom);
+        if self.shadows.ensure_mask_size(&self.gpu.device, self.width, self.height) {
+            self.flat_tiles.rebind_shadow_mask(&self.shadows);
+        }
+        let shadow_strength = 0.36 * (1.0 - self.endure.environment().night).clamp(0.0, 1.0);
+        let shadow = resolve_shadow_frame(&ShadowFrameInput {
+            enabled: self.shadows_enabled,
+            surface_mode: view.presentation.surface_mode,
+            planning_zoom,
+            eye: view.camera.eye,
+            world_units_per_meter: wupm,
+            light_direction: self.scene.light.direction,
+            strength: shadow_strength,
+            tint: [0.76, 0.80, 0.90],
+        });
+        self.shadows.upload_frame(&self.gpu.queue, &shadow, &view.camera.projection_view);
+        if view.presentation.surface_mode == map_camera::SurfaceMode::Flat {
+            let flat_tiles = &self.flat_tiles;
+            self.endure.rebuild_overlays_with_elevation(
+                &view.presentation.flat,
+                relief,
+                &|lng, lat| flat_tiles.elevation(lng, lat),
+            );
+        }
         // The palette: the globe's look handed over to the plane's (1 on the
         // plane), a look switched at a camera zoom read at the planning zoom.
         let palette = self.palette.resolve_frame(ground_handover as f32, planning_zoom as f32);
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom, view: &view, projection_view, globe_handover, ground_handover, palette: &palette, time_seconds, ground_fog, building_fog, relief };
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom, view: &view, projection_view, globe_handover, ground_handover, palette: &palette, time_seconds, ground_fog, building_fog, relief, shadow };
         let setup = FrameSetup { availability: availability(view.presentation.surface_mode), clear_color: frame_clear_color(globe_handover, &self.scene.space, self.uncovered_color.unwrap_or(self.map_color)) };
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.endure, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);
@@ -1020,7 +1342,7 @@ impl MapEngine {
         if self.show_tile_grid {
             subsystems.push(&mut self.tile_grid);
         }
-        self.frame_engine.frame(&self.gpu.device, &self.gpu.queue, &texture_view, &setup, &context, &mut subsystems);
+        self.frame_engine.frame_with_shadows(&self.gpu.device, &self.gpu.queue, &texture_view, &setup, &context, Some(&self.shadows), &mut subsystems);
         stats.tile_stats = self.flat_tiles.stats();
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);

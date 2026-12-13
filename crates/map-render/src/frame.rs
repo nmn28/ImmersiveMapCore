@@ -64,6 +64,8 @@ pub struct FrameContext<'a> {
     pub building_fog: crate::ground_fog::GroundFogUniform,
     /// Ground relief state for this frame.
     pub relief: FrameRelief,
+    /// 2-cascade directional shadow state for this frame.
+    pub shadow: crate::shadows::FrameShadow,
 }
 
 /// A feature's drawing, the web's `RenderSubsystem`.
@@ -152,6 +154,22 @@ impl FrameEngine {
 
     /// One frame into `target`, a view of `context`'s size.
     pub fn frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, setup: &FrameSetup, context: &FrameContext, subsystems: &mut [&mut dyn RenderSubsystem]) -> FramePlan {
+        self.frame_with_shadows(device, queue, target, setup, context, None, subsystems)
+    }
+
+    /// One frame into `target`, optionally running the 2-cascade CSM shadow passes
+    /// and ground shadow mask pass before the world pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_with_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        setup: &FrameSetup,
+        context: &FrameContext,
+        shadows: Option<&crate::shadows::ShadowResources>,
+        subsystems: &mut [&mut dyn RenderSubsystem],
+    ) -> FramePlan {
         for subsystem in subsystems.iter_mut() {
             subsystem.update(context, queue);
         }
@@ -170,6 +188,30 @@ impl FrameEngine {
                 subsystem.encode(layer, pass, context);
             }
         };
+        if let Some(shadow_res) = shadows
+            && context.shadow.is_active
+        {
+            for (cascade_idx, (layer, label)) in [
+                (RenderLayer::ShadowCasters, "shadow casters near"),
+                (RenderLayer::FarShadowCasters, "shadow casters far"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &shadow_res.cascade_views[cascade_idx],
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                encode_layer(layer, &mut pass);
+            }
+            shadow_res.encode_ground_mask(&mut encoder);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),

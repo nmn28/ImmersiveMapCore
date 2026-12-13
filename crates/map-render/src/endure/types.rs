@@ -1,0 +1,333 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+
+//! Public configuration, geometry input, weather, overlay, and picking types
+//! for `EndureWorldSubsystem`.
+
+/// Byte size of `EndureEnvironmentUniform` in `endure-common.wgsl` (10 × vec4f).
+pub const ENDURE_ENVIRONMENT_UNIFORM_BYTES: u64 = 160;
+/// Byte size of `EndureInstance` in `endure-kits.wgsl` (`mat4x4f` + `vec4f`).
+pub const ENDURE_INSTANCE_BYTES: u64 = 80;
+/// Float count per procedural building vertex (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`).
+pub const ENDURE_BUILDING_VERTEX_FLOATS: usize = 14;
+/// Byte stride per procedural building vertex.
+pub const ENDURE_BUILDING_VERTEX_STRIDE: u64 = (ENDURE_BUILDING_VERTEX_FLOATS * 4) as u64;
+/// Float count per kit/prop vertex (`pos3 + normal3 + uv2 + wind_flex1`).
+pub const ENDURE_KIT_VERTEX_FLOATS: usize = 9;
+/// Byte stride per kit/prop vertex.
+pub const ENDURE_KIT_VERTEX_STRIDE: u64 = (ENDURE_KIT_VERTEX_FLOATS * 4) as u64;
+/// Float count per ground water vertex (`pos3 + normal3 + color3 + material_id1`).
+pub const ENDURE_WATER_VERTEX_FLOATS: usize = 10;
+/// Byte stride per ground water vertex.
+pub const ENDURE_WATER_VERTEX_STRIDE: u64 = (ENDURE_WATER_VERTEX_FLOATS * 4) as u64;
+/// Default particle count for GPU volumetric precipitation.
+pub const DEFAULT_PRECIP_PARTICLE_COUNT: u32 = 3600;
+
+/// Bitflag constants for `EndureInstanceInput::flags` (matching `endure-kits.wgsl`).
+pub const ENDURE_FLAG_NIGHT_LIT: u32 = 1 << 0;
+pub const ENDURE_FLAG_LANDMARK: u32 = 1 << 1;
+pub const ENDURE_FLAG_MIRRORED: u32 = 1 << 2;
+pub const ENDURE_FLAG_HIGHLIGHTED: u32 = 1 << 3;
+pub const ENDURE_FLAG_WIND_ENABLED: u32 = 1 << 4;
+
+/// High-level lighting, atmosphere, snow/wetness, water, and FX state for the Endure world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndureEnvironmentConfig {
+    /// Compass sun direction in Z-up map space: `(cos(alt)*sin(az), -cos(alt)*cos(az), sin(alt))`.
+    pub sun_dir: [f32; 3],
+    /// Night blend factor in `[0, 1]`.
+    pub night: f32,
+    /// Key directional sun color multiplied by intensity.
+    pub sun_color: [f32; 3],
+    /// Golden-hour / dusk blend factor in `[0, 1]`.
+    pub dusk: f32,
+    /// Ambient hemisphere color multiplied by intensity.
+    pub ambient_color: [f32; 3],
+    /// Local solar hour in `[0, 24)`.
+    pub local_hour: f32,
+    /// Distance fog / haze RGB color.
+    pub fog_color: [f32; 3],
+    /// Fog near distance in metres.
+    pub fog_near_m: f32,
+    /// Fog far distance in metres (0 or <= fog_near disables fog).
+    pub fog_far_m: f32,
+    /// Snow accumulation depth in `[0, 1]`.
+    pub snow_depth: f32,
+    /// Surface rain wetness in `[0, 1]`.
+    pub wetness: f32,
+    /// Post-process emissive bloom strength.
+    pub bloom_strength: f32,
+    /// Post-process SSAO strength.
+    pub ssao_strength: f32,
+    /// Transient lightning flash intensity in `[0, 1]`.
+    pub lightning_flash: f32,
+    /// Currently highlighted procedural building seed (`0.0` = none).
+    pub highlight_seed: f32,
+    /// Avatar screen-space Bayer cutout `(screen_x_px, screen_y_px, cutout_ndc_depth, radius_px)`.
+    pub avatar_cutout: [f32; 4],
+    /// Seasonal lake ice coverage in `[0, 1]`.
+    pub ice_cover: f32,
+    /// Seasonal river ice coverage in `[0, 1]`.
+    pub river_ice_cover: f32,
+    /// Seasonal sea ice coverage in `[0, 1]`.
+    pub sea_ice_cover: f32,
+    /// Ice sheet thickness in metres.
+    pub ice_thickness_m: f32,
+    /// Wind speed in m/s.
+    pub wind_speed_mps: f32,
+    /// Wind direction unit vector in map XY (East, North).
+    pub wind_dir_xy: [f32; 2],
+    /// Ocean swell height in metres.
+    pub swell_height_m: f32,
+    /// Rain intensity in `[0, 1]`.
+    pub rain_intensity: f32,
+    /// Cloud cover in `[0, 1]`.
+    pub cloud_cover: f32,
+    /// Sky zenith RGB color synced to the horizon subsystem.
+    pub sky_color: [f32; 3],
+    /// Horizon RGB color synced to the horizon subsystem.
+    pub horizon_color: [f32; 3],
+}
+
+impl Default for EndureEnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            sun_dir: [0.45, -0.45, 0.77],
+            night: 0.0,
+            sun_color: [1.0, 0.96, 0.90],
+            dusk: 0.0,
+            ambient_color: [0.38, 0.44, 0.54],
+            local_hour: 13.0,
+            fog_color: [0.76, 0.84, 0.92],
+            fog_near_m: 600.0,
+            fog_far_m: 4200.0,
+            snow_depth: 0.0,
+            wetness: 0.0,
+            bloom_strength: 0.35,
+            ssao_strength: 0.35,
+            lightning_flash: 0.0,
+            highlight_seed: 0.0,
+            avatar_cutout: [0.0; 4],
+            ice_cover: 0.0,
+            river_ice_cover: 0.0,
+            sea_ice_cover: 0.0,
+            ice_thickness_m: 0.25,
+            wind_speed_mps: 3.5,
+            wind_dir_xy: [0.8, 0.6],
+            swell_height_m: 0.6,
+            rain_intensity: 0.0,
+            cloud_cover: 0.2,
+            sky_color: [0.35, 0.60, 0.92],
+            horizon_color: [0.78, 0.86, 0.94],
+        }
+    }
+}
+
+impl EndureEnvironmentConfig {
+    /// Serializes this configuration into the exact 160-byte `EndureEnvironmentUniform` layout.
+    pub fn to_uniform_bytes(
+        &self,
+        time_sec: f32,
+        camera_dist_scale: f32,
+        viewport_aspect: f32,
+    ) -> [u8; ENDURE_ENVIRONMENT_UNIFORM_BYTES as usize] {
+        let len = (self.sun_dir[0] * self.sun_dir[0]
+            + self.sun_dir[1] * self.sun_dir[1]
+            + self.sun_dir[2] * self.sun_dir[2])
+            .sqrt();
+        let sun = if len > 1e-6 {
+            [self.sun_dir[0] / len, self.sun_dir[1] / len, self.sun_dir[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let wind_vx = self.wind_dir_xy[0] * self.wind_speed_mps;
+        let wind_vy = self.wind_dir_xy[1] * self.wind_speed_mps;
+
+        let floats: [f32; 40] = [
+            // sunDirAndNight
+            sun[0], sun[1], sun[2], self.night.clamp(0.0, 1.0),
+            // sunColorAndDusk
+            self.sun_color[0], self.sun_color[1], self.sun_color[2], self.dusk.clamp(0.0, 1.0),
+            // ambientColorAndHour
+            self.ambient_color[0], self.ambient_color[1], self.ambient_color[2], self.local_hour.rem_euclid(24.0),
+            // fogColorAndNear
+            self.fog_color[0], self.fog_color[1], self.fog_color[2], self.fog_near_m,
+            // fogParams
+            self.fog_far_m, self.snow_depth.clamp(0.0, 1.0), self.wetness.clamp(0.0, 1.0), time_sec,
+            // fxParams
+            self.bloom_strength, self.ssao_strength, self.lightning_flash.clamp(0.0, 2.0), self.highlight_seed,
+            // avatarCutout
+            self.avatar_cutout[0], self.avatar_cutout[1], self.avatar_cutout[2], self.avatar_cutout[3],
+            // waterParams0
+            self.ice_cover.clamp(0.0, 1.0), self.river_ice_cover.clamp(0.0, 1.0), self.sea_ice_cover.clamp(0.0, 1.0), self.ice_thickness_m.max(0.0),
+            // waterParams1
+            self.wind_speed_mps.max(0.0), self.swell_height_m.max(0.0), self.rain_intensity.clamp(0.0, 1.0), self.cloud_cover.clamp(0.0, 1.0),
+            // windVecAndPad
+            wind_vx, wind_vy, camera_dist_scale, viewport_aspect,
+        ];
+        let mut out = [0u8; ENDURE_ENVIRONMENT_UNIFORM_BYTES as usize];
+        for (chunk, v) in out.chunks_exact_mut(4).zip(floats) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// One geographic placement of an instanced T1 kit module or T3 environment prop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndureInstanceInput {
+    pub lng: f64,
+    pub lat: f64,
+    pub elev_m: f32,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub scale_xyz: [f32; 3],
+    pub tint_rgb: [f32; 3],
+    pub flags: u32,
+    pub pick_id: u64,
+}
+
+impl Default for EndureInstanceInput {
+    fn default() -> Self {
+        Self {
+            lng: 0.0,
+            lat: 0.0,
+            elev_m: 0.0,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            scale_xyz: [1.0, 1.0, 1.0],
+            tint_rgb: [1.0, 1.0, 1.0],
+            flags: 0,
+            pick_id: 0,
+        }
+    }
+}
+
+/// Active volumetric precipitation particle species.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndurePrecipSpecies {
+    #[default]
+    None,
+    Rain,
+    Snow,
+    Hail,
+    Dust,
+}
+
+impl EndurePrecipSpecies {
+    pub fn shader_species_index(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::Rain => Some(0),
+            Self::Snow => Some(1),
+            Self::Hail => Some(2),
+            Self::Dust => Some(3),
+        }
+    }
+}
+
+/// One branching lightning bolt defined by geographic line segments `(start, end, intensity)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndureLightningBolt {
+    /// Each segment is `(start_lng_lat_elev, end_lng_lat_elev, intensity)`.
+    pub segments: Vec<([f64; 3], [f64; 3], f32)>,
+}
+
+/// Dynamic volumetric weather configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndureWeatherConfig {
+    pub precip_species: EndurePrecipSpecies,
+    pub precip_intensity: f32,
+    pub particle_count: u32,
+    pub cloud_cover: f32,
+    pub cloud_altitude_m: f32,
+    pub lightning_flash: f32,
+    pub lightning_bolts: Vec<EndureLightningBolt>,
+}
+
+impl Default for EndureWeatherConfig {
+    fn default() -> Self {
+        Self {
+            precip_species: EndurePrecipSpecies::None,
+            precip_intensity: 0.0,
+            particle_count: DEFAULT_PRECIP_PARTICLE_COUNT,
+            cloud_cover: 0.0,
+            cloud_altitude_m: 1800.0,
+            lightning_flash: 0.0,
+            lightning_bolts: Vec::new(),
+        }
+    }
+}
+
+impl EndureWeatherConfig {
+    pub fn is_animating(&self) -> bool {
+        (self.precip_species != EndurePrecipSpecies::None && self.precip_intensity > 0.01)
+            || self.cloud_cover > 0.02
+            || self.lightning_flash > 0.01
+            || !self.lightning_bolts.is_empty()
+    }
+}
+
+/// Terrain-draped 3D route ribbon with glow and active playback progress.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndureDrapedRoute {
+    pub id: String,
+    /// Polyline waypoints `[lng_deg, lat_deg, fallback_elev_m]`.
+    pub points: Vec<[f64; 3]>,
+    /// Full ribbon width in metres.
+    pub width_m: f32,
+    /// Linear/sRGB RGBA tint.
+    pub color_rgba: [f32; 4],
+    /// Active playback progress in `[0, 1]`.
+    pub active_progress: f32,
+    /// Vertical lift above terrain in metres (prevents Z-fighting).
+    pub elev_offset_m: f32,
+}
+
+/// Kind of 3D atmospheric/hazard overlay volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndureOverlayVolumeKind {
+    WildfireHotspot,
+    FirePerimeter,
+    AqiColumn,
+    SmokePlume,
+}
+
+/// Extruded 3D column or perimeter polygon volume for hazard/environmental overlays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndureOverlayVolume {
+    pub id: String,
+    pub kind: EndureOverlayVolumeKind,
+    /// Optional closed/open perimeter ring `[lng_deg, lat_deg]`. When empty, extrudes a
+    /// cylindrical column of `radius_m` centered at `center_lng_lat`.
+    pub ring_lng_lat: Vec<[f64; 2]>,
+    pub center_lng_lat: [f64; 2],
+    pub base_elev_m: f32,
+    pub height_m: f32,
+    pub radius_m: f32,
+    pub color_rgba: [f32; 4],
+}
+
+/// Classification of what a screen-space pick ray intersected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndurePickKind {
+    InstancedProp,
+    ProceduralBuilding,
+    GroundWater,
+    Terrain,
+}
+
+/// Result of `MapEngine::pick(screen_x, screen_y)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndurePickResult {
+    pub kind: EndurePickKind,
+    pub id: u64,
+    pub seed: f32,
+    pub tile_key: String,
+    pub lng: f64,
+    pub lat: f64,
+    pub elev_m: f32,
+    pub distance_m: f32,
+}

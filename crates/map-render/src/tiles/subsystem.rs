@@ -357,6 +357,13 @@ pub struct FlatTilesSubsystem {
     extrusion: ExtrusionSettings,
     rise: ExtrusionRise<buildings::Square>,
     building_draws: Vec<BuildingDraw>,
+    shadow_draws_near: Vec<u8>,
+    shadow_draws_far: Vec<u8>,
+    shadow_draws_near_buffer: wgpu::Buffer,
+    shadow_draws_far_buffer: wgpu::Buffer,
+    shadow_draws_near_group: wgpu::BindGroup,
+    shadow_draws_far_group: wgpu::BindGroup,
+    linear_sampler: wgpu::Sampler,
     replaced_buildings: Option<SharedReplacedBuildings>,
     hidden_buildings: HiddenBuildingIndexBuffers,
     /// The trees: their pipeline, the model (none when the host ships none,
@@ -607,34 +614,40 @@ impl FlatTilesSubsystem {
         }
     }
 
+    /// Rebinds `frame_group` when the ground shadow mask texture is recreated on resize.
+    pub fn rebind_shadow_mask(&mut self, shadows: &crate::shadows::ShadowResources) {
+        fn buffer(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+        }
+        self.frame_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile frame"),
+            layout: &self.pipelines.frame_layout,
+            entries: &[
+                buffer(0, &self.camera_buffer),
+                buffer(1, &self.overview_fade_buffer),
+                buffer(2, &self.fog_buffer),
+                buffer(3, &self.globe_buffer),
+                buffer(4, &shadows.shadow_buffer),
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&shadows.mask_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
+                buffer(9, &self.palette_buffer),
+            ],
+        });
+    }
+
     /// The tiles of `loader`, drawn for `formats`, the globe's in the
     /// clip-distance variant `clip_distances` says the device runs, the
     /// trees standing in them with `tree_model` (`map_assets::TREE_MODEL`
     /// as the host ships it; none without, or with a model that does not read).
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, loader: TileLoader, clip_distances: bool, tree_model: Option<&[u8]>, cache_dir: Option<&std::path::Path>, settings: &crate::settings::MapSettings) -> FlatTilesSubsystem {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, loader: TileLoader, clip_distances: bool, tree_model: Option<&[u8]>, cache_dir: Option<&std::path::Path>, settings: &crate::settings::MapSettings, shadows: &crate::shadows::ShadowResources) -> FlatTilesSubsystem {
         let pipelines = FlatTilePipelines::new(device, formats, clip_distances);
         let camera_buffer = zeroed_uniform(device, "tile camera", pipelines::CAMERA_BYTES);
         let overview_fade_buffer = zeroed_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES);
         let globe_buffer = zeroed_uniform(device, "globe", globe::GLOBE_FRAME_BYTES);
-        // The ground fog, written each frame; the shadows at strength zero until they are ported.
         let fog_buffer = zeroed_uniform(device, "ground fog", pipelines::GROUND_FOG_BYTES);
-        let shadow_buffer = zeroed_uniform(device, "shadow", pipelines::SHADOW_BYTES);
-        let shadow_mask = texel(device, queue, "ground shadow mask", [255, 255, 255, 255]);
-        let shadow_map = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("shadow map"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let linear = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("linear"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let comparison =
-            device.create_sampler(&wgpu::SamplerDescriptor { label: Some("shadow comparison"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
         }
@@ -653,11 +666,11 @@ impl FlatTilesSubsystem {
                 buffer(1, &overview_fade_buffer),
                 buffer(2, &fog_buffer),
                 buffer(3, &globe_buffer),
-                buffer(4, &shadow_buffer),
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&shadow_mask) },
+                buffer(4, &shadows.shadow_buffer),
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&shadows.mask_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&linear) },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shadow_map) },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&comparison) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
                 buffer(9, &palette_buffer),
             ],
         });
@@ -717,14 +730,18 @@ impl FlatTilesSubsystem {
             entries: &[
                 buffer(0, &camera_buffer),
                 buffer(1, &building_fog_buffer),
-                buffer(2, &shadow_buffer),
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadow_map) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&comparison) },
+                buffer(2, &shadows.shadow_buffer),
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
                 buffer(5, &fog_buffer),
                 buffer(6, &tree_frame_buffer),
                 buffer(7, &palette_buffer),
             ],
         });
+        let shadow_draws_near_buffer = self::draws_buffer(device, 64);
+        let shadow_draws_far_buffer = self::draws_buffer(device, 64);
+        let shadow_draws_near_group = self::draws_group(device, &pipelines.draw_layout, &shadow_draws_near_buffer);
+        let shadow_draws_far_group = self::draws_group(device, &pipelines.draw_layout, &shadow_draws_far_buffer);
         let no_lifts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("building lifts empty"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let lift_uniform = zeroed_uniform(device, "building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES);
         let empty_lifts = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("building lifts empty"), layout: &building_pipelines.lifts_layout, entries: &[buffer(0, &no_lifts), buffer(1, &lift_uniform)] });
@@ -781,6 +798,13 @@ impl FlatTilesSubsystem {
             extrusion: settings.scene.extrusion,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
+            shadow_draws_near: Vec::new(),
+            shadow_draws_far: Vec::new(),
+            shadow_draws_near_buffer,
+            shadow_draws_far_buffer,
+            shadow_draws_near_group,
+            shadow_draws_far_group,
+            linear_sampler: linear,
             replaced_buildings: None,
             hidden_buildings: HiddenBuildingIndexBuffers::default(),
             tree_pipelines,
@@ -1250,6 +1274,8 @@ impl FlatTilesSubsystem {
     /// buildings' zoom, and the rise forgets them.
     fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.building_draws.clear();
+        self.shadow_draws_near.clear();
+        self.shadow_draws_far.clear();
         let is_raised = !self.sphere && context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
         let floor = buildings::minimum_draw_zoom(self.extrusion.buildings_minimum_zoom, deepest);
@@ -1284,7 +1310,11 @@ impl FlatTilesSubsystem {
                 continue;
             };
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
+            let mut quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
+            if let Some(shared) = &self.replaced_buildings {
+                let replaced = shared.lock().expect("not poisoned");
+                quarters = replaced.procedural_uncovered_quarters(placement.tile.z, placement.tile.x, placement.tile.y, quarters);
+            }
             // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
             let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
             if quarters == 0 {
@@ -1297,6 +1327,28 @@ impl FlatTilesSubsystem {
             let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
+            }
+            if context.shadow.is_active {
+                let tile_model: [f64; 16] = [
+                    f64::from(scale), 0.0, 0.0, 0.0,
+                    0.0, f64::from(scale), 0.0, 0.0,
+                    0.0, 0.0, f64::from(z_scale), 0.0,
+                    ox, oy, 0.0, 1.0,
+                ];
+                let near_m = matrix::multiply(&context.shadow.near_light_proj_view, &tile_model);
+                let far_m = matrix::multiply(&context.shadow.far_light_proj_view, &tile_model);
+                for v in near_m {
+                    self.shadow_draws_near.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                for v in [meters_to_world_z, z_scale, 0.0, 0.0] {
+                    self.shadow_draws_near.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in far_m {
+                    self.shadow_draws_far.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                for v in [meters_to_world_z, z_scale, 0.0, 0.0] {
+                    self.shadow_draws_far.extend_from_slice(&v.to_le_bytes());
+                }
             }
             self.building_draws.push(BuildingDraw { tile: tile_key, quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
         }
@@ -1406,6 +1458,49 @@ impl FlatTilesSubsystem {
                 let to = geometry.byte_offset + u64::from(end) * trees::TREE_INSTANCE_STRIDE;
                 pass.set_vertex_buffer(1, gpu.buffer.slice(from..to));
                 pass.draw_indexed(0..level.index_count, 0, 0..end - start);
+            }
+        }
+    }
+
+    /// The buildings into a shadow cascade pass (`cascade`: 0 = near, 1 = far).
+    fn encode_building_shadows(&self, pass: &mut wgpu::RenderPass<'_>, cascade: usize) {
+        if self.building_draws.is_empty() || self.shadow_draws_near.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.building_pipelines.building_shadow);
+        pass.set_bind_group(0, &self.building_pipelines.empty_group, &[]);
+        pass.set_bind_group(1, if cascade == 0 { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group }, &[]);
+        pass.set_bind_group(2, &self.building_pipelines.empty_group, &[]);
+        pass.set_bind_group(3, &self.empty_lifts, &[]);
+        for (shadow_idx, draw) in self.building_draws.iter().enumerate() {
+            let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
+            let Some(extruded) = &gpu.extruded else { continue };
+            let indices = self.hidden_buildings.indices_for(&draw.tile);
+            if matches!(indices, BuildingIndices::None) {
+                continue;
+            }
+            let inst = shadow_idx as u32;
+            pass.set_vertex_buffer(0, gpu.buffer.slice(extruded.vertex_offset..extruded.vertex_offset + extruded.vertex_byte_count));
+            match indices {
+                BuildingIndices::Whole => {
+                    pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
+                    for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                        let end = end.min(extruded.index_count);
+                        if end > start {
+                            pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, inst..inst + 1);
+                        }
+                    }
+                }
+                BuildingIndices::Working { buffer, index_count, quarter_starts } => {
+                    pass.set_index_buffer(buffer.slice(..), extruded.index_format);
+                    for (start, end) in buildings::quarter_runs(quarter_starts, (0, index_count), draw.quarters) {
+                        let end = end.min(index_count);
+                        if end > start {
+                            pass.draw_indexed(start..end, 0, inst..inst + 1);
+                        }
+                    }
+                }
+                BuildingIndices::None => {}
             }
         }
     }
@@ -1786,7 +1881,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::PlacementStencil, RenderLayer::BuildingExtrusion, RenderLayer::FlatMapSurface, RenderLayer::FlatMapRoads, RenderLayer::GlobeVectorSurface, RenderLayer::GlobeCap]
+        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::PlacementStencil, RenderLayer::BuildingExtrusion, RenderLayer::FlatMapSurface, RenderLayer::FlatMapRoads, RenderLayer::GlobeVectorSurface, RenderLayer::GlobeCap]
     }
 
     fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
@@ -1920,6 +2015,17 @@ impl RenderSubsystem for FlatTilesSubsystem {
         if !self.records.is_empty() {
             queue.write_buffer(&self.draws_buffer, 0, &self.records);
         }
+        if !self.shadow_draws_near.is_empty() {
+            if self.shadow_draws_near.len() as u64 > self.shadow_draws_near_buffer.size() {
+                let count = (self.shadow_draws_near.len() as u64 / pipelines::TILE_DRAW_BYTES).next_power_of_two();
+                self.shadow_draws_near_buffer = draws_buffer(&self.device, count);
+                self.shadow_draws_near_group = draws_group(&self.device, &self.pipelines.draw_layout, &self.shadow_draws_near_buffer);
+                self.shadow_draws_far_buffer = draws_buffer(&self.device, count);
+                self.shadow_draws_far_group = draws_group(&self.device, &self.pipelines.draw_layout, &self.shadow_draws_far_buffer);
+            }
+            queue.write_buffer(&self.shadow_draws_near_buffer, 0, &self.shadow_draws_near);
+            queue.write_buffer(&self.shadow_draws_far_buffer, 0, &self.shadow_draws_far);
+        }
         if !self.relief_uniform_bytes.is_empty() {
             if self.relief_uniform_bytes.len() as u64 > self.relief_uniform_buffer.size() {
                 let slots = (self.relief_uniform_bytes.len() as u64).div_ceil(u64::from(self.relief_uniform_stride)).next_power_of_two();
@@ -1947,6 +2053,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
 
     fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, _context: &FrameContext) {
         match layer {
+            RenderLayer::ShadowCasters => self.encode_building_shadows(pass, 0),
+            RenderLayer::FarShadowCasters => self.encode_building_shadows(pass, 1),
             RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
             RenderLayer::GlobeVectorSurface => self.encode_sphere_draws(pass),
             RenderLayer::GlobeCap => self.encode_caps(pass),

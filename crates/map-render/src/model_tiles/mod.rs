@@ -102,20 +102,48 @@ pub fn tile_feature_id(element: ModelTileElement) -> Option<u64> {
     Some((element.kind() << 44) | id)
 }
 
-/// Map buildings replaced by drawn model tiles in the current frame, scoped by
-/// map tile zoom (`ProtomapsBasemapSchema` feature IDs).
+/// Mask for extracting the 44-bit OSM element ID from a Protomaps basemap feature ID.
+pub const PROTOMAPS_OSM_ID_MASK: u64 = (1u64 << 44) - 1;
+
+/// Map buildings replaced by drawn model tiles, hidden by the app, or covered
+/// by procedural building tiles in the current frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplacedBuildings {
     pub by_map_tile_zoom: HashMap<u32, HashSet<u64>>,
+    /// Building OSM IDs (raw 44-bit or Protomaps feature IDs) explicitly hidden by the app.
+    pub app_hidden_osm_ids: HashSet<u64>,
+    /// Tiles `(z, x, y)` (typically z14/z15) covered by procedural buildings whose plain
+    /// extruded buildings should be suppressed atomically.
+    pub procedural_covered_tiles: HashSet<(u8, u32, u32)>,
 }
 
 impl ReplacedBuildings {
     pub fn is_empty(&self) -> bool {
         self.by_map_tile_zoom.values().all(HashSet::is_empty)
+            && self.app_hidden_osm_ids.is_empty()
+            && self.procedural_covered_tiles.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.by_map_tile_zoom.clear();
+        self.app_hidden_osm_ids.clear();
+        self.procedural_covered_tiles.clear();
+    }
+
+    /// Clears only the model-archive replaced IDs, preserving app-hidden IDs and
+    /// procedural tile coverage.
+    pub fn clear_model_archive(&mut self) {
+        self.by_map_tile_zoom.clear();
+    }
+
+    pub fn set_app_hidden_osm_ids(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.app_hidden_osm_ids.clear();
+        self.app_hidden_osm_ids.extend(ids);
+    }
+
+    pub fn set_procedural_covered_tiles(&mut self, tiles: impl IntoIterator<Item = (u8, u32, u32)>) {
+        self.procedural_covered_tiles.clear();
+        self.procedural_covered_tiles.extend(tiles);
     }
 
     /// Returns the replaced building IDs for a map tile of `zoom`: the exact
@@ -132,6 +160,95 @@ impl ReplacedBuildings {
             return (!ids.is_empty()).then_some(ids);
         }
         None
+    }
+
+    /// Returns `true` if a building feature (`feature_id` from `TileBuildingRange`) at `zoom`
+    /// is suppressed by either drawn model tiles or `app_hidden_osm_ids` (matching either full
+    /// Protomaps feature ID or stripped 44-bit OSM ID).
+    pub fn is_feature_hidden(&self, zoom: u32, feature_id: u64) -> bool {
+        if let Some(ids) = self.ids_for_map_tile_zoom(zoom)
+            && ids.contains(&feature_id)
+        {
+            return true;
+        }
+        if !self.app_hidden_osm_ids.is_empty() {
+            if self.app_hidden_osm_ids.contains(&feature_id) {
+                return true;
+            }
+            let raw_osm_id = feature_id & PROTOMAPS_OSM_ID_MASK;
+            if self.app_hidden_osm_ids.contains(&raw_osm_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `has_any_id_filters` for `zoom` (either model-archive or app-hidden).
+    pub fn has_id_filters_for_zoom(&self, zoom: u32) -> bool {
+        !self.app_hidden_osm_ids.is_empty() || self.ids_for_map_tile_zoom(zoom).is_some()
+    }
+
+    /// Returns `true` if the map tile `(z, x, y)` or any of its coarser ancestors is
+    /// covered by `procedural_covered_tiles`.
+    pub fn is_tile_procedurally_covered(&self, zoom: i32, x: i32, y: i32) -> bool {
+        if self.procedural_covered_tiles.is_empty() || zoom < 0 || x < 0 || y < 0 {
+            return false;
+        }
+        let mut cz = zoom as u8;
+        let mut cx = x as u32;
+        let mut cy = y as u32;
+        loop {
+            if self.procedural_covered_tiles.contains(&(cz, cx, cy)) {
+                return true;
+            }
+            if cz == 0 {
+                return false;
+            }
+            cz -= 1;
+            cx >>= 1;
+            cy >>= 1;
+        }
+    }
+
+    /// Filters a tile's quarter mask (`0..4`: 0=NW, 1=NE, 2=SW, 3=SE) removing any
+    /// quarter whose child tile `(z+1, x*2+dx, y*2+dy)` is procedurally covered, or
+    /// returning `0` if the whole tile (or an ancestor) is covered.
+    pub fn procedural_uncovered_quarters(&self, zoom: i32, x: i32, y: i32, mask: u8) -> u8 {
+        if self.procedural_covered_tiles.is_empty() || mask == 0 {
+            return mask;
+        }
+        if self.is_tile_procedurally_covered(zoom, x, y) {
+            return 0;
+        }
+        if zoom < 0 || zoom >= 30 || x < 0 || y < 0 {
+            return mask;
+        }
+        let child_z = (zoom + 1) as u8;
+        let mut kept = mask;
+        for q in 0..4usize {
+            if kept & (1 << q) == 0 {
+                continue;
+            }
+            let cx = (x as u32) * 2 + (q & 1) as u32;
+            let cy = (y as u32) * 2 + (q >> 1) as u32;
+            if self.procedural_covered_tiles.contains(&(child_z, cx, cy)) {
+                kept &= !(1 << q);
+            }
+        }
+        kept
+    }
+
+    /// Sorted, deduplicated list of 44-bit OSM IDs currently replaced by drawn 3D model tiles.
+    pub fn model_archive_replaced_osm_ids(&self) -> Vec<u64> {
+        let mut unique = HashSet::new();
+        for ids in self.by_map_tile_zoom.values() {
+            for &id in ids {
+                unique.insert(id & PROTOMAPS_OSM_ID_MASK);
+            }
+        }
+        let mut out: Vec<u64> = unique.into_iter().collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn form_union(&mut self, other: &HashMap<u32, HashSet<u64>>) {

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
-use super::anchor::resolve_anchor;
+use super::anchor::resolve_anchor_oriented;
 use super::glb::{SKINNED_VERTEX_STRIDE, SceneModelError, parse_glb};
 use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
@@ -48,7 +48,10 @@ struct SkinnedModelInstance {
     lat: f64,
     altitude_m: f32,
     bearing_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
     scale: f32,
+    visible: bool,
     /// Flattened column-major 4×4 joint matrices (`16 * joint_count` floats).
     joint_matrices: Vec<f32>,
     joint_count: u32,
@@ -78,17 +81,25 @@ pub struct SceneModelSubsystem {
     device: wgpu::Device,
     queue: wgpu::Queue,
     standing_group: wgpu::BindGroup,
+    shadow_empty_group: wgpu::BindGroup,
     draws_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     white_texture_group: wgpu::BindGroup,
     pipeline_culled: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     draws_buffer: wgpu::Buffer,
+    shadow_draws_near_buffer: wgpu::Buffer,
+    shadow_draws_far_buffer: wgpu::Buffer,
     joints_buffer: wgpu::Buffer,
     draws_group: wgpu::BindGroup,
+    shadow_draws_near_group: wgpu::BindGroup,
+    shadow_draws_far_group: wgpu::BindGroup,
     models: BTreeMap<String, SkinnedModelInstance>,
     draw_records: Vec<u8>,
+    shadow_records_near: Vec<u8>,
+    shadow_records_far: Vec<u8>,
     joint_bytes: Vec<u8>,
     prepared_draws: Vec<PreparedDraw>,
 }
@@ -259,13 +270,63 @@ impl SceneModelSubsystem {
 
         let pipeline_culled = make_pipeline("skinned scene model", Some(wgpu::Face::Back));
         let pipeline_double_sided = make_pipeline("skinned scene model double-sided", None);
-
-        let draws_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skinned scene model draws"),
-            size: SKINNED_SCENE_MODEL_DRAW_BYTES * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let shadow_empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skinned scene model shadow empty"),
+            entries: &[],
         });
+        let shadow_empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skinned scene model shadow empty"),
+            layout: &shadow_empty_layout,
+            entries: &[],
+        });
+        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("skinned scene model shadow"),
+            bind_group_layouts: &[Some(&shadow_empty_layout), Some(&draws_layout)],
+            immediate_size: 0,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skinned scene model shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("skinnedSceneModelShadowVertex"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: SKINNED_VERTEX_STRIDE as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &SKINNED_VERTEX_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let make_draws_buf = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: SKINNED_SCENE_MODEL_DRAW_BYTES * 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let draws_buffer = make_draws_buf("skinned scene model draws");
+        let shadow_draws_near_buffer = make_draws_buf("skinned scene model shadow near");
+        let shadow_draws_far_buffer = make_draws_buf("skinned scene model shadow far");
         let joints_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skinned scene model joints"),
             size: JOINT_MATRIX_BYTES * 64,
@@ -273,22 +334,32 @@ impl SceneModelSubsystem {
             mapped_at_creation: false,
         });
         let draws_group = Self::make_draws_group(device, &draws_layout, &draws_buffer, &joints_buffer);
+        let shadow_draws_near_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_near_buffer, &joints_buffer);
+        let shadow_draws_far_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_far_buffer, &joints_buffer);
 
         SceneModelSubsystem {
             device: device.clone(),
             queue: queue.clone(),
             standing_group,
+            shadow_empty_group,
             draws_layout,
             texture_layout,
             sampler,
             white_texture_group,
             pipeline_culled,
             pipeline_double_sided,
+            shadow_pipeline,
             draws_buffer,
+            shadow_draws_near_buffer,
+            shadow_draws_far_buffer,
             joints_buffer,
             draws_group,
+            shadow_draws_near_group,
+            shadow_draws_far_group,
             models: BTreeMap::new(),
             draw_records: Vec::new(),
+            shadow_records_near: Vec::new(),
+            shadow_records_far: Vec::new(),
             joint_bytes: Vec::new(),
             prepared_draws: Vec::new(),
         }
@@ -310,7 +381,7 @@ impl SceneModelSubsystem {
         })
     }
 
-    /// Registers or replaces a skinned GLB model at `(lng, lat, altitude_m, bearing_deg, scale)`.
+    /// Registers or replaces a static or skinned GLB model at `(lng, lat, altitude_m, bearing_deg, scale)`.
     #[allow(clippy::too_many_arguments)]
     pub fn set_skinned_model_from_glb(
         &mut self,
@@ -321,6 +392,56 @@ impl SceneModelSubsystem {
         altitude_m: f32,
         bearing_deg: f32,
         scale: f32,
+    ) -> Result<(), SceneModelError> {
+        self.set_model_from_glb_oriented(id, glb_bytes, lng, lat, altitude_m, bearing_deg, 0.0, 0.0, scale, true)
+    }
+
+    /// Registers or replaces a static or skinned GLB model by numeric `u32` ID with full orientation and visibility.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scene_model_from_glb(
+        &mut self,
+        id: u32,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+    ) -> Result<(), SceneModelError> {
+        self.set_model_from_glb_oriented(
+            Self::numeric_key(id),
+            glb_bytes,
+            lng,
+            lat,
+            elevation_m,
+            bearing_deg,
+            pitch_deg,
+            roll_deg,
+            scale,
+            visible,
+        )
+    }
+
+    fn numeric_key(id: u32) -> String {
+        format!("scene-model:{id}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_model_from_glb_oriented(
+        &mut self,
+        id: impl Into<String>,
+        glb_bytes: &[u8],
+        lng: f64,
+        lat: f64,
+        altitude_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
     ) -> Result<(), SceneModelError> {
         let parsed = parse_glb(glb_bytes)?;
         let texture_groups: Vec<wgpu::BindGroup> = parsed
@@ -399,12 +520,68 @@ impl SceneModelSubsystem {
                 lat,
                 altitude_m,
                 bearing_deg,
+                pitch_deg,
+                roll_deg,
                 scale,
+                visible,
                 joint_matrices,
                 joint_count: joint_count as u32,
             },
         );
         Ok(())
+    }
+
+    /// Updates a numeric-ID scene model's pose, visibility, and optional skeletal joint matrices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scene_model(
+        &mut self,
+        id: u32,
+        lng: f64,
+        lat: f64,
+        elevation_m: f32,
+        bearing_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        scale: f32,
+        visible: bool,
+        joint_matrices: Option<&[f32]>,
+    ) -> bool {
+        let key = Self::numeric_key(id);
+        let Some(model) = self.models.get_mut(&key) else {
+            return false;
+        };
+        model.lng = lng;
+        model.lat = lat;
+        model.altitude_m = elevation_m;
+        model.bearing_deg = bearing_deg;
+        model.pitch_deg = pitch_deg;
+        model.roll_deg = roll_deg;
+        model.scale = scale;
+        model.visible = visible;
+        if let Some(joints) = joint_matrices {
+            let count = joints.len() / 16;
+            if count > 0 {
+                model.joint_matrices.clear();
+                model.joint_matrices.extend_from_slice(&joints[..count * 16]);
+                model.joint_count = count as u32;
+            }
+        }
+        true
+    }
+
+    /// Toggles visibility of a numeric-ID scene model.
+    pub fn set_scene_model_visible(&mut self, id: u32, visible: bool) -> bool {
+        let key = Self::numeric_key(id);
+        let Some(model) = self.models.get_mut(&key) else {
+            return false;
+        };
+        model.visible = visible;
+        true
+    }
+
+    /// Removes a numeric-ID scene model. Returns `true` if one was removed.
+    pub fn remove_scene_model(&mut self, id: u32) -> bool {
+        self.models.remove(&Self::numeric_key(id)).is_some()
     }
 
     /// Updates a registered skinned model's geographic placement and joint matrices
@@ -457,11 +634,13 @@ impl RenderSubsystem for SceneModelSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::SceneModels]
+        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::SceneModels]
     }
 
     fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
         self.draw_records.clear();
+        self.shadow_records_near.clear();
+        self.shadow_records_far.clear();
         self.joint_bytes.clear();
         self.prepared_draws.clear();
         if self.models.is_empty() {
@@ -470,14 +649,16 @@ impl RenderSubsystem for SceneModelSubsystem {
 
         let mut joint_offset: u32 = 0;
         for (id, model) in &self.models {
-            if !(model.scale > 0.0 && model.scale.is_finite()) {
+            if !model.visible || !(model.scale > 0.0 && model.scale.is_finite()) {
                 continue;
             }
-            let anchor = resolve_anchor(
+            let anchor = resolve_anchor_oriented(
                 model.lng,
                 model.lat,
                 model.altitude_m,
                 model.bearing_deg,
+                model.pitch_deg,
+                model.roll_deg,
                 model.scale,
                 &context.view.presentation,
                 context.view.camera.eye,
@@ -524,6 +705,21 @@ impl RenderSubsystem for SceneModelSubsystem {
                 self.draw_records.extend_from_slice(&0u32.to_le_bytes());
                 self.draw_records.extend_from_slice(&0u32.to_le_bytes());
 
+                if context.shadow.is_active {
+                    let near_m = map_geo::matrix::multiply(&context.shadow.near_light_proj_view, &composed);
+                    let far_m = map_geo::matrix::multiply(&context.shadow.far_light_proj_view, &composed);
+                    let tail_start = self.draw_records.len() - 64;
+                    let tail = &self.draw_records[tail_start..];
+                    for &v in &near_m {
+                        self.shadow_records_near.extend_from_slice(&(v as f32).to_le_bytes());
+                    }
+                    self.shadow_records_near.extend_from_slice(tail);
+                    for &v in &far_m {
+                        self.shadow_records_far.extend_from_slice(&(v as f32).to_le_bytes());
+                    }
+                    self.shadow_records_far.extend_from_slice(tail);
+                }
+
                 self.prepared_draws.push(PreparedDraw {
                     model_id: id.clone(),
                     primitive_index: prim_idx,
@@ -547,12 +743,17 @@ impl RenderSubsystem for SceneModelSubsystem {
         let mut rebuild_group = false;
         if self.draw_records.len() as u64 > self.draws_buffer.size() {
             let count = (self.draw_records.len() as u64 / SKINNED_SCENE_MODEL_DRAW_BYTES).next_power_of_two();
-            self.draws_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("skinned scene model draws"),
-                size: count * SKINNED_SCENE_MODEL_DRAW_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let make_buf = |label: &str| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: count * SKINNED_SCENE_MODEL_DRAW_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            self.draws_buffer = make_buf("skinned scene model draws");
+            self.shadow_draws_near_buffer = make_buf("skinned scene model shadow near");
+            self.shadow_draws_far_buffer = make_buf("skinned scene model shadow far");
             rebuild_group = true;
         }
         if self.joint_bytes.len() as u64 > self.joints_buffer.size() {
@@ -567,10 +768,16 @@ impl RenderSubsystem for SceneModelSubsystem {
         }
         if rebuild_group {
             self.draws_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.draws_buffer, &self.joints_buffer);
+            self.shadow_draws_near_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_near_buffer, &self.joints_buffer);
+            self.shadow_draws_far_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_far_buffer, &self.joints_buffer);
         }
 
         queue.write_buffer(&self.draws_buffer, 0, &self.draw_records);
         queue.write_buffer(&self.joints_buffer, 0, &self.joint_bytes);
+        if !self.shadow_records_near.is_empty() {
+            queue.write_buffer(&self.shadow_draws_near_buffer, 0, &self.shadow_records_near);
+            queue.write_buffer(&self.shadow_draws_far_buffer, 0, &self.shadow_records_far);
+        }
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
@@ -578,7 +785,30 @@ impl RenderSubsystem for SceneModelSubsystem {
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, _context: &FrameContext) {
-        if layer != RenderLayer::SceneModels || self.prepared_draws.is_empty() {
+        if self.prepared_draws.is_empty() {
+            return;
+        }
+        if matches!(layer, RenderLayer::ShadowCasters | RenderLayer::FarShadowCasters) {
+            if self.shadow_records_near.is_empty() {
+                return;
+            }
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.shadow_empty_group, &[]);
+            pass.set_bind_group(
+                1,
+                if layer == RenderLayer::ShadowCasters { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group },
+                &[],
+            );
+            for draw in &self.prepared_draws {
+                let Some(model) = self.models.get(&draw.model_id) else { continue };
+                let Some(prim) = model.primitives.get(draw.primitive_index) else { continue };
+                pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..prim.index_count, 0, draw.instance..draw.instance + 1);
+            }
+            return;
+        }
+        if layer != RenderLayer::SceneModels {
             return;
         }
         pass.set_bind_group(0, &self.standing_group, &[]);
@@ -657,5 +887,29 @@ mod tests {
         engine.render().expect("after remove");
         let after_remove = engine.read_pixels().expect("pixels");
         assert_eq!(baseline, after_remove, "removing model should restore baseline frame");
+
+        // Numeric-ID API: multiple models simultaneously with pitch/roll/visibility toggle.
+        engine
+            .set_scene_model_from_glb(1, &glb, 7.7491, 46.0207, 0.0, 15.0, 10.0, -5.0, 80.0, true)
+            .expect("load model 1");
+        engine
+            .set_scene_model_from_glb(2, &glb, 7.7493, 46.0207, 2.0, 90.0, 0.0, 12.0, 60.0, true)
+            .expect("load model 2");
+        engine.render().expect("two numeric models");
+        let two_models = engine.read_pixels().expect("pixels");
+        assert_ne!(baseline, two_models);
+
+        assert!(engine.set_scene_model_visible(1, false));
+        assert!(engine.set_scene_model_visible(2, false));
+        engine.render().expect("hidden numeric models");
+        assert_eq!(baseline, engine.read_pixels().expect("pixels"));
+
+        assert!(engine.update_scene_model(1, 7.7491, 46.0207, 5.0, 30.0, 5.0, 5.0, 80.0, true, Some(&joints)));
+        engine.render().expect("updated numeric model");
+        assert_ne!(baseline, engine.read_pixels().expect("pixels"));
+
+        assert!(engine.remove_scene_model(1));
+        assert!(engine.remove_scene_model(2));
+        assert!(!engine.remove_scene_model(1));
     }
 }

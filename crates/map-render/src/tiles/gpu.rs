@@ -129,15 +129,15 @@ impl ExtrudedGeometry {
     }
 
     /// Returns the index runs kept after removing every building whose feature
-    /// ID is in `hidden_ids`, or `None` when none of this tile's buildings match.
-    pub fn kept_index_runs(&self, hidden_ids: &std::collections::HashSet<u64>) -> Option<Vec<std::ops::Range<u32>>> {
-        if hidden_ids.is_empty() || self.building_ranges.is_empty() || self.index_count == 0 {
+    /// ID satisfies `is_hidden`, or `None` when none of this tile's buildings match.
+    pub fn kept_index_runs_with(&self, is_hidden: impl Fn(u64) -> bool) -> Option<Vec<std::ops::Range<u32>>> {
+        if self.building_ranges.is_empty() || self.index_count == 0 {
             return None;
         }
         let mut excluded: Vec<(u32, u32)> = self
             .building_ranges
             .iter()
-            .filter(|r| r.index_count > 0 && hidden_ids.contains(&r.feature_id))
+            .filter(|r| r.index_count > 0 && is_hidden(r.feature_id))
             .map(|r| (r.index_start.min(self.index_count), r.index_start.saturating_add(r.index_count).min(self.index_count)))
             .filter(|&(start, end)| end > start)
             .collect();
@@ -159,6 +159,15 @@ impl ExtrudedGeometry {
             kept.push(cursor..self.index_count);
         }
         Some(kept)
+    }
+
+    /// Returns the index runs kept after removing every building whose feature
+    /// ID is in `hidden_ids`, or `None` when none of this tile's buildings match.
+    pub fn kept_index_runs(&self, hidden_ids: &std::collections::HashSet<u64>) -> Option<Vec<std::ops::Range<u32>>> {
+        if hidden_ids.is_empty() {
+            return None;
+        }
+        self.kept_index_runs_with(|id| hidden_ids.contains(&id))
     }
 }
 

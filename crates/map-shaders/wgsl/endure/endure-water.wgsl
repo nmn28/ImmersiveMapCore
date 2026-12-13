@@ -1,0 +1,277 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+// requires: endure-common.wgsl
+
+// Procedural Endure water shader covering all 4 regimes:
+//   material_id = 16: Lake (2-cascade wind ripples + deep tint)
+//   material_id = 17: Pool (Snell-refracted 1.6m ceramic tile grid 0.28m, dual Voronoi caustics,
+//                     Beer-Lambert absorption, night underwater glow)
+//   material_id = 39: River (dual phase-shifted flow map + fine ripples)
+//   material_id = 40/41: Ocean / Dynamic ocean (3 rotated wave cascades 160m/53m/17m,
+//                     crest emerald SSS, wind-scaled whitecap foam, Schlick Fresnel F0=0.02
+//                     physical sky reflection, GGX sun glint, moon shimmer)
+// Plus procedural seasonal ice (Voronoi parallax cracks, glacial Beer-Lambert tint, snow blanket)
+// and outer distance feather (540m..860m).
+
+struct EndureWaterCamera {
+    projectionView: mat4x4f,
+    // xyz = camera eye in render world units, w = metersPerWorldUnit.
+    cameraPos: vec4f,
+}
+
+struct EndureWaterTile {
+    // Maps tile-local Z-up metres -> render world space.
+    model: mat4x4f,
+    // xy = tile world-metre anchor offset for seamless cross-tile waves, z = worldUnitsPerMeter, w = pad.
+    originMetres: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> camera: EndureWaterCamera;
+@group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(1) @binding(0) var<uniform> tile: EndureWaterTile;
+
+struct WaterVertexIn {
+    @location(0) pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec3f,
+    @location(3) material_id: f32,
+}
+
+struct WaterVertexOut {
+    @builtin(position) clipPos: vec4f,
+    @location(0) worldPos: vec3f,
+    @location(1) worldNormal: vec3f,
+    @location(2) baseColor: vec3f,
+    @location(3) metrePos: vec2f,
+    @location(4) @interpolate(flat) materialId: u32,
+}
+
+fn waterHash22(p: vec2f) -> vec2f {
+    let h = vec2f(
+        dot(p, vec2f(127.1, 311.7)),
+        dot(p, vec2f(269.5, 183.3)),
+    );
+    return fract(sin(h) * 43758.5453);
+}
+
+// Returns (nearest distance, second-nearest minus nearest edge distance) for Voronoi caustics/cracks.
+fn voronoiMetrics(p: vec2f) -> vec2f {
+    let n = floor(p);
+    let f = fract(p);
+    var d1 = 8.0;
+    var d2 = 8.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = vec2f(f32(i), f32(j));
+            let o = waterHash22(n + g);
+            let r = g + o - f;
+            let d = dot(r, r);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    return vec2f(sqrt(d1), sqrt(d2) - sqrt(d1));
+}
+
+fn valueNoise2(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = facadeHash21(i + vec2f(0.0, 0.0));
+    let b = facadeHash21(i + vec2f(1.0, 0.0));
+    let c = facadeHash21(i + vec2f(0.0, 1.0));
+    let d = facadeHash21(i + vec2f(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn waveGradient(p: vec2f, wavelength: f32, angle: f32, speed: f32, t: f32) -> vec3f {
+    let c = cos(angle);
+    let s = sin(angle);
+    let dir = vec2f(c, s);
+    let k = 6.2831853 / max(wavelength, 0.5);
+    let phase = dot(p, dir) * k - t * speed;
+    let h = sin(phase);
+    let dh = cos(phase) * k;
+    return vec3f(dir.x * dh, dir.y * dh, h);
+}
+
+// GGX normal distribution specular lobe for crisp solar glint.
+fn ggxGlint(n: vec3f, v: vec3f, l: vec3f, roughness: f32) -> f32 {
+    let h = normalize(v + l);
+    let ndh = max(dot(n, h), 0.0);
+    let ndl = max(dot(n, l), 0.0);
+    let a = max(roughness * roughness, 0.002);
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.14159265 * denom * denom);
+    return d * ndl;
+}
+
+@vertex
+fn vs_main(in: WaterVertexIn) -> WaterVertexOut {
+    let worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    let nMat = mat3x3f(tile.model[0].xyz, tile.model[1].xyz, tile.model[2].xyz);
+
+    var out: WaterVertexOut;
+    out.clipPos = camera.projectionView * worldPos4;
+    out.worldPos = worldPos4.xyz;
+    out.worldNormal = normalize(nMat * in.normal);
+    out.baseColor = in.color;
+    out.metrePos = tile.originMetres.xy + in.pos.xy;
+    out.materialId = u32(max(in.material_id, 0.0) + 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
+    let uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
+    let uDusk = clamp(env.sunColorAndDusk.w, 0.0, 1.0);
+    let t = env.fogParams.w;
+    let snowDepth = clamp(env.fogParams.y, 0.0, 1.0);
+    let lightningFlash = max(env.fxParams.z, 0.0);
+
+    let windSpeed = max(env.waterParams1.x, 0.5);
+    let swellHeight = clamp(env.waterParams1.y, 0.0, 5.0);
+    let rainIntensity = clamp(env.waterParams1.z, 0.0, 1.0);
+
+    let sunDir = normalize(env.sunDirAndNight.xyz);
+    let viewVecWorld = camera.cameraPos.xyz - in.worldPos;
+    let distWorld = length(viewVecWorld);
+    let viewDir = viewVecWorld / max(distWorld, 1e-6);
+    let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    let camDist = distWorld * metersPerUnit;
+
+    let p = in.metrePos;
+    let windDir = normalize(env.windVecAndPad.xy + vec2f(0.8, 0.6));
+    let windAngle = atan2(windDir.y, windDir.x);
+
+    var waterNormal = normalize(in.worldNormal);
+    var bodyColor = in.baseColor;
+    var crestFoam = 0.0;
+    var sssAmount = 0.0;
+    var poolEmissive = vec3f(0.0);
+    var roughness = 0.06;
+    var iceAmount = env.waterParams0.x;
+
+    if (in.materialId == 17u) {
+        // Swimming pool: Snell-refracted 1.6m depth ceramic tile grid (0.28m) + dual Voronoi caustics.
+        iceAmount = 0.0;
+        roughness = 0.04;
+        let rippleA = waveGradient(p, 1.8, 0.4, 2.2, t);
+        let rippleB = waveGradient(p, 0.9, 1.9, 3.1, t);
+        let slope = (rippleA.xy * 0.025 + rippleB.xy * 0.018) * (1.0 + rainIntensity * 0.7);
+        waterNormal = normalize(vec3f(-slope.x, -slope.y, 1.0));
+
+        // Snell refraction (air n=1.0 -> water n=1.333) to 1.6m pool floor.
+        let refrDir = refract(-viewDir, waterNormal, 0.75);
+        let floorShift = refrDir.xy * (1.6 / max(-refrDir.z, 0.25));
+        let floorPos = p + floorShift;
+        let tileUv = fract(floorPos / 0.28);
+        let grout = smoothstep(0.04, 0.07, tileUv.x) * smoothstep(0.04, 0.07, tileUv.y)
+                  * smoothstep(0.04, 0.07, 1.0 - tileUv.x) * smoothstep(0.04, 0.07, 1.0 - tileUv.y);
+        let ceramic = mix(vec3f(0.75, 0.88, 0.94), vec3f(0.24, 0.72, 0.86), grout);
+
+        // Dual Voronoi caustics.
+        let c1 = voronoiMetrics(floorPos * 1.15 + vec2f(t * 0.35, t * 0.22));
+        let c2 = voronoiMetrics(floorPos * 1.65 - vec2f(t * 0.28, -t * 0.31));
+        let caustic = pow(clamp(1.0 - min(c1.y, c2.y) * 2.4, 0.0, 1.0), 3.0);
+
+        // Beer-Lambert absorption over optical path length.
+        let pathLen = 1.6 / max(-refrDir.z, 0.35);
+        let transmittance = exp(-pathLen * vec3f(0.32, 0.10, 0.05));
+        bodyColor = (ceramic + vec3f(0.45, 0.75, 0.85) * caustic * 0.75) * transmittance;
+        poolEmissive = vec3f(0.08, 0.42, 0.56) * uNight * (0.65 + 0.35 * caustic);
+    } else if (in.materialId == 39u) {
+        // River: dual phase-shifted flow map + fine ripples.
+        iceAmount = env.waterParams0.y;
+        roughness = 0.08;
+        let flowDir = windDir;
+        let p0 = fract(t * 0.18);
+        let p1 = fract(t * 0.18 + 0.5);
+        let blend = abs(2.0 * p0 - 1.0);
+        let flow0 = waveGradient(p - flowDir * p0 * 14.0, 5.5, windAngle, 2.0, t);
+        let flow1 = waveGradient(p - flowDir * p1 * 14.0, 5.5, windAngle + 0.25, 2.0, t);
+        let fine = waveGradient(p, 1.4, windAngle - 0.65, 3.8, t);
+        let slope = mix(flow0.xy, flow1.xy, blend) * 0.05 + fine.xy * 0.025;
+        waterNormal = normalize(vec3f(-slope.x, -slope.y, 1.0));
+        bodyColor = mix(in.baseColor, vec3f(0.06, 0.19, 0.24), 0.55);
+    } else if (in.materialId == 40u || in.materialId == 41u) {
+        // Ocean / Dynamic Ocean: 3 rotated wave cascades (160m / 53m / 17m).
+        iceAmount = env.waterParams0.z;
+        roughness = 0.055 + clamp(windSpeed * 0.004, 0.0, 0.08);
+        let amp = 0.55 + swellHeight * 0.45 + windSpeed * 0.04;
+        let w0 = waveGradient(p, 160.0, windAngle, 1.15, t);
+        let w1 = waveGradient(p, 53.0, windAngle + 0.52, 1.85, t);
+        let w2 = waveGradient(p, 17.0, windAngle - 0.68, 2.95, t);
+        let detail = waveGradient(p, 4.2, windAngle + 1.12, 4.4, t);
+        let slope = (w0.xy * 0.16 + w1.xy * 0.13 + w2.xy * 0.10 + detail.xy * 0.05) * amp;
+        waterNormal = normalize(vec3f(-slope.x, -slope.y, 1.0));
+
+        let crest = clamp((w0.z * 0.45 + w1.z * 0.35 + w2.z * 0.20) * 0.5 + 0.5, 0.0, 1.0);
+        // Crest emerald subsurface scattering.
+        sssAmount = pow(crest, 2.2) * (0.35 + 0.65 * max(dot(viewDir, -sunDir), 0.0));
+        // Wind-scaled whitecap foam.
+        let foamNoise = valueNoise2(p * 0.18 + windDir * t * 0.6);
+        let foamThresh = clamp(0.86 - windSpeed * 0.028 - swellHeight * 0.05, 0.32, 0.88);
+        crestFoam = smoothstep(foamThresh, foamThresh + 0.16, crest * 0.72 + foamNoise * 0.45);
+        bodyColor = mix(vec3f(0.015, 0.08, 0.16), in.baseColor, 0.30);
+    } else {
+        // Lake (16) and fallback: 2-cascade wind ripples + deep tint.
+        iceAmount = env.waterParams0.x;
+        roughness = 0.07;
+        let w0 = waveGradient(p, 11.0, windAngle, 1.9, t);
+        let w1 = waveGradient(p, 3.6, windAngle + 0.95, 3.1, t);
+        let amp = 0.45 + windSpeed * 0.06;
+        let slope = (w0.xy * 0.06 + w1.xy * 0.04) * amp;
+        waterNormal = normalize(vec3f(-slope.x, -slope.y, 1.0));
+        bodyColor = mix(vec3f(0.03, 0.13, 0.21), in.baseColor, 0.45);
+    }
+
+    // Schlick Fresnel (F0 = 0.02) physical sky reflection + GGX sun glint + moon shimmer.
+    let nDotV = max(dot(waterNormal, viewDir), 0.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - nDotV, 5.0);
+    let reflDir = reflect(-viewDir, waterNormal);
+    let skyRefl = evalPhysicalSky(vec3f(reflDir.xy, max(reflDir.z, 0.02)), sunDir, uNight, uDusk);
+
+    let dayMask = 1.0 - uNight;
+    let sunGlint = ggxGlint(waterNormal, viewDir, sunDir, roughness) * env.sunColorAndDusk.rgb * 0.45 * dayMask;
+    let moonDir = normalize(vec3f(-sunDir.x, -sunDir.y, max(abs(sunDir.z), 0.4)));
+    let moonShimmer = ggxGlint(waterNormal, viewDir, moonDir, roughness * 1.4) * vec3f(0.45, 0.58, 0.82) * 0.22 * uNight;
+
+    let ambient = env.ambientColorAndHour.rgb;
+    let ndotl = max(dot(waterNormal, sunDir), 0.0);
+    let direct = env.sunColorAndDusk.rgb * ndotl;
+    let flash = vec3f(0.82, 0.88, 1.0) * lightningFlash * 0.45;
+
+    let sssColor = vec3f(0.04, 0.48, 0.42) * sssAmount * (0.25 + 0.75 * dayMask);
+    var surfaceColor = mix(bodyColor * (ambient + direct * 0.55) + sssColor, skyRefl, fresnel)
+                     + sunGlint + moonShimmer + poolEmissive + flash;
+
+    // Whitecap foam overlay.
+    let foamShade = vec3f(0.90, 0.95, 0.98) * (ambient + direct * 0.8 + flash);
+    surfaceColor = mix(surfaceColor, foamShade, clamp(crestFoam, 0.0, 0.85));
+
+    // Procedural seasonal ice: Voronoi parallax cracks, glacial Beer-Lambert tint, snow blanket.
+    let iceCov = clamp(iceAmount, 0.0, 1.0);
+    if (iceCov > 0.01) {
+        let iceThick = max(env.waterParams0.w, 0.05);
+        let icePatch = valueNoise2(p * 0.025 + vec2f(3.1, 7.4));
+        let iceMask = smoothstep(1.0 - iceCov - 0.12, 1.0 - iceCov + 0.12, icePatch);
+        let parallaxOffset = -viewDir.xy * (0.14 * min(iceThick, 1.0));
+        let cracks = voronoiMetrics((p + parallaxOffset) * 0.22);
+        let crackLine = 1.0 - smoothstep(0.015, 0.065, cracks.y);
+        let glacialTint = exp(-iceThick * vec3f(0.55, 0.16, 0.06)) * vec3f(0.76, 0.89, 0.96);
+        var iceColor = mix(glacialTint, vec3f(0.95, 0.98, 1.0), crackLine * 0.65);
+        iceColor = mix(iceColor, vec3f(0.93, 0.96, 0.99), snowDepth * 0.75);
+        let iceLit = iceColor * (ambient + direct * 0.85 + flash) + skyRefl * 0.18 * fresnel;
+        surfaceColor = mix(surfaceColor, iceLit, iceMask);
+    }
+
+    surfaceColor = endureDistanceFog(surfaceColor, camDist, env);
+    let outerFeather = 1.0 - smoothstep(540.0, 860.0, camDist);
+    return vec4f(surfaceColor, outerFeather);
+}

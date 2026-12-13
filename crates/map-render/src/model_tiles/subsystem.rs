@@ -132,7 +132,7 @@ impl ModelTileSubsystem {
         self.pending_tiles.clear();
         self.detail = None;
         self.rise = ExtrusionRise::new();
-        self.replaced_buildings.lock().expect("not poisoned").clear();
+        self.replaced_buildings.lock().expect("not poisoned").clear_model_archive();
         self.store = location.map(|loc| {
             let source = ModelTileSource::new(&loc, self.cache_dir.as_deref(), self.settings.disk_cache_bytes);
             ModelTileStore::new(
@@ -211,10 +211,10 @@ impl RenderSubsystem for ModelTileSubsystem {
         self.draw_items.clear();
         self.draw_records.clear();
         self.pending_tiles.clear();
-        let mut replaced = ReplacedBuildings::default();
+        let mut replaced_by_zoom: HashMap<u32, HashSet<u64>> = HashMap::new();
 
         let Some(store) = &mut self.store else {
-            *self.replaced_buildings.lock().expect("not poisoned") = replaced;
+            self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
             return;
         };
 
@@ -288,7 +288,7 @@ impl RenderSubsystem for ModelTileSubsystem {
         });
 
         if drawn.is_empty() {
-            *self.replaced_buildings.lock().expect("not poisoned") = replaced;
+            self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
             return;
         }
 
@@ -329,7 +329,11 @@ impl RenderSubsystem for ModelTileSubsystem {
 
             // Record replaced buildings only for model tiles actually drawn this frame.
             if named_tiles.insert(mesh.tile) {
-                replaced.form_union(&mesh.replaced_buildings);
+                for (&zoom, ids) in &mesh.replaced_buildings {
+                    if !ids.is_empty() {
+                        replaced_by_zoom.entry(zoom).or_default().extend(ids.iter().copied());
+                    }
+                }
             }
 
             if !frustum.is_sphere_visible(center, radius) {
@@ -361,7 +365,7 @@ impl RenderSubsystem for ModelTileSubsystem {
             });
         }
 
-        *self.replaced_buildings.lock().expect("not poisoned") = replaced;
+        self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
 
         if self.draw_records.is_empty() {
             return;

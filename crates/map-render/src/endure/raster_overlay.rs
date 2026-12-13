@@ -12,10 +12,16 @@
 //! - Flat Mercator tile quads AND 8×8 subdivided globe/unroll curvature grids
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read};
-use std::sync::{Arc, Mutex, mpsc};
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use map_camera::SurfaceMode;
 use wgpu::util::DeviceExt;
@@ -55,6 +61,7 @@ struct RasterTileKey {
     y: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct FetchJob {
     key: RasterTileKey,
     url: String,
@@ -245,7 +252,10 @@ pub(crate) struct RasterOverlayRenderer {
     in_flight: HashSet<RasterTileKey>,
     failed_at: HashMap<RasterTileKey, Instant>,
 
+    #[cfg(not(target_arch = "wasm32"))]
     job_tx: Option<mpsc::Sender<FetchJob>>,
+    #[cfg(target_arch = "wasm32")]
+    done_tx: Option<mpsc::Sender<FetchOutcome>>,
     done_rx: Option<mpsc::Receiver<FetchOutcome>>,
 
     prepared_draws: Vec<PreparedRasterDraw>,
@@ -373,12 +383,16 @@ impl RasterOverlayRenderer {
             tiles: HashMap::new(),
             in_flight: HashSet::new(),
             failed_at: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             job_tx: None,
+            #[cfg(target_arch = "wasm32")]
+            done_tx: None,
             done_rx: None,
             prepared_draws: Vec::new(),
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn ensure_workers(&mut self) {
         if self.job_tx.is_some() {
             return;
@@ -421,6 +435,16 @@ impl RasterOverlayRenderer {
                 });
         }
         self.job_tx = Some(job_tx);
+        self.done_rx = Some(done_rx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn ensure_workers(&mut self) {
+        if self.done_tx.is_some() {
+            return;
+        }
+        let (done_tx, done_rx) = mpsc::channel::<FetchOutcome>();
+        self.done_tx = Some(done_tx);
         self.done_rx = Some(done_rx);
     }
 
@@ -734,10 +758,26 @@ impl RasterOverlayRenderer {
 
         if !to_request.is_empty() {
             self.ensure_workers();
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(tx) = &self.job_tx {
                 for (key, url) in to_request {
                     self.in_flight.insert(key.clone());
                     let _ = tx.send(FetchJob { key, url });
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(done_tx) = &self.done_tx {
+                for (key, url) in to_request {
+                    self.in_flight.insert(key.clone());
+                    let tx = done_tx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result = match crate::wasm_fetch::fetch_bytes(&url, None).await {
+                            Ok(resp) if resp.status == 200 => decode_raster_rgba(&resp.body),
+                            Ok(resp) => Err(format!("HTTP {}", resp.status)),
+                            Err(err) => Err(err),
+                        };
+                        let _ = tx.send(FetchOutcome { key, result });
+                    });
                 }
             }
         }

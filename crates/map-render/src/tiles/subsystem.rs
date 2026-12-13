@@ -40,7 +40,8 @@
 //! bound at strength zero), and the sphere.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
 use map_geo::matrix;
@@ -67,6 +68,7 @@ use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
 use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
 use crate::render_layer::RenderLayer;
+use crate::webgl2_data::{DataTextureBuffer, DynamicDrawBuffer};
 
 /// The rank-depth constants (`GlobeSurfaceDepthRank`, `RoadRankDepth`).
 mod depth_rank {
@@ -287,8 +289,81 @@ pub struct TileStats {
     pub loading: bool,
 }
 
+enum PaletteStore {
+    Storage(wgpu::Buffer),
+    DataTexture(DataTextureBuffer),
+}
+
+enum TileDrawsStore {
+    Storage(wgpu::Buffer),
+    Dynamic(DynamicDrawBuffer),
+}
+
+impl TileDrawsStore {
+    fn new(device: &wgpu::Device, label: &str, records: u64, is_webgl2: bool) -> Self {
+        if is_webgl2 {
+            Self::Dynamic(DynamicDrawBuffer::new(device, label, pipelines::TILE_DRAW_BYTES, records.max(64)))
+        } else {
+            Self::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: records.max(64) * pipelines::TILE_DRAW_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        }
+    }
+
+    fn bind_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
+        let resource = match self {
+            Self::Storage(buffer) => buffer.as_entire_binding(),
+            Self::Dynamic(dyn_buf) => dyn_buf.binding_resource(),
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile draws"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource }],
+        })
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Storage(buffer) => {
+                let mut recreated = false;
+                if bytes.len() as u64 > buffer.size() {
+                    let count = (bytes.len() as u64 / pipelines::TILE_DRAW_BYTES).next_power_of_two();
+                    *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("tile draws"),
+                        size: count.max(64) * pipelines::TILE_DRAW_BYTES,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    recreated = true;
+                }
+                queue.write_buffer(buffer, 0, bytes);
+                recreated
+            }
+            Self::Dynamic(dyn_buf) => dyn_buf.write_packed_records(device, queue, bytes),
+        }
+    }
+
+    fn bind_for_draw(&self, pass: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup, instance: u32) -> std::ops::Range<u32> {
+        match self {
+            Self::Storage(_) => instance..instance + 1,
+            Self::Dynamic(dyn_buf) => {
+                pass.set_bind_group(1, group, &[dyn_buf.offset_of(instance)]);
+                0..1
+            }
+        }
+    }
+}
+
 pub struct FlatTilesSubsystem {
     device: wgpu::Device,
+    queue: wgpu::Queue,
+    is_webgl2: bool,
     /// Where the frame's label sources go for the labels, when the map draws them.
     label_sources: Option<SharedLabelSources>,
     /// The atlas of the system's glyphs, when the text is set with the host's fonts.
@@ -318,8 +393,8 @@ pub struct FlatTilesSubsystem {
     cap_colors: [[f32; 4]; 2],
     /// The style's tree colours, which the trees' frame reads.
     tree_palette: map_style::style::TreePalette,
-    /// The buffer the frame's palette is written to.
-    palette_buffer: wgpu::Buffer,
+    /// The storage buffer (WebGPU/native) or Rgba32Float data texture (WebGL2) holding the frame's palette.
+    palette_store: PaletteStore,
     /// Whether the plane's horizon backdrop is laid (off for the debug view of uncovered ground).
     lays_backdrop: bool,
     /// Whether the far rings' targets are drawn (off: the debug measure of what they cost).
@@ -341,7 +416,7 @@ pub struct FlatTilesSubsystem {
     relief_sampler: wgpu::Sampler,
     relief_bind_groups: HashMap<(TileKey, TileKey), wgpu::BindGroup>,
     relief_placement_draws: Vec<ReliefPlacementDraw>,
-    draws_buffer: wgpu::Buffer,
+    draws_store: TileDrawsStore,
     draws_group: wgpu::BindGroup,
     records: Vec<u8>,
 
@@ -354,13 +429,14 @@ pub struct FlatTilesSubsystem {
     standing_group: wgpu::BindGroup,
     building_fog_buffer: wgpu::Buffer,
     empty_lifts: wgpu::BindGroup,
+    _empty_lifts_tex: Option<DataTextureBuffer>,
     extrusion: ExtrusionSettings,
     rise: ExtrusionRise<buildings::Square>,
     building_draws: Vec<BuildingDraw>,
     shadow_draws_near: Vec<u8>,
     shadow_draws_far: Vec<u8>,
-    shadow_draws_near_buffer: wgpu::Buffer,
-    shadow_draws_far_buffer: wgpu::Buffer,
+    shadow_draws_near_store: TileDrawsStore,
+    shadow_draws_far_store: TileDrawsStore,
     shadow_draws_near_group: wgpu::BindGroup,
     shadow_draws_far_group: wgpu::BindGroup,
     linear_sampler: wgpu::Sampler,
@@ -406,10 +482,6 @@ fn texel(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, value: [u8; 4]
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn draws_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tile draws"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] })
-}
-
 /// The trees' tile uniforms, `slots` of them, and their group, bound at a slot's offset per draw.
 fn tree_tiles(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, slots: u64) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("tree tiles"), size: slots.max(1) * trees::TREE_TILE_SLOT_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -419,10 +491,6 @@ fn tree_tiles(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, slots: u64)
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: 0, size: wgpu::BufferSize::new(trees::TREE_TILE_BYTES) }) }],
     });
     (buffer, group)
-}
-
-fn draws_buffer(device: &wgpu::Device, records: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some("tile draws"), size: records.max(64) * pipelines::TILE_DRAW_BYTES, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
 }
 
 /// The view depth of the ground point under the centre of the screen, 0
@@ -619,6 +687,10 @@ impl FlatTilesSubsystem {
         fn buffer(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
         }
+        let palette_entry = match &self.palette_store {
+            PaletteStore::Storage(b) => buffer(9, b),
+            PaletteStore::DataTexture(t) => wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t.view()) },
+        };
         self.frame_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tile frame"),
             layout: &self.pipelines.frame_layout,
@@ -632,7 +704,7 @@ impl FlatTilesSubsystem {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
-                buffer(9, &self.palette_buffer),
+                palette_entry,
             ],
         });
     }
@@ -641,8 +713,9 @@ impl FlatTilesSubsystem {
     /// clip-distance variant `clip_distances` says the device runs, the
     /// trees standing in them with `tree_model` (`map_assets::TREE_MODEL`
     /// as the host ships it; none without, or with a model that does not read).
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, loader: TileLoader, clip_distances: bool, tree_model: Option<&[u8]>, cache_dir: Option<&std::path::Path>, settings: &crate::settings::MapSettings, shadows: &crate::shadows::ShadowResources) -> FlatTilesSubsystem {
-        let pipelines = FlatTilePipelines::new(device, formats, clip_distances);
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, loader: TileLoader, clip_distances: bool, is_webgl2: bool, tree_model: Option<&[u8]>, cache_dir: Option<&std::path::Path>, settings: &crate::settings::MapSettings, shadows: &crate::shadows::ShadowResources) -> FlatTilesSubsystem {
+        let pipelines = FlatTilePipelines::new(device, formats, clip_distances, is_webgl2);
         let camera_buffer = zeroed_uniform(device, "tile camera", pipelines::CAMERA_BYTES);
         let overview_fade_buffer = zeroed_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES);
         let globe_buffer = zeroed_uniform(device, "globe", globe::GLOBE_FRAME_BYTES);
@@ -652,12 +725,20 @@ impl FlatTilesSubsystem {
             wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
         }
         // The frame's palette, written each frame in `update`.
-        let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tile palette"),
-            size: pipelines::PALETTE_CAPACITY as u64 * pipelines::PALETTE_COLOR_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let palette_store = if is_webgl2 {
+            PaletteStore::DataTexture(DataTextureBuffer::new(device, "tile palette tex", pipelines::PALETTE_CAPACITY))
+        } else {
+            PaletteStore::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tile palette"),
+                size: pipelines::PALETTE_CAPACITY as u64 * pipelines::PALETTE_COLOR_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        };
+        let frame_palette_entry = match &palette_store {
+            PaletteStore::Storage(b) => buffer(9, b),
+            PaletteStore::DataTexture(t) => wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t.view()) },
+        };
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tile frame"),
             layout: &pipelines.frame_layout,
@@ -671,7 +752,7 @@ impl FlatTilesSubsystem {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&linear) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
-                buffer(9, &palette_buffer),
+                frame_palette_entry,
             ],
         });
         // The relief's empty group (`GroundReliefGpu.bindEmpty`): every class's layout carries it.
@@ -716,14 +797,18 @@ impl FlatTilesSubsystem {
                 index_format: wgpu::IndexFormat::Uint16,
             }
         });
-        let draws_buffer = draws_buffer(device, 1024);
-        let draws_group = draws_group(device, &pipelines.draw_layout, &draws_buffer);
+        let draws_store = TileDrawsStore::new(device, "tile draws", 1024, is_webgl2);
+        let draws_group = draws_store.bind_group(device, &pipelines.draw_layout);
         // The buildings' frame: the tiles' camera and ground fog, a fog of
         // their own, the shadows as the ground has them, the trees' frame
         // (zero until the trees are drawn).
-        let building_pipelines = BuildingPipelines::new(device, formats, &pipelines.draw_layout);
+        let building_pipelines = BuildingPipelines::new(device, formats, &pipelines.draw_layout, is_webgl2);
         let building_fog_buffer = zeroed_uniform(device, "building fog", pipelines::GROUND_FOG_BYTES);
         let tree_frame_buffer = zeroed_uniform(device, "tree frame", buildings::TREE_FRAME_BYTES);
+        let standing_palette_entry = match &palette_store {
+            PaletteStore::Storage(b) => buffer(7, b),
+            PaletteStore::DataTexture(t) => wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(t.view()) },
+        };
         let standing_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("standing frame"),
             layout: &building_pipelines.standing_frame_layout,
@@ -735,21 +820,37 @@ impl FlatTilesSubsystem {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
                 buffer(5, &fog_buffer),
                 buffer(6, &tree_frame_buffer),
-                buffer(7, &palette_buffer),
+                standing_palette_entry,
             ],
         });
-        let shadow_draws_near_buffer = self::draws_buffer(device, 64);
-        let shadow_draws_far_buffer = self::draws_buffer(device, 64);
-        let shadow_draws_near_group = self::draws_group(device, &pipelines.draw_layout, &shadow_draws_near_buffer);
-        let shadow_draws_far_group = self::draws_group(device, &pipelines.draw_layout, &shadow_draws_far_buffer);
-        let no_lifts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("building lifts empty"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let shadow_draws_near_store = TileDrawsStore::new(device, "building shadow near", 64, is_webgl2);
+        let shadow_draws_far_store = TileDrawsStore::new(device, "building shadow far", 64, is_webgl2);
+        let shadow_draws_near_group = shadow_draws_near_store.bind_group(device, &pipelines.draw_layout);
+        let shadow_draws_far_group = shadow_draws_far_store.bind_group(device, &pipelines.draw_layout);
         let lift_uniform = zeroed_uniform(device, "building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES);
-        let empty_lifts = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("building lifts empty"), layout: &building_pipelines.lifts_layout, entries: &[buffer(0, &no_lifts), buffer(1, &lift_uniform)] });
+        let (empty_lifts, empty_lifts_tex) = if is_webgl2 {
+            let tex = DataTextureBuffer::new(device, "building lifts empty tex", 1);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("building lifts empty webgl2"),
+                layout: &building_pipelines.lifts_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) },
+                    buffer(1, &lift_uniform),
+                ],
+            });
+            (bg, Some(tex))
+        } else {
+            let no_lifts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("building lifts empty"), size: 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("building lifts empty"), layout: &building_pipelines.lifts_layout, entries: &[buffer(0, &no_lifts), buffer(1, &lift_uniform)] });
+            (bg, None)
+        };
         let tree_pipelines = TreePipelines::new(device, formats, &building_pipelines.standing_frame_layout);
-        let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
+        let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes, is_webgl2).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_pipelines.tile_layout, 16);
         let mut subsystem = FlatTilesSubsystem {
             device: device.clone(),
+            queue: queue.clone(),
+            is_webgl2,
             label_sources: None,
             system_glyphs: None,
             pipelines,
@@ -767,7 +868,7 @@ impl FlatTilesSubsystem {
             caps,
             cap_colors: cap_colors(&settings.style),
             tree_palette: super::loader::tree_palette(&settings.style),
-            palette_buffer,
+            palette_store,
             lays_backdrop: true,
             draws_far_rings: true,
             cap_records: None,
@@ -786,7 +887,7 @@ impl FlatTilesSubsystem {
             relief_sampler,
             relief_bind_groups: HashMap::new(),
             relief_placement_draws: Vec::new(),
-            draws_buffer,
+            draws_store,
             draws_group,
             records: Vec::new(),
             placement_draws: Vec::new(),
@@ -795,13 +896,14 @@ impl FlatTilesSubsystem {
             standing_group,
             building_fog_buffer,
             empty_lifts,
+            _empty_lifts_tex: empty_lifts_tex,
             extrusion: settings.scene.extrusion,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
             shadow_draws_near: Vec::new(),
             shadow_draws_far: Vec::new(),
-            shadow_draws_near_buffer,
-            shadow_draws_far_buffer,
+            shadow_draws_near_store,
+            shadow_draws_far_store,
             shadow_draws_near_group,
             shadow_draws_far_group,
             linear_sampler: linear,
@@ -967,7 +1069,7 @@ impl FlatTilesSubsystem {
                         self.stats.glyph_seconds += started.elapsed().as_secs_f64();
                         Some(lease)
                     });
-                    match create_gpu_tile(&self.device, &self.pipelines.styles_layout, &self.building_pipelines.styles_layout, &prepared.arena, prepared.meta) {
+                    match create_gpu_tile(&self.device, &self.queue, &self.pipelines.styles_layout, &self.building_pipelines.styles_layout, &prepared.arena, prepared.meta, self.is_webgl2) {
                         Ok(gpu) => {
                             self.resident.insert(tile_key, Resident { gpu: Some(gpu), last_used: self.use_clock, stale, _glyphs: glyphs });
                             self.hidden_buildings.invalidate_tile(&tile_key);
@@ -1095,6 +1197,7 @@ impl FlatTilesSubsystem {
         let (Some(disp_view), Some(shad_view)) = (self.relief.tile_view(displacement), self.relief.tile_view(shading)) else {
             return;
         };
+        let occ_view = self.relief.occlusion_view(shading).unwrap_or(&self.relief_no_occlusion);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ground relief tile"),
             layout: &self.pipelines.relief_layout,
@@ -1109,7 +1212,7 @@ impl FlatTilesSubsystem {
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(disp_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(shad_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.relief_no_occlusion) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(occ_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.relief_sampler) },
             ],
         });
@@ -1446,7 +1549,7 @@ impl FlatTilesSubsystem {
         pass.set_pipeline(&self.tree_pipelines.tree);
         pass.set_bind_group(0, &self.standing_group, &[]);
         pass.set_vertex_buffer(0, model.buffer.slice(vertices..vertices + u64::from(level.vertex_count) * trees::TreeModelContents::VERTEX_STRIDE));
-        pass.set_index_buffer(model.buffer.slice(indices..indices + u64::from(level.index_count) * 2), wgpu::IndexFormat::Uint16);
+        pass.set_index_buffer(model.index_buffer().slice(indices..indices + u64::from(level.index_count) * 2), wgpu::IndexFormat::Uint16);
         for draw in &self.tree_draws {
             let Some(tree_geometry) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
             let (gpu, geometry) = tree_geometry;
@@ -1469,7 +1572,11 @@ impl FlatTilesSubsystem {
         }
         pass.set_pipeline(&self.building_pipelines.building_shadow);
         pass.set_bind_group(0, &self.building_pipelines.empty_group, &[]);
-        pass.set_bind_group(1, if cascade == 0 { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group }, &[]);
+        let shadow_store = if cascade == 0 { &self.shadow_draws_near_store } else { &self.shadow_draws_far_store };
+        let shadow_group = if cascade == 0 { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group };
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, shadow_group, &[]);
+        }
         pass.set_bind_group(2, &self.building_pipelines.empty_group, &[]);
         pass.set_bind_group(3, &self.empty_lifts, &[]);
         for (shadow_idx, draw) in self.building_draws.iter().enumerate() {
@@ -1479,15 +1586,25 @@ impl FlatTilesSubsystem {
             if matches!(indices, BuildingIndices::None) {
                 continue;
             }
-            let inst = shadow_idx as u32;
+            let instances = shadow_store.bind_for_draw(pass, shadow_group, shadow_idx as u32);
             pass.set_vertex_buffer(0, gpu.buffer.slice(extruded.vertex_offset..extruded.vertex_offset + extruded.vertex_byte_count));
             match indices {
                 BuildingIndices::Whole => {
-                    pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
-                    for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
-                        let end = end.min(extruded.index_count);
-                        if end > start {
-                            pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, inst..inst + 1);
+                    if self.is_webgl2 {
+                        pass.set_index_buffer(gpu.index_buffer().slice(extruded.index_offset..extruded.index_offset + extruded.index_byte_count), extruded.index_format);
+                        for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                            let end = end.min(extruded.index_count);
+                            if end > start {
+                                pass.draw_indexed(start..end, 0, instances.clone());
+                            }
+                        }
+                    } else {
+                        pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
+                        for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                            let end = end.min(extruded.index_count);
+                            if end > start {
+                                pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, instances.clone());
+                            }
                         }
                     }
                 }
@@ -1496,7 +1613,7 @@ impl FlatTilesSubsystem {
                     for (start, end) in buildings::quarter_runs(quarter_starts, (0, index_count), draw.quarters) {
                         let end = end.min(index_count);
                         if end > start {
-                            pass.draw_indexed(start..end, 0, inst..inst + 1);
+                            pass.draw_indexed(start..end, 0, instances.clone());
                         }
                     }
                 }
@@ -1512,7 +1629,9 @@ impl FlatTilesSubsystem {
         }
         pass.set_pipeline(&self.building_pipelines.building);
         pass.set_bind_group(0, &self.standing_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         pass.set_bind_group(3, &self.empty_lifts, &[]);
         for draw in &self.building_draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
@@ -1521,16 +1640,27 @@ impl FlatTilesSubsystem {
             if matches!(indices, BuildingIndices::None) {
                 continue;
             }
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
             pass.set_bind_group(2, &extruded.styles, &[]);
             pass.set_stencil_reference(draw.stencil);
             pass.set_vertex_buffer(0, gpu.buffer.slice(extruded.vertex_offset..extruded.vertex_offset + extruded.vertex_byte_count));
             match indices {
                 BuildingIndices::Whole => {
-                    pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
-                    for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
-                        let end = end.min(extruded.index_count);
-                        if end > start {
-                            pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, draw.instance..draw.instance + 1);
+                    if self.is_webgl2 {
+                        pass.set_index_buffer(gpu.index_buffer().slice(extruded.index_offset..extruded.index_offset + extruded.index_byte_count), extruded.index_format);
+                        for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                            let end = end.min(extruded.index_count);
+                            if end > start {
+                                pass.draw_indexed(start..end, 0, instances.clone());
+                            }
+                        }
+                    } else {
+                        pass.set_index_buffer(gpu.buffer.slice(..), extruded.index_format);
+                        for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                            let end = end.min(extruded.index_count);
+                            if end > start {
+                                pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, instances.clone());
+                            }
                         }
                     }
                 }
@@ -1539,7 +1669,7 @@ impl FlatTilesSubsystem {
                     for (start, end) in buildings::quarter_runs(quarter_starts, (0, index_count), draw.quarters) {
                         let end = end.min(index_count);
                         if end > start {
-                            pass.draw_indexed(start..end, 0, draw.instance..draw.instance + 1);
+                            pass.draw_indexed(start..end, 0, instances.clone());
                         }
                     }
                 }
@@ -1671,7 +1801,9 @@ impl FlatTilesSubsystem {
         }
         pass.set_pipeline(self.pipelines.sphere_placement(self.morph));
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         let mut bound = None;
         for &(instance, reference, cells) in &self.sphere_marks {
             let Some(grid) = self.grids.get(&cells) else { continue };
@@ -1680,8 +1812,9 @@ impl FlatTilesSubsystem {
                 pass.set_vertex_buffer(0, grid.vertices.slice(..));
                 pass.set_index_buffer(grid.indices.slice(..), grid.index_format);
             }
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, instance);
             pass.set_stencil_reference(reference);
-            pass.draw_indexed(0..grid.index_count, 0, instance..instance + 1);
+            pass.draw_indexed(0..grid.index_count, 0, instances);
         }
     }
 
@@ -1689,11 +1822,14 @@ impl FlatTilesSubsystem {
         let Some(records) = self.cap_records else { return };
         pass.set_pipeline(&self.pipelines.globe_cap);
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         for (cap, instance) in self.caps.iter().zip(records) {
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, instance);
             pass.set_vertex_buffer(0, cap.vertices.slice(..));
             pass.set_index_buffer(cap.indices.slice(..), cap.index_format);
-            pass.draw_indexed(0..cap.index_count, 0, instance..instance + 1);
+            pass.draw_indexed(0..cap.index_count, 0, instances);
         }
     }
 
@@ -1702,7 +1838,9 @@ impl FlatTilesSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         let (mut class, mut source, mut reference) = (None, None, None);
         for draw in &self.sphere_draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
@@ -1714,15 +1852,26 @@ impl FlatTilesSubsystem {
             if source != Some(draw.tile) {
                 source = Some(draw.tile);
                 pass.set_bind_group(2, styles, &[]);
-                pass.set_vertex_buffer(0, gpu.buffer.slice(..));
-                pass.set_index_buffer(gpu.buffer.slice(..), gpu.ground.index_format);
+                if self.is_webgl2 {
+                    pass.set_vertex_buffer(0, gpu.buffer.slice(gpu.ground.vertex_offset..gpu.ground.vertex_offset + gpu.ground.vertex_byte_count));
+                    pass.set_index_buffer(gpu.index_buffer().slice(gpu.ground.index_offset..gpu.ground.index_offset + gpu.ground.index_byte_count), gpu.ground.index_format);
+                } else {
+                    pass.set_vertex_buffer(0, gpu.buffer.slice(..));
+                    pass.set_index_buffer(gpu.buffer.slice(..), gpu.ground.index_format);
+                }
             }
             // The tile-priority reference, the source's zoom: every class tests equal to the planner's marks.
             if reference != Some(draw.stencil) {
                 reference = Some(draw.stencil);
                 pass.set_stencil_reference(draw.stencil);
             }
-            pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, draw.instance..draw.instance + 1);
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
+            if self.is_webgl2 {
+                let rel_start = draw.first_index.saturating_sub(gpu.ground.first_index());
+                pass.draw_indexed(rel_start..rel_start + draw.count, 0, instances);
+            } else {
+                pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, instances);
+            }
         }
     }
 
@@ -1731,7 +1880,9 @@ impl FlatTilesSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         pass.set_bind_group(2, &self.pipelines.placement_empty_group, &[]);
 
         // Pass 1: write the ground's depth behind the surface.
@@ -1755,7 +1906,8 @@ impl FlatTilesSubsystem {
                 pass.set_vertex_buffer(0, grid.vertices.slice(..));
                 pass.set_index_buffer(grid.indices.slice(..), grid.index_format);
             }
-            pass.draw_indexed(0..grid.index_count, 0, draw.instance..draw.instance + 1);
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
+            pass.draw_indexed(0..grid.index_count, 0, instances);
         }
 
         // Pass 2: mark the priority stencil bits tested against the ground depth.
@@ -1779,12 +1931,16 @@ impl FlatTilesSubsystem {
                 pass.set_vertex_buffer(0, grid.vertices.slice(..));
                 pass.set_index_buffer(grid.indices.slice(..), grid.index_format);
             }
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
             pass.set_stencil_reference(draw.stencil);
-            pass.draw_indexed(0..grid.index_count, 0, draw.instance..draw.instance + 1);
+            pass.draw_indexed(0..grid.index_count, 0, instances);
         }
 
         // Pass 3: reset depth to the cleared far plane so ground passes meet cleared depth.
         pass.set_pipeline(&self.pipelines.placement_depth_reset);
+        if self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[0]);
+        }
         pass.set_bind_group(3, &self.relief_group, &[0]);
         pass.draw(0..3, 0..1);
     }
@@ -1794,12 +1950,15 @@ impl FlatTilesSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         pass.set_bind_group(3, &self.relief_group, &[0]);
         let mut bound_pipeline: Option<(FlatTileClass, bool)> = None;
         let mut bound_relief: Option<Option<ReliefBinding>> = Some(None);
         let mut styles: Option<(TileKey, LayerRef)> = None;
         let mut buffer: Option<(TileKey, wgpu::IndexFormat)> = None;
+        let mut bound_layer_slice: Option<(TileKey, LayerRef)> = None;
         let mut reference = None;
         for draw in draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else {
@@ -1834,8 +1993,13 @@ impl FlatTilesSubsystem {
                 styles = Some((draw.tile, draw.layer));
                 pass.set_bind_group(2, group, &[]);
             }
-            // The tile's whole arena is bound once: a layer is reached by its first vertex and first index.
-            if buffer != Some((draw.tile, layer.index_format)) {
+            if self.is_webgl2 {
+                if bound_layer_slice != Some((draw.tile, draw.layer)) {
+                    bound_layer_slice = Some((draw.tile, draw.layer));
+                    pass.set_vertex_buffer(0, gpu.buffer.slice(layer.vertex_offset..layer.vertex_offset + layer.vertex_byte_count));
+                    pass.set_index_buffer(gpu.index_buffer().slice(layer.index_offset..layer.index_offset + layer.index_byte_count), layer.index_format);
+                }
+            } else if buffer != Some((draw.tile, layer.index_format)) {
                 if buffer.map(|bound| bound.0) != Some(draw.tile) {
                     pass.set_vertex_buffer(0, gpu.buffer.slice(..));
                 }
@@ -1846,7 +2010,13 @@ impl FlatTilesSubsystem {
                 reference = Some(draw.stencil);
                 pass.set_stencil_reference(draw.stencil);
             }
-            pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, draw.instance..draw.instance + 1);
+            let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
+            if self.is_webgl2 {
+                let rel_start = draw.first_index.saturating_sub(layer.first_index());
+                pass.draw_indexed(rel_start..rel_start + draw.count, 0, instances);
+            } else {
+                pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, instances);
+            }
         }
     }
 }
@@ -2005,26 +2175,25 @@ impl RenderSubsystem for FlatTilesSubsystem {
         queue.write_buffer(&self.globe_buffer, 0, &globe::globe_frame_bytes(&globe_uniform, &constants, &light, context.globe_handover));
         // The frame's palette, as the labels read it too.
         let colors = &context.palette[..context.palette.len().min(pipelines::PALETTE_CAPACITY * map_style::style::Palette::FRAME_FLOATS_PER_COLOR)];
-        queue.write_buffer(&self.palette_buffer, 0, &colors.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>());
+        let palette_bytes: Vec<u8> = colors.iter().flat_map(|value| value.to_le_bytes()).collect();
+        match &mut self.palette_store {
+            PaletteStore::Storage(buf) => queue.write_buffer(buf, 0, &palette_bytes),
+            PaletteStore::DataTexture(tex) => {
+                tex.write_bytes(&self.device, queue, &palette_bytes);
+            }
+        }
         let fade = overview_fade(context.pixels_per_point, context.planning_zoom, context.draw_width as f64, context.draw_height as f64, &view.camera.projection_view);
         queue.write_buffer(&self.overview_fade_buffer, 0, &fade.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>());
-        if self.records.len() as u64 > self.draws_buffer.size() {
-            self.draws_buffer = draws_buffer(&self.device, (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES).next_power_of_two());
-            self.draws_group = draws_group(&self.device, &self.pipelines.draw_layout, &self.draws_buffer);
-        }
-        if !self.records.is_empty() {
-            queue.write_buffer(&self.draws_buffer, 0, &self.records);
+        if self.draws_store.write(&self.device, queue, &self.records) {
+            self.draws_group = self.draws_store.bind_group(&self.device, &self.pipelines.draw_layout);
         }
         if !self.shadow_draws_near.is_empty() {
-            if self.shadow_draws_near.len() as u64 > self.shadow_draws_near_buffer.size() {
-                let count = (self.shadow_draws_near.len() as u64 / pipelines::TILE_DRAW_BYTES).next_power_of_two();
-                self.shadow_draws_near_buffer = draws_buffer(&self.device, count);
-                self.shadow_draws_near_group = draws_group(&self.device, &self.pipelines.draw_layout, &self.shadow_draws_near_buffer);
-                self.shadow_draws_far_buffer = draws_buffer(&self.device, count);
-                self.shadow_draws_far_group = draws_group(&self.device, &self.pipelines.draw_layout, &self.shadow_draws_far_buffer);
+            if self.shadow_draws_near_store.write(&self.device, queue, &self.shadow_draws_near) {
+                self.shadow_draws_near_group = self.shadow_draws_near_store.bind_group(&self.device, &self.pipelines.draw_layout);
             }
-            queue.write_buffer(&self.shadow_draws_near_buffer, 0, &self.shadow_draws_near);
-            queue.write_buffer(&self.shadow_draws_far_buffer, 0, &self.shadow_draws_far);
+            if self.shadow_draws_far_store.write(&self.device, queue, &self.shadow_draws_far) {
+                self.shadow_draws_far_group = self.shadow_draws_far_store.bind_group(&self.device, &self.pipelines.draw_layout);
+            }
         }
         if !self.relief_uniform_bytes.is_empty() {
             if self.relief_uniform_bytes.len() as u64 > self.relief_uniform_buffer.size() {
@@ -2065,10 +2234,13 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 }
                 pass.set_pipeline(&self.pipelines.placement);
                 pass.set_bind_group(0, &self.frame_group, &[]);
-                pass.set_bind_group(1, &self.draws_group, &[]);
+                if !self.is_webgl2 {
+                    pass.set_bind_group(1, &self.draws_group, &[]);
+                }
                 for &(instance, reference) in &self.placement_draws {
+                    let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, instance);
                     pass.set_stencil_reference(reference);
-                    pass.draw(0..6, instance..instance + 1);
+                    pass.draw(0..6, instances);
                 }
             }
             RenderLayer::BuildingExtrusion => {
@@ -2102,10 +2274,13 @@ mod tests {
         let run = |index_start, index_count, zoom_fade, flags| GroundStyleRun { index_start, index_count, zoom_fade, flags };
         let layer = GpuGeometryLayer {
             vertex_offset: 0,
+            vertex_byte_count: 0,
             index_offset: 0,
+            index_byte_count: 0,
             index_count: 30,
             index_format: wgpu::IndexFormat::Uint16,
             styles: None,
+            _styles_textures: Vec::new(),
             runs: vec![run(0, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(6, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(12, 6, [16.0, 17.0], RUN_ALPHA_OPAQUE), run(18, 12, [0.0, 0.0], RUN_ALPHA_OPAQUE)],
             is_flattened: false,
             road_styles: Vec::new(),

@@ -6,6 +6,7 @@
 //! lookup, ASTC native upload with RGBA8 CPU-decode fallback, GPU pipeline and
 //! draw encoding, and replaced-building tracking.
 
+pub mod cull;
 pub mod gpu;
 pub mod planner;
 pub mod source;
@@ -17,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use model_tile::ModelTileElement;
 
+pub use cull::{ModelTileCullParams, cull_model_tile_triangles_cpu};
 pub use planner::{
     ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, WantedTile,
 };

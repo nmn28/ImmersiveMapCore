@@ -17,6 +17,7 @@ use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::buildings::ExtrusionRise;
 use crate::tiles::pipelines::stencil;
+use crate::webgl2_data::DynamicDrawBuffer;
 
 use super::gpu::{GpuModelTile, MODEL_TILE_DRAW_BYTES, ModelTilePipelines};
 use super::planner::{ModelTileDetail, ModelTileId, ModelTilePlanner, ModelTileState, WantedTile};
@@ -30,34 +31,67 @@ struct ModelTileDrawItem {
     is_rising: bool,
 }
 
-fn make_draws_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("model tile draws"),
-        size: count.max(16) * MODEL_TILE_DRAW_BYTES,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+enum ModelDrawsStore {
+    Storage(wgpu::Buffer),
+    Dynamic(DynamicDrawBuffer),
 }
 
-fn make_draws_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("model tile draws"),
-        layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
-    })
+impl ModelDrawsStore {
+    fn new(device: &wgpu::Device, count: u64, is_webgl2: bool) -> Self {
+        if is_webgl2 {
+            Self::Dynamic(DynamicDrawBuffer::new(device, "model tile draws", MODEL_TILE_DRAW_BYTES, count.max(16)))
+        } else {
+            Self::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("model tile draws"),
+                size: count.max(16) * MODEL_TILE_DRAW_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        }
+    }
+
+    fn bind_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
+        let resource = match self {
+            Self::Storage(buffer) => buffer.as_entire_binding(),
+            Self::Dynamic(dyn_buf) => dyn_buf.binding_resource(),
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model tile draws"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource }],
+        })
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> bool {
+        match self {
+            Self::Storage(buffer) => {
+                let mut recreated = false;
+                if bytes.len() as u64 > buffer.size() {
+                    let count = (bytes.len() as u64 / MODEL_TILE_DRAW_BYTES).next_power_of_two();
+                    *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("model tile draws"),
+                        size: count.max(16) * MODEL_TILE_DRAW_BYTES,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    recreated = true;
+                }
+                queue.write_buffer(buffer, 0, bytes);
+                recreated
+            }
+            Self::Dynamic(dyn_buf) => dyn_buf.write_packed_records(device, queue, bytes),
+        }
+    }
 }
 
 /// Renders baked 3D model tiles from a PMTiles archive in `RenderLayer::SceneModels`.
 pub struct ModelTileSubsystem {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    is_webgl2: bool,
     standing_group: wgpu::BindGroup,
     pipelines: ModelTilePipelines,
-    draws_buffer: wgpu::Buffer,
+    draws_store: ModelDrawsStore,
     draws_group: wgpu::BindGroup,
     draw_records: Vec<u8>,
     draw_items: Vec<ModelTileDrawItem>,
@@ -74,26 +108,29 @@ pub struct ModelTileSubsystem {
 }
 
 impl ModelTileSubsystem {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         formats: FrameFormats,
         standing_frame: (wgpu::BindGroupLayout, wgpu::BindGroup),
         clip_distances: bool,
+        is_webgl2: bool,
         use_astc: bool,
         cache_dir: Option<PathBuf>,
         rise_seconds: f64,
     ) -> Self {
         let (standing_layout, standing_group) = standing_frame;
-        let pipelines = ModelTilePipelines::new(device, formats, &standing_layout, clip_distances);
-        let draws_buffer = make_draws_buffer(device, 32);
-        let draws_group = make_draws_group(device, &pipelines.draws_layout, &draws_buffer);
+        let pipelines = ModelTilePipelines::new(device, formats, &standing_layout, clip_distances, is_webgl2);
+        let draws_store = ModelDrawsStore::new(device, 32, is_webgl2);
+        let draws_group = draws_store.bind_group(device, &pipelines.draws_layout);
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            is_webgl2,
             standing_group,
             pipelines,
-            draws_buffer,
+            draws_store,
             draws_group,
             draw_records: Vec::new(),
             draw_items: Vec::new(),
@@ -371,12 +408,9 @@ impl RenderSubsystem for ModelTileSubsystem {
             return;
         }
 
-        if self.draw_records.len() as u64 > self.draws_buffer.size() {
-            let count = (self.draw_records.len() as u64 / MODEL_TILE_DRAW_BYTES).next_power_of_two();
-            self.draws_buffer = make_draws_buffer(&self.device, count);
-            self.draws_group = make_draws_group(&self.device, &self.pipelines.draws_layout, &self.draws_buffer);
+        if self.draws_store.write(&self.device, queue, &self.draw_records) {
+            self.draws_group = self.draws_store.bind_group(&self.device, &self.pipelines.draws_layout);
         }
-        queue.write_buffer(&self.draws_buffer, 0, &self.draw_records);
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
@@ -388,7 +422,9 @@ impl RenderSubsystem for ModelTileSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.standing_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
 
         for rising in [false, true] {
@@ -405,10 +441,17 @@ impl RenderSubsystem for ModelTileSubsystem {
                     });
                     pipeline_bound = true;
                 }
+                let instances = match &self.draws_store {
+                    ModelDrawsStore::Storage(_) => item.instance..item.instance + 1,
+                    ModelDrawsStore::Dynamic(dyn_buf) => {
+                        pass.set_bind_group(1, &self.draws_group, &[dyn_buf.offset_of(item.instance)]);
+                        0..1
+                    }
+                };
                 pass.set_bind_group(2, &item.mesh.texture_group, &[]);
                 pass.set_vertex_buffer(0, item.mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(item.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..item.mesh.index_count, 0, item.instance..item.instance + 1);
+                pass.draw_indexed(0..item.mesh.index_count, 0, instances);
             }
         }
     }

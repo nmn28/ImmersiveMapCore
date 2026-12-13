@@ -8,6 +8,7 @@
 use wgpu::util::DeviceExt;
 
 use crate::frame::{FrameContext, FrameFormats};
+use crate::webgl2_data::DataTextureBuffer;
 
 use super::projection2d::SurfaceProjection;
 use super::types2d::{EndurePin2D, EndureUserLocation2D};
@@ -38,12 +39,19 @@ struct ProjectedPinHit {
     selected: bool,
 }
 
+enum PinInstanceStore {
+    Storage {
+        buffer: wgpu::Buffer,
+        capacity: usize,
+    },
+    DataTexture(DataTextureBuffer),
+}
+
 pub(crate) struct Pins2DRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
+    instance_store: PinInstanceStore,
     bind_group: wgpu::BindGroup,
     active_instances: u32,
 
@@ -54,9 +62,14 @@ pub(crate) struct Pins2DRenderer {
 }
 
 impl Pins2DRenderer {
-    pub fn new(device: &wgpu::Device, formats: FrameFormats) -> Self {
-        let source = map_shaders::module("endure/endure-pins-2d.wgsl")
-            .expect("endure/endure-pins-2d.wgsl exists");
+    pub fn new(device: &wgpu::Device, formats: FrameFormats, is_webgl2: bool) -> Self {
+        let source = if is_webgl2 {
+            map_shaders::module("webgl2/endure-pins-2d-webgl2.wgsl")
+                .expect("webgl2/endure-pins-2d-webgl2.wgsl exists")
+        } else {
+            map_shaders::module("endure/endure-pins-2d.wgsl")
+                .expect("endure/endure-pins-2d.wgsl exists")
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("endure pins 2d"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -75,15 +88,19 @@ impl Pins2DRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(PIN_2D_INSTANCE_BYTES),
-                    },
-                    count: None,
+                if is_webgl2 {
+                    DataTextureBuffer::layout_entry(1, wgpu::ShaderStages::VERTEX)
+                } else {
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(PIN_2D_INSTANCE_BYTES),
+                        },
+                        count: None,
+                    }
                 },
             ],
         });
@@ -137,20 +154,24 @@ impl Pins2DRenderer {
         });
 
         let initial_cap = 64usize;
-        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("endure pins 2d instances"),
-            contents: &vec![0u8; initial_cap * PIN_2D_INSTANCE_BYTES as usize],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        let instance_store = if is_webgl2 {
+            PinInstanceStore::DataTexture(DataTextureBuffer::new(device, "endure pins 2d tex", initial_cap * 4))
+        } else {
+            let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure pins 2d instances"),
+                contents: &vec![0u8; initial_cap * PIN_2D_INSTANCE_BYTES as usize],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+            PinInstanceStore::Storage { buffer: instance_buffer, capacity: initial_cap }
+        };
 
-        let bind_group = Self::make_bind_group(device, &bind_group_layout, &uniform_buffer, &instance_buffer);
+        let bind_group = Self::make_bind_group(device, &bind_group_layout, &uniform_buffer, &instance_store);
 
         Self {
             pipeline,
             bind_group_layout,
             uniform_buffer,
-            instance_buffer,
-            instance_capacity: initial_cap,
+            instance_store,
             bind_group,
             active_instances: 0,
             pins: Vec::new(),
@@ -164,8 +185,12 @@ impl Pins2DRenderer {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
-        instance_buffer: &wgpu::Buffer,
+        instance_store: &PinInstanceStore,
     ) -> wgpu::BindGroup {
+        let resource = match instance_store {
+            PinInstanceStore::Storage { buffer, .. } => buffer.as_entire_binding(),
+            PinInstanceStore::DataTexture(tex) => wgpu::BindingResource::TextureView(tex.view()),
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("endure pins 2d bg"),
             layout,
@@ -176,7 +201,7 @@ impl Pins2DRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: instance_buffer.as_entire_binding(),
+                    resource,
                 },
             ],
         })
@@ -212,7 +237,11 @@ impl Pins2DRenderer {
     }
 
     pub fn gpu_bytes(&self) -> u64 {
-        PINS_2D_UNIFORM_BYTES + (self.instance_capacity as u64) * PIN_2D_INSTANCE_BYTES
+        let inst_bytes = match &self.instance_store {
+            PinInstanceStore::Storage { capacity, .. } => (*capacity as u64) * PIN_2D_INSTANCE_BYTES,
+            PinInstanceStore::DataTexture(tex) => tex.byte_size(),
+        };
+        PINS_2D_UNIFORM_BYTES + inst_bytes
     }
 
     pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<EndurePin2D> {
@@ -421,17 +450,30 @@ impl Pins2DRenderer {
         }
 
         let needed = count as usize;
-        if needed > self.instance_capacity {
-            let new_cap = needed.next_power_of_two().max(64);
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("endure pins 2d instances"),
-                size: (new_cap as u64) * PIN_2D_INSTANCE_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.bind_group = Self::make_bind_group(device, &self.bind_group_layout, &self.uniform_buffer, &buf);
-            self.instance_buffer = buf;
-            self.instance_capacity = new_cap;
+        let mut rebuild_bg = false;
+        match &mut self.instance_store {
+            PinInstanceStore::Storage { buffer, capacity } => {
+                if needed > *capacity {
+                    let new_cap = needed.next_power_of_two().max(64);
+                    *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("endure pins 2d instances"),
+                        size: (new_cap as u64) * PIN_2D_INSTANCE_BYTES,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    *capacity = new_cap;
+                    rebuild_bg = true;
+                }
+                queue.write_buffer(buffer, 0, &self.scratch_bytes);
+            }
+            PinInstanceStore::DataTexture(tex) => {
+                if tex.write_bytes(device, queue, &self.scratch_bytes) {
+                    rebuild_bg = true;
+                }
+            }
+        }
+        if rebuild_bg {
+            self.bind_group = Self::make_bind_group(device, &self.bind_group_layout, &self.uniform_buffer, &self.instance_store);
         }
 
         let uniform_floats: [f32; 8] = [
@@ -449,7 +491,6 @@ impl Pins2DRenderer {
             chunk.copy_from_slice(&v.to_le_bytes());
         }
         queue.write_buffer(&self.uniform_buffer, 0, &ubytes);
-        queue.write_buffer(&self.instance_buffer, 0, &self.scratch_bytes);
     }
 
     pub fn encode(&self, pass: &mut wgpu::RenderPass<'_>) {

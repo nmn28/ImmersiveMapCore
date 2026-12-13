@@ -6,9 +6,14 @@
 //! by its address is one request a CDN answers from its cache, with no
 //! directory read before it: the Swift engine's `TileURLClient`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Arc, Mutex};
 
-use super::archive::{Archive, ArchiveError, http_agent, inflate, retry_after};
+use super::archive::{Archive, ArchiveError, inflate};
+#[cfg(not(target_arch = "wasm32"))]
+use super::archive::{http_agent, retry_after};
 
 /// What a host answered: its status and the body.
 pub struct Answer {
@@ -30,6 +35,7 @@ pub struct TileAddresses {
 
 impl TileAddresses {
     /// The tiles at `template` over HTTP, down to `max_zoom`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(template: impl Into<String>, max_zoom: u8) -> TileAddresses {
         let agent = http_agent();
         TileAddresses::with_fetch(template, max_zoom, move |url| {
@@ -41,6 +47,18 @@ impl TileAddresses {
             response.body_mut().as_reader().read_to_end(&mut body).map_err(|error| unreachable(error.to_string()))?;
             Ok(Answer { status, retry_after, body })
         })
+    }
+
+    /// The tiles at `template` over browser `fetch`, down to `max_zoom`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(template: impl Into<String>, max_zoom: u8) -> TileAddresses {
+        TileAddresses::with_fetch(template, max_zoom, |_| {
+            Err(ArchiveError::Unreachable("synchronous fetch is unavailable on wasm32".to_owned()))
+        })
+    }
+
+    pub fn max_zoom(&self) -> u8 {
+        self.max_zoom
     }
 
     /// The same with the answers from `fetch`, which a test gives.
@@ -72,6 +90,12 @@ impl TileAddresses {
 pub enum TileSource {
     Archive(Box<Archive>),
     Addresses(TileAddresses),
+    /// Remote PMTiles archive fetched asynchronously over browser HTTP Range requests on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    RemoteArchive {
+        url: String,
+        index: Arc<Mutex<Option<crate::wasm_fetch::WasmPmTilesIndex>>>,
+    },
 }
 
 impl TileSource {
@@ -80,6 +104,8 @@ impl TileSource {
         match self {
             TileSource::Archive(archive) => archive.identity(),
             TileSource::Addresses(addresses) => addresses.template.clone(),
+            #[cfg(target_arch = "wasm32")]
+            TileSource::RemoteArchive { url, .. } => url.clone(),
         }
     }
 
@@ -89,6 +115,8 @@ impl TileSource {
         match self {
             TileSource::Archive(archive) => archive.version(),
             TileSource::Addresses(_) => String::new(),
+            #[cfg(target_arch = "wasm32")]
+            TileSource::RemoteArchive { .. } => String::new(),
         }
     }
 
@@ -97,6 +125,8 @@ impl TileSource {
         match self {
             TileSource::Archive(archive) => archive.max_zoom(),
             TileSource::Addresses(addresses) => Some(addresses.max_zoom),
+            #[cfg(target_arch = "wasm32")]
+            TileSource::RemoteArchive { index, .. } => index.lock().expect("not poisoned").as_ref().map(|i| i.max_zoom()),
         }
     }
 
@@ -105,6 +135,8 @@ impl TileSource {
         match self {
             TileSource::Archive(archive) => archive.tile(z, x, y),
             TileSource::Addresses(addresses) => addresses.tile(z, x, y),
+            #[cfg(target_arch = "wasm32")]
+            TileSource::RemoteArchive { .. } => Err(ArchiveError::Unreachable("remote PMTiles requires async fetch on wasm32".to_owned())),
         }
     }
 }

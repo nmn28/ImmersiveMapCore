@@ -32,14 +32,14 @@ pub struct Endure2DSubsystem {
 }
 
 impl Endure2DSubsystem {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, is_webgl2: bool) -> Self {
         Self {
             device: device.clone(),
             queue: queue.clone(),
             raster: RasterOverlayRenderer::new(device, formats),
             vectors: VectorLayers2DRenderer::new(device, formats),
             mvt_routes: MvtRouteOverlayRenderer::new(device, formats),
-            pins: Pins2DRenderer::new(device, formats),
+            pins: Pins2DRenderer::new(device, formats, is_webgl2),
             last_projection: None,
         }
     }

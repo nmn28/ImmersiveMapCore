@@ -193,20 +193,44 @@ pub fn tree_tile_bytes(origin: [f64; 2], size: f64, rise: f64, model_height_metr
     bytes
 }
 
-/// The model on the GPU: the whole file in one buffer, the levels drawn by their offsets.
+/// The model on the GPU: the whole file in one buffer (or separate vertex/index buffers on WebGL2).
 pub struct TreeModelMesh {
     pub contents: TreeModelContents,
     pub buffer: wgpu::Buffer,
+    pub index_buffer: Option<wgpu::Buffer>,
 }
 
 impl TreeModelMesh {
-    pub fn new(device: &wgpu::Device, bytes: &[u8]) -> Result<TreeModelMesh, String> {
+    pub fn new(device: &wgpu::Device, bytes: &[u8], is_webgl2: bool) -> Result<TreeModelMesh, String> {
         use wgpu::util::DeviceExt as _;
         let contents = TreeModelContents::read(bytes)?;
         let mut padded = bytes.to_vec();
         padded.resize(bytes.len().div_ceil(4) * 4, 0);
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("tree model"), contents: &padded, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX });
-        Ok(TreeModelMesh { contents, buffer })
+        let (buffer, index_buffer) = if is_webgl2 {
+            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree model vertices"),
+                contents: &padded,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree model indices"),
+                contents: &padded,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            (vb, Some(ib))
+        } else {
+            let shared = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree model"),
+                contents: &padded,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            });
+            (shared, None)
+        };
+        Ok(TreeModelMesh { contents, buffer, index_buffer })
+    }
+
+    pub fn index_buffer(&self) -> &wgpu::Buffer {
+        self.index_buffer.as_ref().unwrap_or(&self.buffer)
     }
 }
 

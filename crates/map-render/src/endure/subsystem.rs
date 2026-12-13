@@ -21,6 +21,7 @@ use wgpu::util::DeviceExt;
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::pipelines::stencil;
+use crate::webgl2_data::DataTextureBuffer;
 
 use super::geometry::{
     build_cloud_dome_mesh, build_draped_route_mesh, build_overlay_volume_mesh, compute_vertex_aabb,
@@ -212,10 +213,15 @@ struct RegisteredInstancedMesh {
     byte_size: u64,
 }
 
+enum KitInstanceStore {
+    Storage(wgpu::Buffer),
+    DataTexture(DataTextureBuffer),
+}
+
 struct InstancedBatch {
     asset_id: String,
     inputs: Vec<EndureInstanceInput>,
-    instance_buffer: wgpu::Buffer,
+    instance_store: KitInstanceStore,
     instance_group: wgpu::BindGroup,
     active_count: u32,
     has_wind: bool,
@@ -242,6 +248,7 @@ struct LastFrameCamera {
 pub struct EndureWorldSubsystem {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    is_webgl2: bool,
     env: EndureEnvironmentConfig,
     env_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -320,7 +327,7 @@ pub struct EndureWorldSubsystem {
 }
 
 impl EndureWorldSubsystem {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, is_webgl2: bool) -> Self {
         use wgpu::ShaderStages as S;
         let both = S::VERTEX | S::FRAGMENT;
 
@@ -533,7 +540,11 @@ impl EndureWorldSubsystem {
         });
         let kit_instances_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("endure kit instances"),
-            entries: &[storage_ro_entry(0, S::VERTEX, ENDURE_INSTANCE_BYTES)],
+            entries: &[if is_webgl2 {
+                DataTextureBuffer::layout_entry(0, S::VERTEX)
+            } else {
+                storage_ro_entry(0, S::VERTEX, ENDURE_INSTANCE_BYTES)
+            }],
         });
         let kit_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("endure kit texture"),
@@ -571,8 +582,13 @@ impl EndureWorldSubsystem {
             ],
         });
 
-        let kit_src = map_shaders::module("endure/endure-kits.wgsl")
-            .expect("map-shaders has endure/endure-kits.wgsl");
+        let kit_src = if is_webgl2 {
+            map_shaders::module("webgl2/endure-kits-webgl2.wgsl")
+                .expect("map-shaders has webgl2/endure-kits-webgl2.wgsl")
+        } else {
+            map_shaders::module("endure/endure-kits.wgsl")
+                .expect("map-shaders has endure/endure-kits.wgsl")
+        };
         let kit_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("endure kits"),
             source: wgpu::ShaderSource::Wgsl(kit_src.into()),
@@ -1011,6 +1027,7 @@ impl EndureWorldSubsystem {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            is_webgl2,
             env,
             env_buffer,
             sampler,
@@ -1368,24 +1385,36 @@ impl EndureWorldSubsystem {
         }
         let has_wind = instances.iter().any(|i| (i.flags & ENDURE_FLAG_WIND_ENABLED) != 0);
         let cap = instances.len().max(1) as u64;
-        let byte_size = cap * ENDURE_INSTANCE_BYTES;
-        let instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("endure kit instances"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instance_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("endure kit instances"),
-            layout: &self.kit_instances_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: instance_buffer.as_entire_binding() }],
-        });
+        let (instance_store, instance_group, byte_size) = if self.is_webgl2 {
+            let tex = DataTextureBuffer::new(&self.device, "endure kit instances tex", (cap as usize) * 5);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("endure kit instances webgl2"),
+                layout: &self.kit_instances_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
+            });
+            let bytes = tex.byte_size();
+            (KitInstanceStore::DataTexture(tex), group, bytes)
+        } else {
+            let byte_size = cap * ENDURE_INSTANCE_BYTES;
+            let instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("endure kit instances"),
+                size: byte_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let instance_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("endure kit instances"),
+                layout: &self.kit_instances_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: instance_buffer.as_entire_binding() }],
+            });
+            (KitInstanceStore::Storage(instance_buffer), instance_group, byte_size)
+        };
         self.instanced_batches.insert(
             batch_key,
             InstancedBatch {
                 asset_id,
                 inputs: instances,
-                instance_buffer,
+                instance_store,
                 instance_group,
                 active_count: 0,
                 has_wind,
@@ -1874,7 +1903,21 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
             batch.active_count = active;
             if !self.instance_scratch.is_empty() {
-                queue.write_buffer(&batch.instance_buffer, 0, &self.instance_scratch);
+                match &mut batch.instance_store {
+                    KitInstanceStore::Storage(buf) => {
+                        queue.write_buffer(buf, 0, &self.instance_scratch);
+                    }
+                    KitInstanceStore::DataTexture(tex) => {
+                        if tex.write_bytes(&self.device, queue, &self.instance_scratch) {
+                            batch.instance_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("endure kit instances webgl2"),
+                                layout: &self.kit_instances_layout,
+                                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
+                            });
+                            batch.byte_size = tex.byte_size();
+                        }
+                    }
+                }
             }
         }
 

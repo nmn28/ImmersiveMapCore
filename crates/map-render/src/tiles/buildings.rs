@@ -318,8 +318,9 @@ const EXTRUDED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
 ];
 
 impl BuildingPipelines {
-    pub fn new(device: &wgpu::Device, formats: crate::frame::FrameFormats, draw_layout: &wgpu::BindGroupLayout) -> BuildingPipelines {
+    pub fn new(device: &wgpu::Device, formats: crate::frame::FrameFormats, draw_layout: &wgpu::BindGroupLayout, is_webgl2: bool) -> BuildingPipelines {
         use super::pipelines::{CAMERA_BYTES, GROUND_FOG_BYTES, SHADOW_BYTES, sampler, storage, texture, uniform};
+        use crate::webgl2_data::DataTextureBuffer;
         use wgpu::ShaderStages as S;
         let both = S::VERTEX | S::FRAGMENT;
         let standing_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -333,17 +334,42 @@ impl BuildingPipelines {
                 uniform(5, S::FRAGMENT, GROUND_FOG_BYTES),
                 uniform(6, both, TREE_FRAME_BYTES),
                 // The frame's palette, the buildings' colours among it.
-                storage(7, S::VERTEX, Some(super::pipelines::PALETTE_COLOR_BYTES)),
+                if is_webgl2 {
+                    DataTextureBuffer::layout_entry(7, S::VERTEX)
+                } else {
+                    storage(7, S::VERTEX, Some(super::pipelines::PALETTE_COLOR_BYTES))
+                },
             ],
         });
-        let styles_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("extruded styles"), entries: &[storage(0, S::VERTEX, Some(map_style::style::TilePolygonStyle::BYTES as u64))] });
-        let lifts_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("building lifts"), entries: &[storage(0, S::VERTEX, Some(4)), uniform(1, S::VERTEX, BUILDING_LIFT_UNIFORM_BYTES)] });
+        let styles_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("extruded styles"),
+            entries: &[if is_webgl2 {
+                DataTextureBuffer::layout_entry(0, S::VERTEX)
+            } else {
+                storage(0, S::VERTEX, Some(map_style::style::TilePolygonStyle::BYTES as u64))
+            }],
+        });
+        let lifts_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("building lifts"),
+            entries: &[
+                if is_webgl2 {
+                    DataTextureBuffer::layout_entry(0, S::VERTEX)
+                } else {
+                    storage(0, S::VERTEX, Some(4))
+                },
+                uniform(1, S::VERTEX, BUILDING_LIFT_UNIFORM_BYTES),
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tile extruded"),
             bind_group_layouts: &[Some(&standing_frame_layout), Some(draw_layout), Some(&styles_layout), Some(&lifts_layout)],
             immediate_size: 0,
         });
-        let source = map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}"));
+        let source = if is_webgl2 {
+            map_shaders::module("webgl2/tile-extruded-webgl2.wgsl").unwrap_or_else(|error| panic!("{error}"))
+        } else {
+            map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}"))
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile extruded"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         // The scene depth, written, and the surface mask bit raised where a building lands.
         let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Replace };

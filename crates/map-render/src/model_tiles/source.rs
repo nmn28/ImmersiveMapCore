@@ -5,15 +5,21 @@
 //! in-memory bytes, backed by an optional versioned disk cache. Queries the
 //! PMTiles directory first and never fetches bytes for unlisted tiles.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Once};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Once;
+use std::sync::{Arc, Mutex};
 
 use pmtiles::Compression;
 use pmtiles::archive::{ArchiveContents, ArchiveDirectories, Located};
 
-use crate::tiles::archive::{ArchiveError, ByteRanges, FileRanges, HttpRanges, MemoryRanges, inflate};
+use crate::tiles::archive::{ArchiveError, ByteRanges, MemoryRanges, inflate};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tiles::archive::{FileRanges, HttpRanges};
 
 use super::ModelTileId;
 
@@ -79,6 +85,7 @@ impl ModelTileArchive {
         Self { ranges, index: Mutex::new(None) }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_location(location: &ModelArchiveLocation) -> Self {
         let ranges: Box<dyn ByteRanges> = match location {
             ModelArchiveLocation::Url(url) => Box::new(HttpRanges::new(url.clone())),
@@ -166,10 +173,12 @@ impl ModelTileArchive {
 }
 
 /// On-disk cache for decompressed `.immt` model tiles, versioned by archive ETag/mtime.
+#[cfg(not(target_arch = "wasm32"))]
 struct ModelTileDiskCache {
     folder: PathBuf,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ModelTileDiskCache {
     fn open(root: &Path, archive_identity: &str, byte_budget: u64) -> std::io::Result<Self> {
         let mut hasher = DefaultHasher::new();
@@ -252,28 +261,65 @@ impl ModelTileDiskCache {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+enum WasmModelSource {
+    Remote {
+        url: String,
+        index: Arc<Mutex<Option<crate::wasm_fetch::WasmPmTilesIndex>>>,
+    },
+    Memory(ModelTileArchive),
+    Unsupported(String),
+}
+
 /// Thread-safe source combining a `ModelTileArchive` with an optional disk cache.
 pub struct ModelTileSource {
+    #[cfg(not(target_arch = "wasm32"))]
     archive: ModelTileArchive,
+    #[cfg(not(target_arch = "wasm32"))]
     cache: Option<ModelTileDiskCache>,
+    #[cfg(not(target_arch = "wasm32"))]
     cache_checked: Once,
+    #[cfg(target_arch = "wasm32")]
+    wasm: WasmModelSource,
 }
 
 impl ModelTileSource {
     pub fn new(location: &ModelArchiveLocation, cache_dir: Option<&Path>, disk_cache_bytes: u64) -> Self {
-        let archive = ModelTileArchive::from_location(location);
-        let cache = if disk_cache_bytes > 0 {
-            cache_dir.and_then(|dir| {
-                ModelTileDiskCache::open(dir, &archive.identity(), disk_cache_bytes)
-                    .map_err(|why| log::warn!("no model-tile disk cache in {}: {why}", dir.display()))
-                    .ok()
-            })
-        } else {
-            None
-        };
-        Self { archive, cache, cache_checked: Once::new() }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let archive = ModelTileArchive::from_location(location);
+            let cache = if disk_cache_bytes > 0 {
+                cache_dir.and_then(|dir| {
+                    ModelTileDiskCache::open(dir, &archive.identity(), disk_cache_bytes)
+                        .map_err(|why| log::warn!("no model-tile disk cache in {}: {why}", dir.display()))
+                        .ok()
+                })
+            } else {
+                None
+            };
+            Self { archive, cache, cache_checked: Once::new() }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (cache_dir, disk_cache_bytes);
+            let wasm = match location {
+                ModelArchiveLocation::Url(url) => WasmModelSource::Remote {
+                    url: url.clone(),
+                    index: Arc::new(Mutex::new(None)),
+                },
+                ModelArchiveLocation::Memory { name, bytes } => WasmModelSource::Memory(
+                    ModelTileArchive::new(Box::new(MemoryRanges::new(name.clone(), bytes.clone()))),
+                ),
+                ModelArchiveLocation::File(path) => WasmModelSource::Unsupported(format!(
+                    "file model archives ({}) are unavailable on wasm32",
+                    path.display()
+                )),
+            };
+            Self { wasm }
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn tile_bytes(&self, tile: ModelTileId) -> Result<FetchOutcome, ArchiveError> {
         let Ok(z) = u8::try_from(tile.z) else {
             return Ok(FetchOutcome::ZoomMissing);
@@ -299,10 +345,31 @@ impl ModelTileSource {
         Ok(outcome)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub async fn tile_bytes_wasm(&self, tile: ModelTileId) -> Result<FetchOutcome, ArchiveError> {
+        let Ok(z) = u8::try_from(tile.z) else {
+            return Ok(FetchOutcome::ZoomMissing);
+        };
+        match &self.wasm {
+            WasmModelSource::Remote { url, index } => {
+                match crate::wasm_fetch::fetch_pmtiles_tile(url, index, ArchiveContents::ModelTiles, z, tile.x, tile.y).await? {
+                    crate::wasm_fetch::WasmPmTilesOutcome::Tile(bytes) => Ok(FetchOutcome::Tile { bytes, from_disk: false }),
+                    crate::wasm_fetch::WasmPmTilesOutcome::Missing => Ok(FetchOutcome::Missing),
+                    crate::wasm_fetch::WasmPmTilesOutcome::ZoomMissing => Ok(FetchOutcome::ZoomMissing),
+                }
+            }
+            WasmModelSource::Memory(archive) => archive.tile(z, tile.x, tile.y),
+            WasmModelSource::Unsupported(msg) => Err(ArchiveError::Unreachable(msg.clone())),
+        }
+    }
+
     pub fn discard_cached_tile(&self, tile: ModelTileId) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(cache) = &self.cache {
             cache.remove(tile);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = tile;
     }
 }
 

@@ -10,9 +10,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use flate2::read::GzDecoder;
 use mvt::{GeometryType, Tile as MvtTile, Value as MvtValue};
@@ -220,7 +224,10 @@ pub(crate) struct MvtRouteOverlayRenderer {
     failed_at: HashMap<MvtTileKey, Instant>,
     visible_keys: Vec<(String, MvtTileKey)>,
 
+    #[cfg(not(target_arch = "wasm32"))]
     job_tx: Option<mpsc::Sender<MvtFetchJob>>,
+    #[cfg(target_arch = "wasm32")]
+    done_tx: Option<mpsc::Sender<MvtFetchOutcome>>,
     done_rx: Option<mpsc::Receiver<MvtFetchOutcome>>,
 
     builder: Overlay2DMeshBuilder,
@@ -241,7 +248,10 @@ impl MvtRouteOverlayRenderer {
             in_flight: HashSet::new(),
             failed_at: HashMap::new(),
             visible_keys: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             job_tx: None,
+            #[cfg(target_arch = "wasm32")]
+            done_tx: None,
             done_rx: None,
             builder: Overlay2DMeshBuilder::default(),
             vertex_buffer: None,
@@ -251,6 +261,7 @@ impl MvtRouteOverlayRenderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn ensure_workers(&mut self) {
         if self.job_tx.is_some() {
             return;
@@ -299,6 +310,16 @@ impl MvtRouteOverlayRenderer {
                 });
         }
         self.job_tx = Some(job_tx);
+        self.done_rx = Some(done_rx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn ensure_workers(&mut self) {
+        if self.done_tx.is_some() {
+            return;
+        }
+        let (done_tx, done_rx) = mpsc::channel::<MvtFetchOutcome>();
+        self.done_tx = Some(done_tx);
         self.done_rx = Some(done_rx);
     }
 
@@ -593,10 +614,32 @@ impl MvtRouteOverlayRenderer {
         // Dispatch missing tiles asynchronously.
         if !to_request.is_empty() {
             self.ensure_workers();
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(tx) = &self.job_tx {
                 for job in to_request {
                     self.in_flight.insert(job.key.clone());
                     let _ = tx.send(job);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(done_tx) = &self.done_tx {
+                for job in to_request {
+                    self.in_flight.insert(job.key.clone());
+                    let tx = done_tx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result = match crate::wasm_fetch::fetch_bytes(&job.url, None).await {
+                            Ok(resp) if resp.status == 200 => decode_mvt_route_tile(
+                                &resp.body,
+                                &job.source_layer,
+                                job.key.z,
+                                job.key.x,
+                                job.key.y,
+                            ),
+                            Ok(resp) => Err(format!("HTTP {}", resp.status)),
+                            Err(err) => Err(err),
+                        };
+                        let _ = tx.send(MvtFetchOutcome { key: job.key, result });
+                    });
                 }
             }
         }

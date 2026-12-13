@@ -29,7 +29,10 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
 use map_frame::planner::T;
@@ -43,6 +46,7 @@ use tile_parse::unification::TileArenaMeta;
 use text_layout::TextLayout;
 
 use super::archive::{Archive, ArchiveError};
+#[cfg(not(target_arch = "wasm32"))]
 use super::cache::DiskCache;
 use super::source::TileSource;
 
@@ -111,14 +115,17 @@ struct Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
+    #[cfg(not(target_arch = "wasm32"))]
     wake: Condvar,
     source: TileSource,
     /// The overview laid into the tiles of its zooms (`TileSettings::overview_archive`).
     overview: Option<Archive>,
     /// Whether an unreadable overview was logged: once, then the map draws without it.
     overview_warned: std::sync::Once,
+    #[cfg(not(target_arch = "wasm32"))]
     cache: Option<DiskCache>,
     /// Whether the cache was checked against the archive's version, once its header was read.
+    #[cfg(not(target_arch = "wasm32"))]
     cache_checked: std::sync::Once,
     /// The settings the workers parse with, with their revision, bumped at each change.
     settings: Mutex<(u64, ParseSettings)>,
@@ -133,7 +140,12 @@ struct Shared {
 pub struct TileLoader {
     shared: Arc<Shared>,
     landed: Receiver<Landed>,
+    #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    sender: Sender<Landed>,
+    #[cfg(target_arch = "wasm32")]
+    max_concurrent: usize,
 }
 
 /// The parser a worker parses with: the built-in style in the settings'
@@ -177,6 +189,7 @@ pub fn tree_palette(style: &ProtomapsBasemapMapStyle) -> map_style::style::TreeP
     style.theme.tree_palette()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
     let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
         return Outcome::Missing;
@@ -202,6 +215,97 @@ fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
     match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
         Ok(prepared) => Outcome::Ready(Box::new(Prepared { arena: prepared.arena, meta: prepared.meta })),
         Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
+    let (revision, settings) = shared.settings.lock().expect("not poisoned").clone();
+    let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
+        return (revision, Outcome::Missing);
+    };
+    let fetched: Result<Option<Vec<u8>>, ArchiveError> = match &shared.source {
+        TileSource::Addresses(addresses) => {
+            if z > addresses.max_zoom() {
+                Ok(None)
+            } else {
+                let url = addresses.url(z, x, y);
+                match crate::wasm_fetch::fetch_bytes(&url, None).await {
+                    Ok(answer) => match answer.status {
+                        200 => super::archive::inflate(answer.body).map(Some),
+                        204 | 404 | 410 => Ok(None),
+                        status => Err(ArchiveError::Refused {
+                            status,
+                            retry_after: answer.retry_after,
+                            what: format!("{url} answered {status}"),
+                        }),
+                    },
+                    Err(e) => Err(ArchiveError::Unreachable(e)),
+                }
+            }
+        }
+        TileSource::RemoteArchive { url, index } => {
+            match crate::wasm_fetch::fetch_pmtiles_tile(
+                url,
+                index,
+                pmtiles::archive::ArchiveContents::VectorTiles,
+                z,
+                x,
+                y,
+            )
+            .await
+            {
+                Ok(crate::wasm_fetch::WasmPmTilesOutcome::Tile(bytes)) => Ok(Some(bytes)),
+                Ok(crate::wasm_fetch::WasmPmTilesOutcome::Missing | crate::wasm_fetch::WasmPmTilesOutcome::ZoomMissing) => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+        TileSource::Archive(archive) => archive.tile(z, x, y),
+    };
+    let mvt = match fetched {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return (revision, Outcome::Missing),
+        Err(err) => return (revision, Outcome::Failed(err)),
+    };
+    let mvt = lay_overview(shared, z, x, y, mvt);
+    let deepest = deepest_zoom(shared);
+    let parser = parser(&settings, shared.labels.as_ref(), deepest);
+    let outcome = match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
+        Ok(prepared) => Outcome::Ready(Box::new(Prepared { arena: prepared.arena, meta: prepared.meta })),
+        Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
+    };
+    (revision, outcome)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pump_wasm(shared: &Arc<Shared>, sender: &Sender<Landed>, max_concurrent: usize) {
+    loop {
+        let tile = {
+            let mut queue = shared.queue.lock().expect("not poisoned");
+            if queue.stop || queue.taken.len() >= max_concurrent {
+                return;
+            }
+            let Some(tile) = queue.wanted.pop_front() else {
+                return;
+            };
+            queue.taken.insert(key(tile));
+            tile
+        };
+        let shared_task = shared.clone();
+        let sender_task = sender.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let started = web_time::Instant::now();
+            let (style_revision, outcome) = load_wasm(&shared_task, tile).await;
+            shared_task.unclaimed.fetch_add(1, Ordering::SeqCst);
+            let _ = sender_task.send(Landed {
+                tile,
+                outcome,
+                style_revision,
+                seconds: started.elapsed().as_secs_f64(),
+            });
+            shared_task.queue.lock().expect("not poisoned").taken.remove(&key(tile));
+            pump_wasm(&shared_task, &sender_task, max_concurrent);
+        });
     }
 }
 
@@ -232,6 +336,7 @@ pub fn merge_tiles(mut map: Vec<u8>, overview: &[u8]) -> Vec<u8> {
     map
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
     let (mut revision, mut settings) = shared.settings.lock().expect("not poisoned").clone();
     let mut deepest = deepest_zoom(&shared);
@@ -258,7 +363,7 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
             deepest = deepest_zoom(&shared);
             parser = self::parser(&settings, shared.labels.as_ref(), deepest);
         }
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let outcome = load(&shared, &parser, tile);
         shared.unclaimed.fetch_add(1, Ordering::SeqCst);
         let sent = landed.send(Landed { tile, outcome, style_revision: revision, seconds: started.elapsed().as_secs_f64() });
@@ -274,6 +379,7 @@ impl TileLoader {
     /// when there are, on `threads` threads, parsing with `settings`, the
     /// labels set with `labels` when there is a layout (their images are
     /// there) and the settings say.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, threads: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>) -> TileLoader {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
@@ -297,9 +403,32 @@ impl TileLoader {
         TileLoader { shared, landed, workers }
     }
 
+    /// Browser async tile loader (zero threads, zero disk cache).
+    #[cfg(target_arch = "wasm32")]
+    pub fn new_wasm(source: TileSource, overview: Option<Archive>, max_concurrent: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>) -> TileLoader {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
+            source,
+            overview,
+            overview_warned: std::sync::Once::new(),
+            settings: Mutex::new((0, settings)),
+            labels,
+            unclaimed: AtomicUsize::new(0),
+        });
+        let (sender, landed) = channel();
+        TileLoader { shared, landed, sender, max_concurrent: max_concurrent.clamp(1, 6) }
+    }
+
     /// The threads a device's loader runs on: one core is left to the render thread.
     pub fn default_threads() -> usize {
-        std::thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(1)).clamp(1, 4)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(1)).clamp(1, 4)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            4
+        }
     }
 
     /// The tiles to load, most needed first. Replaces what was wanted
@@ -310,8 +439,13 @@ impl TileLoader {
         let taken = std::mem::take(&mut queue.taken);
         queue.wanted = tiles.into_iter().filter(|tile| !taken.contains(&key(*tile))).collect();
         queue.taken = taken;
-        if !queue.wanted.is_empty() {
+        let has_wanted = !queue.wanted.is_empty();
+        drop(queue);
+        if has_wanted {
+            #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
+            #[cfg(target_arch = "wasm32")]
+            pump_wasm(&self.shared, &self.sender, self.max_concurrent);
         }
     }
 
@@ -378,8 +512,11 @@ impl Drop for TileLoader {
             queue.stop = true;
             queue.wanted.clear();
         }
-        self.shared.wake.notify_all();
-        // A worker in the middle of a fetch finishes it first: the threads are let go, not waited for.
-        self.workers.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.wake.notify_all();
+            // A worker in the middle of a fetch finishes it first: the threads are let go, not waited for.
+            self.workers.clear();
+        }
     }
 }

@@ -64,6 +64,7 @@ impl ArchiveError {
 
     /// A request that failed: a status the server answered, or a request
     /// that never got an answer.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn of_request(url: &str, error: ureq::Error) -> ArchiveError {
         match error {
             ureq::Error::StatusCode(status) => ArchiveError::Refused { status, retry_after: None, what: format!("{url} answered {status}") },
@@ -73,6 +74,7 @@ impl ArchiveError {
 }
 
 /// An answer's `Retry-After` in seconds, when it is a number of them.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn retry_after(headers: &ureq::http::HeaderMap) -> Option<f64> {
     headers.get("Retry-After")?.to_str().ok()?.trim().parse::<f64>().ok().filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
 }
@@ -89,12 +91,14 @@ pub trait ByteRanges: Send + Sync {
 }
 
 /// The HTTP client the tiles are fetched with, a connection kept for each of the loader's threads.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).max_idle_connections_per_host(4).user_agent("ImmersiveMap-Android").build();
     config.into()
 }
 
 /// An archive over HTTP range requests.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct HttpRanges {
     url: String,
     agent: ureq::Agent,
@@ -102,12 +106,14 @@ pub struct HttpRanges {
     etag: Mutex<Option<String>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpRanges {
     pub fn new(url: impl Into<String>) -> HttpRanges {
         HttpRanges { url: url.into(), agent: http_agent(), etag: Mutex::new(None) }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ByteRanges for HttpRanges {
     fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, ArchiveError> {
         let range = format!("bytes={}-{}", offset, offset + length.max(1) - 1);
@@ -141,16 +147,19 @@ impl ByteRanges for HttpRanges {
 }
 
 /// An archive in a file.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct FileRanges {
     path: std::path::PathBuf,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FileRanges {
     pub fn new(path: impl Into<std::path::PathBuf>) -> FileRanges {
         FileRanges { path: path.into() }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ByteRanges for FileRanges {
     fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, ArchiveError> {
         use std::io::{Seek, SeekFrom};

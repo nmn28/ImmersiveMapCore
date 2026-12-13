@@ -30,6 +30,7 @@ use super::prepare::{BaseLabelPrepare, LabelBaseSettings, LabelFrameInput, ROAD_
 use super::tile_labels::{LABEL_VERTEX_BYTES, TileLabels};
 use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::webgl2_data::{DataTextureBuffer, DynamicDrawBuffer};
 
 /// The frame's label sources, written by the tile subsystem as it plans and
 /// read by the labels after it.
@@ -161,6 +162,28 @@ pub fn route_shield_record(style: &RouteShieldRunStyle, palette: &[f32]) -> [f32
     f
 }
 
+enum LabelFrameStore {
+    Storage {
+        label_buffer: wgpu::Buffer,
+        road_glyph_buffer: wgpu::Buffer,
+    },
+    DataTextures {
+        labels: DataTextureBuffer,
+        road_glyphs: DataTextureBuffer,
+    },
+}
+
+enum LabelDrawsStore {
+    Storage {
+        buffer: wgpu::Buffer,
+        group: wgpu::BindGroup,
+    },
+    DynamicUniform {
+        buffer: DynamicDrawBuffer,
+        group: wgpu::BindGroup,
+    },
+}
+
 /// The screen labels.
 pub struct ScreenLabelSubsystem {
     device: wgpu::Device,
@@ -175,18 +198,20 @@ pub struct ScreenLabelSubsystem {
     atlas_groups: [wgpu::BindGroup; 3],
     scene_group: wgpu::BindGroup,
     frame_uniform: wgpu::Buffer,
-    label_buffer: wgpu::Buffer,
-    road_glyph_buffer: wgpu::Buffer,
+    frame_store: LabelFrameStore,
     frame_group: wgpu::BindGroup,
-    draw_buffer: wgpu::Buffer,
-    draw_group: wgpu::BindGroup,
+    draw_store: LabelDrawsStore,
     draw_records: Vec<u8>,
     draws: Vec<DrawCall>,
 }
 
 impl ScreenLabelSubsystem {
-    pub fn new(device: &wgpu::Device, formats: FrameFormats, atlases: LabelAtlases, sources: SharedLabelSources, settings: LabelBaseSettings) -> ScreenLabelSubsystem {
-        let (source, depth_as_float) = label_text_source(map_shaders::source("labels/shaders/label-text.wgsl").expect("map-shaders has the label shader"));
+    pub fn new(device: &wgpu::Device, formats: FrameFormats, atlases: LabelAtlases, sources: SharedLabelSources, settings: LabelBaseSettings, is_webgl2: bool) -> ScreenLabelSubsystem {
+        let (source, depth_as_float) = if is_webgl2 {
+            (map_shaders::module("webgl2/label-text-webgl2.wgsl").expect("map-shaders has webgl2 label shader"), true)
+        } else {
+            label_text_source(map_shaders::source("labels/shaders/label-text.wgsl").expect("map-shaders has the label shader"))
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("labels"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let scene_sample_type = if depth_as_float { wgpu::TextureSampleType::Float { filterable: false } } else { wgpu::TextureSampleType::Depth };
         let read_only = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
@@ -201,11 +226,28 @@ impl ScreenLabelSubsystem {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(size) },
             count: None,
         };
+        let frame_entries = if is_webgl2 {
+            [
+                uniform(0, wgpu::ShaderStages::VERTEX, LABEL_FRAME_BYTES),
+                DataTextureBuffer::layout_entry(1, wgpu::ShaderStages::VERTEX),
+                DataTextureBuffer::layout_entry(2, wgpu::ShaderStages::VERTEX),
+            ]
+        } else {
+            [uniform(0, wgpu::ShaderStages::VERTEX, LABEL_FRAME_BYTES), read_only(1, wgpu::ShaderStages::VERTEX), read_only(2, wgpu::ShaderStages::VERTEX)]
+        };
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("label frame"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX, LABEL_FRAME_BYTES), read_only(1, wgpu::ShaderStages::VERTEX), read_only(2, wgpu::ShaderStages::VERTEX)],
+            entries: &frame_entries,
         });
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("label draws"), entries: &[read_only(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
+        let draw_entries = [if is_webgl2 {
+            DynamicDrawBuffer::layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, LABEL_DRAW_BYTES)
+        } else {
+            read_only(0, wgpu::ShaderStages::VERTEX_FRAGMENT)
+        }];
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("label draws"),
+            entries: &draw_entries,
+        });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("label atlas"),
             entries: &[
@@ -287,7 +329,7 @@ impl ScreenLabelSubsystem {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
+            format: if is_webgl2 { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Depth32Float },
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -298,11 +340,27 @@ impl ScreenLabelSubsystem {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_uniform.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&fallback_view) }],
         });
         let frame_uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("label frame"), size: LABEL_FRAME_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let label_buffer = storage(device, "label records", 32 * 1024);
-        let road_glyph_buffer = storage(device, "road glyph records", ROAD_GLYPH_RECORD_BYTES * 1024);
-        let frame_group = Self::frame_group(device, &frame_layout, &frame_uniform, &label_buffer, &road_glyph_buffer);
-        let draw_buffer = storage(device, "label draws", 16 * 1024);
-        let draw_group = Self::draw_group(device, &draw_layout, &draw_buffer);
+        let frame_store = if is_webgl2 {
+            LabelFrameStore::DataTextures {
+                labels: DataTextureBuffer::new(device, "label records tex", 2048),
+                road_glyphs: DataTextureBuffer::new(device, "road glyph records tex", 2048),
+            }
+        } else {
+            LabelFrameStore::Storage {
+                label_buffer: storage(device, "label records", 32 * 1024),
+                road_glyph_buffer: storage(device, "road glyph records", ROAD_GLYPH_RECORD_BYTES * 1024),
+            }
+        };
+        let frame_group = Self::frame_group(device, &frame_layout, &frame_uniform, &frame_store);
+        let draw_store = if is_webgl2 {
+            let buffer = DynamicDrawBuffer::new(device, "label draws ubo", LABEL_DRAW_BYTES, 256);
+            let group = Self::draw_group_dynamic(device, &draw_layout, &buffer);
+            LabelDrawsStore::DynamicUniform { buffer, group }
+        } else {
+            let buffer = storage(device, "label draws", 16 * 1024);
+            let group = Self::draw_group_storage(device, &draw_layout, &buffer);
+            LabelDrawsStore::Storage { buffer, group }
+        };
         ScreenLabelSubsystem {
             device: device.clone(),
             sources,
@@ -315,26 +373,43 @@ impl ScreenLabelSubsystem {
             atlas_groups,
             scene_group,
             frame_uniform,
-            label_buffer,
-            road_glyph_buffer,
+            frame_store,
             frame_group,
-            draw_buffer,
-            draw_group,
+            draw_store,
             draw_records: Vec::new(),
             draws: Vec::new(),
         }
     }
 
-    fn frame_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, labels: &wgpu::Buffer, road_glyphs: &wgpu::Buffer) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("label frame"),
-            layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: labels.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: road_glyphs.as_entire_binding() }],
-        })
+    fn frame_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, store: &LabelFrameStore) -> wgpu::BindGroup {
+        match store {
+            LabelFrameStore::Storage { label_buffer, road_glyph_buffer } => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("label frame"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: label_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: road_glyph_buffer.as_entire_binding() },
+                ],
+            }),
+            LabelFrameStore::DataTextures { labels, road_glyphs } => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("label frame webgl2"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(labels.view()) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(road_glyphs.view()) },
+                ],
+            }),
+        }
     }
 
-    fn draw_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+    fn draw_group_storage(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("label draws"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] })
+    }
+
+    fn draw_group_dynamic(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &DynamicDrawBuffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("label draws webgl2"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.binding_resource() }] })
     }
 
     /// The style's label opacity by zoom.
@@ -462,25 +537,50 @@ impl RenderSubsystem for ScreenLabelSubsystem {
         queue.write_buffer(&self.frame_uniform, 0, &frame);
         let records = &self.prepare.cache.frame_records[..self.prepare.cache.label_count * record::FLOATS];
         let record_bytes: Vec<u8> = records.iter().flat_map(|value| value.to_le_bytes()).collect();
-        if record_bytes.len() as u64 > self.label_buffer.size() {
-            self.label_buffer = storage(&self.device, "label records", grown_size(self.label_buffer.size(), record_bytes.len() as u64));
-            self.frame_group = Self::frame_group(&self.device, &self.frame_layout, &self.frame_uniform, &self.label_buffer, &self.road_glyph_buffer);
-        }
-        queue.write_buffer(&self.label_buffer, 0, &record_bytes);
         let road_records = &self.prepare.road_glyph_records[..self.prepare.road_glyph_count * ROAD_GLYPH_FLOATS];
-        if !road_records.is_empty() {
-            let road_bytes: Vec<u8> = road_records.iter().flat_map(|value| value.to_le_bytes()).collect();
-            if road_bytes.len() as u64 > self.road_glyph_buffer.size() {
-                self.road_glyph_buffer = storage(&self.device, "road glyph records", grown_size(self.road_glyph_buffer.size(), road_bytes.len() as u64));
-                self.frame_group = Self::frame_group(&self.device, &self.frame_layout, &self.frame_uniform, &self.label_buffer, &self.road_glyph_buffer);
+        let road_bytes: Vec<u8> = road_records.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut rebuild_frame_group = false;
+        match &mut self.frame_store {
+            LabelFrameStore::Storage { label_buffer, road_glyph_buffer } => {
+                if record_bytes.len() as u64 > label_buffer.size() {
+                    *label_buffer = storage(&self.device, "label records", grown_size(label_buffer.size(), record_bytes.len() as u64));
+                    rebuild_frame_group = true;
+                }
+                queue.write_buffer(label_buffer, 0, &record_bytes);
+                if !road_bytes.is_empty() {
+                    if road_bytes.len() as u64 > road_glyph_buffer.size() {
+                        *road_glyph_buffer = storage(&self.device, "road glyph records", grown_size(road_glyph_buffer.size(), road_bytes.len() as u64));
+                        rebuild_frame_group = true;
+                    }
+                    queue.write_buffer(road_glyph_buffer, 0, &road_bytes);
+                }
             }
-            queue.write_buffer(&self.road_glyph_buffer, 0, &road_bytes);
+            LabelFrameStore::DataTextures { labels, road_glyphs } => {
+                if labels.write_bytes(&self.device, queue, &record_bytes) {
+                    rebuild_frame_group = true;
+                }
+                if !road_bytes.is_empty() && road_glyphs.write_bytes(&self.device, queue, &road_bytes) {
+                    rebuild_frame_group = true;
+                }
+            }
         }
-        if self.draw_records.len() as u64 > self.draw_buffer.size() {
-            self.draw_buffer = storage(&self.device, "label draws", grown_size(self.draw_buffer.size(), self.draw_records.len() as u64));
-            self.draw_group = Self::draw_group(&self.device, &self.draw_layout, &self.draw_buffer);
+        if rebuild_frame_group {
+            self.frame_group = Self::frame_group(&self.device, &self.frame_layout, &self.frame_uniform, &self.frame_store);
         }
-        queue.write_buffer(&self.draw_buffer, 0, &self.draw_records);
+        match &mut self.draw_store {
+            LabelDrawsStore::Storage { buffer, group } => {
+                if self.draw_records.len() as u64 > buffer.size() {
+                    *buffer = storage(&self.device, "label draws", grown_size(buffer.size(), self.draw_records.len() as u64));
+                    *group = Self::draw_group_storage(&self.device, &self.draw_layout, buffer);
+                }
+                queue.write_buffer(buffer, 0, &self.draw_records);
+            }
+            LabelDrawsStore::DynamicUniform { buffer, group } => {
+                if buffer.write_packed_records(&self.device, queue, &self.draw_records) {
+                    *group = Self::draw_group_dynamic(&self.device, &self.draw_layout, buffer);
+                }
+            }
+        }
 
     }
 
@@ -495,7 +595,9 @@ impl RenderSubsystem for ScreenLabelSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draw_group, &[]);
+        if let LabelDrawsStore::Storage { group, .. } = &self.draw_store {
+            pass.set_bind_group(1, group, &[]);
+        }
         pass.set_bind_group(3, &self.scene_group, &[]);
         let (mut bound_pipeline, mut bound_atlas) = (None, None);
         for draw in &self.draws {
@@ -512,7 +614,15 @@ impl RenderSubsystem for ScreenLabelSubsystem {
                 bound_atlas = Some(draw.atlas);
             }
             pass.set_vertex_buffer(0, draw.tile.buffer.slice(draw.byte_offset..draw.byte_offset + u64::from(draw.vertex_count) * LABEL_VERTEX_BYTES));
-            pass.draw(0..draw.vertex_count, draw.instance..draw.instance + 1);
+            match &self.draw_store {
+                LabelDrawsStore::Storage { .. } => {
+                    pass.draw(0..draw.vertex_count, draw.instance..draw.instance + 1);
+                }
+                LabelDrawsStore::DynamicUniform { buffer, group } => {
+                    pass.set_bind_group(1, group, &[buffer.offset_of(draw.instance)]);
+                    pass.draw(0..draw.vertex_count, 0..1);
+                }
+            }
         }
     }
 }

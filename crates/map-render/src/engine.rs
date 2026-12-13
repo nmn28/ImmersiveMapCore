@@ -70,7 +70,10 @@ use crate::starfield::StarfieldSubsystem;
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit};
 
-use crate::tiles::archive::{Archive, FileRanges, HttpRanges, MemoryRanges};
+use crate::tiles::archive::{Archive, MemoryRanges};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tiles::archive::{FileRanges, HttpRanges};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::tiles::cache::DiskCache;
 use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
 use map_style::style::default::ProtomapsBasemapMapStyle;
@@ -88,6 +91,7 @@ pub fn hosted_attribution() -> Attribution {
 pub const OVERVIEW_CREDIT: &str = "Biomes © RESOLVE, CC BY 4.0";
 
 /// The disk the cache of fetched tiles may take.
+#[cfg(not(target_arch = "wasm32"))]
 const DISK_CACHE_BYTES: u64 = 256 << 20;
 
 /// Where the vector tiles come from.
@@ -219,15 +223,34 @@ impl TileSettings {
     }
 
     fn loader_for(&self, tile_source: &TileArchiveLocation, overview_enabled: bool, parse: ParseSettings, labels: Option<std::sync::Arc<text_layout::TextLayout>>) -> TileLoader {
-        let source = match tile_source {
-            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
-            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone()))))),
-            TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
-        };
-        // Named by the source's identity alone: made without the network, read offline.
-        let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &source.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
         let overview = self.overview_archive.as_ref().filter(|_| overview_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), parse, labels)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let source = match tile_source {
+                TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
+                TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone()))))),
+                TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
+            };
+            // Named by the source's identity alone: made without the network, read offline.
+            let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &source.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
+            TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), parse, labels)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let source = match tile_source {
+                TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
+                TileArchiveLocation::Url(url) => TileSource::RemoteArchive {
+                    url: url.clone(),
+                    index: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                },
+                TileArchiveLocation::File(path) => TileSource::Addresses(TileAddresses::with_fetch(
+                    path.display().to_string(),
+                    0,
+                    |_| Err(crate::tiles::archive::ArchiveError::Unreachable("file archives are unavailable on wasm32".to_owned())),
+                )),
+            };
+            TileLoader::new_wasm(source, overview, self.loader_threads.unwrap_or_else(TileLoader::default_threads), parse, labels)
+        }
     }
 }
 /// The style's map colour (`BaseColors::map`, the land's): what shows
@@ -330,7 +353,7 @@ pub struct MapEngine {
     /// The style's map colour, `map_color(style)`.
     map_color: [f64; 4],
     /// The frames' clock: since the engine was made, or the time a host fixed.
-    started: std::time::Instant,
+    started: web_time::Instant,
     fixed_time: Option<f64>,
     frame_number: u64,
     camera: CameraStateController,
@@ -382,6 +405,81 @@ fn view_settings(settings: &MapSettings) -> ViewSettings {
     ViewSettings { presentation: settings.presentation, maximum_zoom_level: settings.maximum_zoom_level, raster_band_margin_share: 0.0, rule_sets: RingRuleSets::default() }
 }
 
+/// Requests the highest-priority compatible adapter from `instance` following
+/// `prefer_order` (for example `&[Backends::VULKAN, Backends::GL]` on Android or
+/// `&[Backends::BROWSER_WEBGPU, Backends::GL]` on Web).
+///
+/// When `require_compute_on_gl` is true and only an OpenGL/GLES adapter is found,
+/// verifies `DownlevelFlags::COMPUTE_SHADERS` (GLES 3.1+) and returns a clear error
+/// if missing.
+pub async fn request_preferred_adapter(
+    surface: Option<&wgpu::Surface<'_>>,
+    instance: &wgpu::Instance,
+    prefer_order: &[wgpu::Backends],
+    require_compute_on_gl: bool,
+) -> Result<wgpu::Adapter, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut gl_lacks_compute = false;
+        let device_rank = |ty: wgpu::DeviceType| match ty {
+            wgpu::DeviceType::DiscreteGpu => 0u8,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        };
+        let order: &[wgpu::Backends] = if prefer_order.is_empty() {
+            &[wgpu::Backends::all()]
+        } else {
+            prefer_order
+        };
+        for &backends in order {
+            let mut candidates: Vec<wgpu::Adapter> = instance
+                .enumerate_adapters(backends)
+                .await
+                .into_iter()
+                .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
+                .collect();
+            candidates.sort_by_key(|a| device_rank(a.get_info().device_type));
+            for adapter in candidates {
+                let info = adapter.get_info();
+                if require_compute_on_gl && info.backend == wgpu::Backend::Gl {
+                    let downlevel = adapter.get_downlevel_capabilities();
+                    if !downlevel.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+                        gl_lacks_compute = true;
+                        continue;
+                    }
+                }
+                return Ok(adapter);
+            }
+        }
+        if gl_lacks_compute {
+            return Err("OpenGL ES adapter lacks COMPUTE_SHADERS (requires GLES 3.1+)".to_owned());
+        }
+        Err(format!("no compatible GPU adapter found for preferred backends {order:?}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = prefer_order;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if require_compute_on_gl && adapter.get_info().backend == wgpu::Backend::Gl {
+            let downlevel = adapter.get_downlevel_capabilities();
+            if !downlevel.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+                return Err("OpenGL ES adapter lacks COMPUTE_SHADERS (requires GLES 3.1+)".to_owned());
+            }
+        }
+        Ok(adapter)
+    }
+}
+
 impl MapEngine {
     /// An engine that draws to a surface of `width` by `height` device pixels.
     pub async fn with_surface(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
@@ -389,6 +487,20 @@ impl MapEngine {
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false, apply_limit_buckets: false })
             .await
             .map_err(|error| EngineError::NoAdapter(error.to_string()))?;
+        Self::with_adapter_and_surface(adapter, surface, width, height, pixels_per_point, tiles, settings).await
+    }
+
+    /// An engine that draws to `surface` using a caller-selected `adapter`
+    /// (for example one returned by [`request_preferred_adapter`]).
+    pub async fn with_adapter_and_surface(
+        adapter: wgpu::Adapter,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        pixels_per_point: f64,
+        tiles: &TileSettings,
+        settings: &MapSettings,
+    ) -> Result<MapEngine, EngineError> {
         let gpu = GpuContext::new(&adapter).await.map_err(|error| EngineError::NoDevice(error.to_string()))?;
         let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).ok_or_else(|| EngineError::Surface("the adapter has no format for it".to_owned()))?;
         // A format that is not sRGB, as the web's canvas: the shaders write
@@ -407,12 +519,38 @@ impl MapEngine {
 
     /// An engine that draws to a texture: for a host with no window, the tests among them.
     pub async fn offscreen(width: u32, height: u32, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        Self::offscreen_with_webgl2(width, height, tiles, settings, false).await
+    }
+
+    /// An offscreen engine that optionally forces the WebGL2 downlevel render path
+    /// (zero storage buffers, zero non-zero `first_instance`, separate vertex/index buffers).
+    pub async fn offscreen_with_webgl2(
+        width: u32,
+        height: u32,
+        tiles: &TileSettings,
+        settings: &MapSettings,
+        force_webgl2: bool,
+    ) -> Result<MapEngine, EngineError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false, apply_limit_buckets: false })
             .await
             .map_err(|error| EngineError::NoAdapter(error.to_string()))?;
-        let gpu = GpuContext::new(&adapter).await.map_err(|error| EngineError::NoDevice(error.to_string()))?;
+        Self::offscreen_with_adapter(adapter, width, height, tiles, settings, force_webgl2).await
+    }
+
+    /// An offscreen engine using a caller-selected `adapter`.
+    pub async fn offscreen_with_adapter(
+        adapter: wgpu::Adapter,
+        width: u32,
+        height: u32,
+        tiles: &TileSettings,
+        settings: &MapSettings,
+        force_webgl2: bool,
+    ) -> Result<MapEngine, EngineError> {
+        let gpu = GpuContext::new_with_webgl2_override(&adapter, force_webgl2)
+            .await
+            .map_err(|error| EngineError::NoDevice(error.to_string()))?;
         // Not sRGB, as the surface's: the shaders write colours already in sRGB.
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -441,21 +579,23 @@ impl MapEngine {
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
         let mut shadows = ShadowResources::new(&gpu.device);
         shadows.ensure_mask_size(&gpu.device, width.max(1), height.max(1));
-        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings, &shadows);
+        let is_webgl2 = gpu.capabilities.is_webgl2;
+        let mut flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader(settings, text.clone()), gpu.capabilities.clip_distances, is_webgl2, tiles.tree_model.as_deref(), tiles.cache_dir.as_deref(), settings, &shadows);
         let model_tiles = ModelTileSubsystem::new(
             &gpu.device,
             &gpu.queue,
             formats,
             flat_tiles.standing_frame_bindings(),
             gpu.capabilities.clip_distances,
+            is_webgl2,
             gpu.capabilities.texture_compression_astc,
             tiles.cache_dir.clone(),
             settings.scene.extrusion.rise_seconds,
         );
         flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
-        let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances);
-        let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats);
-        let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats);
+        let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances, is_webgl2);
+        let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
+        let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
         let sources = SharedLabelSources::default();
         if label_atlases.is_some() {
             flat_tiles.share_label_sources(sources.clone());
@@ -464,7 +604,7 @@ impl MapEngine {
             }
         }
         let surface_labels = label_atlases.as_ref().and_then(|atlases| {
-            SurfaceLabelSubsystem::new(&gpu.device, formats, flat_tiles.frame_bindings(), atlases, sources.clone(), gpu.capabilities.clip_distances)
+            SurfaceLabelSubsystem::new(&gpu.device, formats, flat_tiles.frame_bindings(), atlases, sources.clone(), gpu.capabilities.clip_distances, is_webgl2)
                 .map_err(|why| log::warn!("no names painted on the map: {why}"))
                 .ok()
                 .map(|mut labels| {
@@ -473,7 +613,7 @@ impl MapEngine {
                 })
         });
         let screen_labels = label_atlases.map(|atlases| {
-            let mut labels = ScreenLabelSubsystem::new(&gpu.device, formats, atlases, sources, settings.label_base);
+            let mut labels = ScreenLabelSubsystem::new(&gpu.device, formats, atlases, sources, settings.label_base, is_webgl2);
             labels.set_label_opacity(crate::tiles::loader::label_opacity(&settings.style));
             labels
         });
@@ -510,7 +650,7 @@ impl MapEngine {
             horizon,
             scene,
             map_color,
-            started: std::time::Instant::now(),
+            started: web_time::Instant::now(),
             fixed_time: None,
             frame_number: 0,
             camera,
@@ -1731,28 +1871,40 @@ impl MapEngine {
 
     /// The last frame of an offscreen engine as RGBA rows, top first, `None` for one that draws to a surface.
     pub fn read_pixels(&self) -> Option<Vec<u8>> {
-        let Target::Texture(texture) = &self.target else { return None };
-        let (width, height) = (texture.width(), texture.height());
-        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame readback"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame readback") });
-        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
-        self.gpu.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let mapped = slice.get_mapped_range().ok()?;
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height {
-            let start = (y * row) as usize;
-            pixels.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
-        Some(pixels)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Target::Texture(texture) = &self.target else { return None };
+            let (width, height) = (texture.width(), texture.height());
+            let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame readback"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame readback") });
+            encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+            self.gpu.queue.submit([encoder.finish()]);
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+            let mapped = slice.get_mapped_range().ok()?;
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                let start = (y * row) as usize;
+                pixels.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+            }
+            Some(pixels)
+        }
     }
 
     /// The GPU the engine draws with: the adapter, what the device took of it, the limits.
     pub fn gpu_report(&self) -> String {
         self.gpu.report()
+    }
+
+    /// The active GPU backend name (`"vulkan"`, `"metal"`, `"webgpu"`, `"webgl2"`, `"gl"`, `"dx12"`, `"other"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.gpu.capabilities.backend_label
     }
 
     /// What the device can do beyond core WebGPU.

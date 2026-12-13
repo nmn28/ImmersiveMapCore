@@ -109,6 +109,7 @@ impl LabelAtlases {
         if system.is_none() {
             named.extend([("label text atlas", &images.text_atlas), ("label thin text atlas", &images.thin_text_atlas)]);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let mut decoded: Vec<Result<RgbaImage, String>> = std::thread::scope(|scope| {
             let threads: Vec<_> = named.iter().map(|(name, bytes)| scope.spawn(move || decode_webp(bytes).map_err(|why| format!("{name}: {why}")))).collect();
             threads.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("the decoder panicked".to_owned()))).collect::<Vec<_>>()
@@ -116,6 +117,12 @@ impl LabelAtlases {
         .into_iter()
         .rev()
         .collect();
+        #[cfg(target_arch = "wasm32")]
+        let mut decoded: Vec<Result<RgbaImage, String>> = named
+            .iter()
+            .map(|(name, bytes)| decode_webp(bytes).map_err(|why| format!("{name}: {why}")))
+            .rev()
+            .collect();
         let poi_sprites = decoded.pop().ok_or("the POI sprites")?;
         let upload = |name: &str, image: RgbaImage| -> wgpu::TextureView {
             let size = wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 };

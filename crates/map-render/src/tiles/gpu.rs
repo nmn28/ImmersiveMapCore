@@ -9,6 +9,7 @@
 //! extruded buildings with theirs.
 
 use crate::labels::tile_labels::{LabelRuns, TileLabels};
+use crate::webgl2_data::DataTextureBuffer;
 use tile_parse::unification::{ARENA_SPAN_ALIGNMENT, ArenaSpan, GroundStyleRun, RUN_FLATTENED, TileArenaMeta};
 use wgpu::util::DeviceExt;
 
@@ -70,11 +71,15 @@ pub fn road_layer_pass(styles: &[RoadStyleInfo], camera_zoom: f32) -> RoadLayerP
 pub struct GpuGeometryLayer {
     /// Bytes into the arena.
     pub vertex_offset: u64,
+    pub vertex_byte_count: u64,
     pub index_offset: u64,
+    pub index_byte_count: u64,
     pub index_count: u32,
     pub index_format: wgpu::IndexFormat,
     /// The three style tables, `None` for an empty layer.
     pub styles: Option<wgpu::BindGroup>,
+    /// Data textures backing `styles` on WebGL2 (empty on WebGPU/Vulkan/Metal).
+    pub _styles_textures: Vec<DataTextureBuffer>,
     /// The ground's runs, by style and class in paint order.
     pub runs: Vec<GroundStyleRun>,
     pub is_flattened: bool,
@@ -108,12 +113,16 @@ pub struct ExtrudedGeometry {
     /// Bytes into the arena: the vertices are bound from here, the first vertex 0.
     pub vertex_offset: u64,
     pub vertex_byte_count: u64,
+    /// Bytes into the arena for the extruded index span.
+    pub index_offset: u64,
+    pub index_byte_count: u64,
     /// The first index, in elements of `index_format`, and the count.
     pub first_index: u32,
     pub index_count: u32,
     pub index_format: wgpu::IndexFormat,
-    /// The styles, one `vec4f` colour each, bound as storage.
+    /// The styles, one `vec4f` colour each, bound as storage (or data texture on WebGL2).
     pub styles: wgpu::BindGroup,
+    pub _styles_texture: Option<DataTextureBuffer>,
     /// Where each quarter's indices start, the last the count: empty for a tile kept whole.
     pub quarter_index_starts: Vec<u32>,
     /// Feature-ID ranges inside this tile's extruded index buffer for hiding replaced buildings.
@@ -183,6 +192,8 @@ pub struct TreeGeometry {
 
 pub struct GpuTile {
     pub buffer: wgpu::Buffer,
+    /// Dedicated `BufferUsages::INDEX` buffer on WebGL2 (`None` on WebGPU/Vulkan/Metal where `buffer` is shared).
+    pub index_buffer: Option<wgpu::Buffer>,
     pub byte_length: u64,
     pub ground: GpuGeometryLayer,
     /// The road buckets in the arena's order: structure by structure, role by role.
@@ -200,6 +211,11 @@ impl GpuTile {
     /// A road bucket by its structure and role, in the arena's orders.
     pub fn road(&self, structure: usize, role: usize) -> &GpuGeometryLayer {
         &self.roads[structure * ROAD_ROLES + role]
+    }
+
+    /// The buffer holding this tile's indices (`index_buffer` on WebGL2, shared arena `buffer` otherwise).
+    pub fn index_buffer(&self) -> &wgpu::Buffer {
+        self.index_buffer.as_ref().unwrap_or(&self.buffer)
     }
 }
 
@@ -246,7 +262,7 @@ pub fn label_runs(meta: &TileArenaMeta) -> Result<LabelRuns, String> {
 
 /// Uploads a prepared tile and makes its layers' views. Fails when the
 /// spans do not fit the arena: the tile is then taken as unreadable.
-pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLayout, extruded_styles_layout: &wgpu::BindGroupLayout, arena: &[u8], meta: TileArenaMeta) -> Result<GpuTile, ArenaMismatch> {
+pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout: &wgpu::BindGroupLayout, extruded_styles_layout: &wgpu::BindGroupLayout, arena: &[u8], meta: TileArenaMeta, is_webgl2: bool) -> Result<GpuTile, ArenaMismatch> {
     if meta.spans.len() < GEOMETRY_LAYERS * SPANS_PER_LAYER {
         return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' {}", meta.spans.len(), GEOMETRY_LAYERS * SPANS_PER_LAYER)));
     }
@@ -259,7 +275,27 @@ pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLay
     let mut contents = arena.to_vec();
     contents.resize(arena.len().div_ceil(4).max(4) * 4, 0);
     let label_runs = label_runs(&meta).map_err(ArenaMismatch)?;
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("tile arena"), contents: &contents, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE });
+    let (buffer, index_buffer) = if is_webgl2 {
+        // WebGL2 forbids combining VERTEX and INDEX or STORAGE in one buffer.
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile arena vertices"),
+            contents: &contents,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile arena indices"),
+            contents: &contents,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        (vb, Some(ib))
+    } else {
+        let shared = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile arena"),
+            contents: &contents,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+        });
+        (shared, None)
+    };
     let mut road_index = 0;
     let mut layers: Vec<GpuGeometryLayer> = (0..GEOMETRY_LAYERS)
         .map(|layer| {
@@ -267,27 +303,50 @@ pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLay
             let is_ground = layer == 0;
             let is_road = layer > 0 && layer < GEOMETRY_LAYERS - 1;
             let empty = indices.element_count == 0 || styles.byte_count == 0;
-            let binding = |binding: u32, span: &ArenaSpan, minimum: usize| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: span.byte_offset as u64, size: wgpu::BufferSize::new(span.byte_count.max(minimum) as u64) }),
-            };
-            let bind_group = (!empty).then(|| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let (bind_group, styles_textures) = if empty {
+                (None, Vec::new())
+            } else if is_webgl2 {
+                let s_bytes = &arena[styles.byte_offset..styles.byte_offset + styles.byte_count];
+                let f_bytes = &arena[fades.byte_offset..fades.byte_offset + fades.byte_count];
+                let l_bytes = &arena[lines.byte_offset..lines.byte_offset + lines.byte_count];
+                let s_tex = DataTextureBuffer::from_styles_u32(device, queue, "tile styles tex", s_bytes);
+                let f_tex = DataTextureBuffer::from_bytes(device, queue, "tile fades tex", f_bytes);
+                let l_tex = DataTextureBuffer::from_bytes(device, queue, "tile line styles tex", l_bytes);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tile styles webgl2"),
+                    layout: styles_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(s_tex.view()) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(f_tex.view()) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(l_tex.view()) },
+                    ],
+                });
+                (Some(bg), vec![s_tex, f_tex, l_tex])
+            } else {
+                let binding = |binding: u32, span: &ArenaSpan, minimum: usize| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: span.byte_offset as u64, size: wgpu::BufferSize::new(span.byte_count.max(minimum) as u64) }),
+                };
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("tile styles"),
                     layout: styles_layout,
                     entries: &[binding(0, &styles, POLYGON_STYLE_BYTES), binding(1, &fades, ZOOM_FADE_BYTES), binding(2, &lines, LINE_STYLE_BYTES)],
-                })
-            });
+                });
+                (Some(bg), Vec::new())
+            };
             let edge_line_index_start = is_road.then(|| meta.road_edge_line_index_starts.get(road_index).map(|&start| start as u32)).flatten();
             if is_road {
                 road_index += 1;
             }
             GpuGeometryLayer {
                 vertex_offset: vertices.byte_offset as u64,
+                vertex_byte_count: vertices.byte_count as u64,
                 index_offset: indices.byte_offset as u64,
+                index_byte_count: indices.byte_count as u64,
                 index_count: indices.element_count as u32,
                 index_format: if indices.index_width == Some(2) { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
                 styles: bind_group,
+                _styles_textures: styles_textures,
                 runs: if is_ground { meta.ground_style_runs.clone() } else { Vec::new() },
                 is_flattened: is_ground && meta.ground_style_runs.iter().any(|run| run.flags & RUN_FLATTENED != 0),
                 road_styles: if is_road { read_road_styles(arena, &styles, &fades, &lines) } else { Vec::new() },
@@ -315,20 +374,36 @@ pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLay
         } else {
             arena[indices.byte_offset..indices.byte_offset + indices.byte_count].to_vec()
         };
-        ExtrudedGeometry {
-            vertex_offset: vertices.byte_offset as u64,
-            vertex_byte_count: vertices.byte_count as u64,
-            first_index: (indices.byte_offset / width) as u32,
-            index_count: indices.element_count as u32,
-            index_format: if width == 2 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
-            styles: device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let (extruded_styles_group, styles_texture) = if is_webgl2 {
+            let s_bytes = &arena[styles.byte_offset..styles.byte_offset + styles.byte_count];
+            let tex = DataTextureBuffer::from_styles_u32(device, queue, "extruded styles tex", s_bytes);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("extruded styles webgl2"),
+                layout: extruded_styles_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
+            });
+            (bg, Some(tex))
+        } else {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("extruded styles"),
                 layout: extruded_styles_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: styles.byte_offset as u64, size: wgpu::BufferSize::new(styles.byte_count as u64) }),
                 }],
-            }),
+            });
+            (bg, None)
+        };
+        ExtrudedGeometry {
+            vertex_offset: vertices.byte_offset as u64,
+            vertex_byte_count: vertices.byte_count as u64,
+            index_offset: indices.byte_offset as u64,
+            index_byte_count: indices.byte_count as u64,
+            first_index: (indices.byte_offset / width) as u32,
+            index_count: indices.element_count as u32,
+            index_format: if width == 2 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
+            styles: extruded_styles_group,
+            _styles_texture: styles_texture,
             quarter_index_starts: meta.building_quarter_index_starts.clone(),
             building_ranges,
             index_bytes,
@@ -342,5 +417,6 @@ pub fn create_gpu_tile(device: &wgpu::Device, styles_layout: &wgpu::BindGroupLay
         quarter_starts: meta.tree_quarter_starts.clone(),
     });
     let labels = TileLabels::new(buffer.clone(), meta.labels, label_runs);
-    Ok(GpuTile { byte_length: contents.len() as u64, buffer, ground, roads, bridge_overlay, extruded, trees, labels })
+    let byte_length = if is_webgl2 { (contents.len() * 2) as u64 } else { contents.len() as u64 };
+    Ok(GpuTile { byte_length, buffer, index_buffer, ground, roads, bridge_overlay, extruded, trees, labels })
 }

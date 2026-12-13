@@ -50,6 +50,152 @@ pub fn sample_halves_bilinear(halves: &[u16], size: usize, u: f32, v: f32) -> f3
     north + (south - north) * blend_y
 }
 
+/// Default ray directions for sky occlusion marching.
+pub const DEFAULT_OCCLUSION_DIRECTIONS: u32 = 16;
+/// Default marching steps per direction for sky occlusion.
+pub const DEFAULT_OCCLUSION_STEPS: u32 = 16;
+
+/// One precomputed ray step for horizon-angle sky occlusion, matching the
+/// `vec4f` ray table of `ground-relief-occlusion-gpu.wgsl` (`bitcast<vec2i>(ray.xy)` + `ray.z`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OcclusionRay {
+    pub dx: i32,
+    pub dy: i32,
+    /// `1.0 / step_distance_metres`.
+    pub inv_metres: f32,
+}
+
+impl OcclusionRay {
+    /// Packs into the 16-byte GPU `vec4f` representation (`dx` bits, `dy` bits, `inv_metres`, `0.0`).
+    pub fn to_gpu_words(self) -> [u32; 4] {
+        [self.dx as u32, self.dy as u32, self.inv_metres.to_bits(), 0]
+    }
+}
+
+/// Builds the horizon-marching ray table (`directions * step_count` entries) shared
+/// between `compute_sky_occlusion_cpu` and `ground-relief-occlusion-gpu.wgsl`.
+pub fn build_occlusion_rays(
+    directions: u32,
+    step_count: u32,
+    max_radius_texels: f32,
+    meters_per_pixel: f32,
+) -> Vec<OcclusionRay> {
+    let directions = directions.max(1);
+    let step_count = step_count.max(1);
+    let max_r = max_radius_texels.max(1.0);
+    let mpp = meters_per_pixel.max(1e-4);
+    let mut rays = Vec::with_capacity((directions * step_count) as usize);
+    for d in 0..directions {
+        let angle = (d as f32) * std::f32::consts::TAU / (directions as f32);
+        let (sin_a, cos_a) = angle.sin_cos();
+        for s in 1..=step_count {
+            let t = (s as f32) / (step_count as f32);
+            // Quadratic spacing samples near ridges densely while reaching far peaks.
+            let dist_texels = (1.0 + (max_r - 1.0) * t * t).max(1.0);
+            let mut dx = (cos_a * dist_texels).round() as i32;
+            let mut dy = (sin_a * dist_texels).round() as i32;
+            if dx == 0 && dy == 0 {
+                if cos_a.abs() >= sin_a.abs() {
+                    dx = if cos_a >= 0.0 { 1 } else { -1 };
+                } else {
+                    dy = if sin_a >= 0.0 { 1 } else { -1 };
+                }
+            }
+            let actual_texels = ((dx * dx + dy * dy) as f32).sqrt();
+            let inv_metres = 1.0 / (actual_texels * mpp);
+            rays.push(OcclusionRay { dx, dy, inv_metres });
+        }
+    }
+    rays
+}
+
+/// CPU equivalent of `ground-relief-occlusion-gpu.wgsl` using an explicit ray table
+/// and output `resolution x resolution` over a `width x height` heightfield in metres.
+pub fn compute_sky_occlusion_cpu_with_rays(
+    heights_m: &[f32],
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    directions: u32,
+    step_count: u32,
+    rays: &[OcclusionRay],
+) -> Vec<u8> {
+    if width == 0 || height == 0 || out_width == 0 || out_height == 0 || directions == 0 || step_count == 0 {
+        return Vec::new();
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if heights_m.len() < w * h || rays.len() < (directions * step_count) as usize {
+        return vec![0u8; (out_width * out_height) as usize];
+    }
+    let share = 255.0f32 / (directions as f32);
+    let mut out = vec![0u8; (out_width * out_height) as usize];
+    for oy in 0..out_height {
+        let y = (((2 * oy + 1) * height) / (2 * out_height)) as i32;
+        for ox in 0..out_width {
+            let x = (((2 * ox + 1) * width) / (2 * out_width)) as i32;
+            let base = heights_m[(y as usize) * w + (x as usize)];
+            let mut sum = 0.0f32;
+            let mut index = 0usize;
+            for _ in 0..directions {
+                let mut steepest = 0.0f32;
+                for step in 0..step_count as usize {
+                    let ray = rays[index + step];
+                    let sx = x + ray.dx;
+                    let sy = y + ray.dy;
+                    if sx < 0 || sy < 0 || sx >= width as i32 || sy >= height as i32 {
+                        break;
+                    }
+                    let slope = (heights_m[(sy as usize) * w + (sx as usize)] - base) * ray.inv_metres;
+                    if slope > steepest {
+                        steepest = slope;
+                    }
+                }
+                sum += steepest / (1.0 + steepest * steepest).sqrt();
+                index += step_count as usize;
+            }
+            let scaled = sum * share;
+            let mut rounded = scaled.floor();
+            if scaled - rounded >= 0.5 {
+                rounded += 1.0;
+            }
+            out[(oy * out_width + ox) as usize] = rounded.clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Computes horizon-angle sky occlusion (`R8Unorm` bytes, 0 = open sky, 255 = fully occluded)
+/// on the CPU, matching `ground-relief-occlusion-gpu.wgsl`.
+pub fn compute_sky_occlusion_cpu(
+    heights_m: &[f32],
+    width: u32,
+    height: u32,
+    meters_per_pixel: f32,
+) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let max_radius = ((width.min(height) as f32) * 0.25).clamp(4.0, 32.0);
+    let rays = build_occlusion_rays(
+        DEFAULT_OCCLUSION_DIRECTIONS,
+        DEFAULT_OCCLUSION_STEPS,
+        max_radius,
+        meters_per_pixel,
+    );
+    compute_sky_occlusion_cpu_with_rays(
+        heights_m,
+        width,
+        height,
+        width,
+        height,
+        DEFAULT_OCCLUSION_DIRECTIONS,
+        DEFAULT_OCCLUSION_STEPS,
+        &rays,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,10 +28,15 @@ pub mod shadows;
 pub mod starfield;
 mod tile_grid;
 pub mod tiles;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod wasm_fetch;
+pub mod webgl2_data;
+
+pub use gpu::GpuCapabilities;
 
 pub use tiles::loader::LabelSettings;
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
-pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, TileArchiveLocation, TileSettings};
+pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, TileArchiveLocation, TileSettings, request_preferred_adapter};
 pub use ground_relief::Encoding as TerrainEncoding;
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;

@@ -6,13 +6,17 @@
 //! planner `Relief` demand, and `GroundReliefUniform` encoding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
-use std::time::Instant;
+use web_time::Instant;
 
 use ground_relief::Encoding;
 use map_frame::planner::{Relief, T};
@@ -22,10 +26,14 @@ use map_visibility::rules::FlatRingBand;
 use tile_loading::retry::TileRetryController;
 use wgpu::util::DeviceExt;
 
-use super::archive::{ArchiveError, http_agent, retry_after};
+use super::archive::ArchiveError;
+#[cfg(not(target_arch = "wasm32"))]
+use super::archive::{http_agent, retry_after};
+#[cfg(not(target_arch = "wasm32"))]
 use super::cache::DiskCache;
 use super::loader::{TileKey, key};
 use super::pipelines::GROUND_RELIEF_BYTES;
+#[cfg(not(target_arch = "wasm32"))]
 use super::source::Answer;
 use crate::frame::FrameRelief;
 use crate::settings::GroundReliefSettings;
@@ -34,13 +42,16 @@ use crate::settings::GroundReliefSettings;
 const RELIEF_CACHE_BYTES: u64 = 64 << 20;
 
 /// Disk cache budget for raw terrain tile images.
+#[cfg(not(target_arch = "wasm32"))]
 const RELIEF_DISK_CACHE_BYTES: u64 = 128 << 20;
 
+#[cfg(not(target_arch = "wasm32"))]
 type FetchFn = Box<dyn Fn(&str) -> Result<Answer, ArchiveError> + Send + Sync>;
 
 struct DecodedRelief {
     size: usize,
     halves: Vec<u16>,
+    occlusion: Vec<u8>,
     min_metres: f32,
     max_metres: f32,
 }
@@ -64,11 +75,14 @@ struct Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
+    #[cfg(not(target_arch = "wasm32"))]
     wake: Condvar,
     template: String,
     max_zoom: u8,
     encoding: Encoding,
+    #[cfg(not(target_arch = "wasm32"))]
     fetch: FetchFn,
+    #[cfg(not(target_arch = "wasm32"))]
     cache: Option<DiskCache>,
     in_flight: AtomicUsize,
 }
@@ -81,6 +95,33 @@ impl Shared {
             .replace("{y}", &tile.y.to_string())
     }
 
+    fn decode_bytes(&self, z: u8, x: u32, y: u32, bytes: &[u8]) -> ReliefOutcome {
+        match ground_relief::decode(bytes, self.encoding) {
+            Ok(heights) => {
+                let (min_metres, max_metres) = ground_relief::height_range(&heights.metres);
+                let halves = ground_relief::halves(&heights.metres);
+                // Approximate ground metres per texel for this Web Mercator tile.
+                let lat_rad = map_geo::projection::latitude_from_normalized_world_y(
+                    (f64::from(y) + 0.5) / f64::from(1u32 << z),
+                );
+                let tile_side_m = 40_075_016.686 * lat_rad.cos().abs().max(0.05) / f64::from(1u32 << z);
+                let mpp = (tile_side_m / (heights.size.max(1) as f64)) as f32;
+                let occlusion = ground_relief::compute_sky_occlusion_cpu(
+                    &heights.metres,
+                    heights.size as u32,
+                    heights.size as u32,
+                    mpp,
+                );
+                ReliefOutcome::Ready(DecodedRelief { size: heights.size, halves, occlusion, min_metres, max_metres })
+            }
+            Err(error) => {
+                log::warn!("relief tile ({z}/{x}/{y}) decode failed: {error}");
+                ReliefOutcome::Missing
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn fetch_tile(&self, tile: T) -> ReliefOutcome {
         if tile.z < 0 || tile.z > i32::from(self.max_zoom) || tile.x < 0 || tile.y < 0 {
             return ReliefOutcome::Missing;
@@ -111,16 +152,28 @@ impl Shared {
                 }
             }
         };
-        match ground_relief::decode(&bytes, self.encoding) {
-            Ok(heights) => {
-                let (min_metres, max_metres) = ground_relief::height_range(&heights.metres);
-                let halves = ground_relief::halves(&heights.metres);
-                ReliefOutcome::Ready(DecodedRelief { size: heights.size, halves, min_metres, max_metres })
-            }
-            Err(error) => {
-                log::warn!("relief tile ({z}/{x}/{y}) decode failed: {error}");
-                ReliefOutcome::Missing
-            }
+        self.decode_bytes(z, x, y, &bytes)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn fetch_tile_wasm(&self, tile: T) -> ReliefOutcome {
+        if tile.z < 0 || tile.z > i32::from(self.max_zoom) || tile.x < 0 || tile.y < 0 {
+            return ReliefOutcome::Missing;
+        }
+        let (z, x, y) = (tile.z as u8, tile.x as u32, tile.y as u32);
+        let url = self.url(tile);
+        let answer = match crate::wasm_fetch::fetch_bytes(&url, None).await {
+            Ok(answer) => answer,
+            Err(error) => return ReliefOutcome::Failed(ArchiveError::Unreachable(error)),
+        };
+        match answer.status {
+            200 => self.decode_bytes(z, x, y, &answer.body),
+            204 | 404 | 410 => ReliefOutcome::Missing,
+            status => ReliefOutcome::Failed(ArchiveError::Refused {
+                status,
+                retry_after: answer.retry_after,
+                what: format!("{url} answered {status}"),
+            }),
         }
     }
 }
@@ -128,10 +181,16 @@ impl Shared {
 struct ReliefLoader {
     shared: Arc<Shared>,
     landed: Receiver<LandedRelief>,
+    #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    tx: Sender<LandedRelief>,
+    #[cfg(target_arch = "wasm32")]
+    max_concurrent: usize,
 }
 
 impl ReliefLoader {
+    #[cfg(not(target_arch = "wasm32"))]
     fn new(template: String, max_zoom: u8, encoding: Encoding, cache: Option<DiskCache>, threads: usize) -> ReliefLoader {
         let agent = http_agent();
         ReliefLoader::with_fetch(template, max_zoom, encoding, cache, threads, move |url| {
@@ -154,6 +213,7 @@ impl ReliefLoader {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn with_fetch(
         template: String,
         max_zoom: u8,
@@ -186,6 +246,19 @@ impl ReliefLoader {
         ReliefLoader { shared, landed: rx, workers }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn new_wasm(template: String, max_zoom: u8, encoding: Encoding, max_concurrent: usize) -> ReliefLoader {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
+            template,
+            max_zoom,
+            encoding,
+            in_flight: AtomicUsize::new(0),
+        });
+        let (tx, rx) = channel();
+        ReliefLoader { shared, landed: rx, tx, max_concurrent: max_concurrent.clamp(1, 4) }
+    }
+
     fn want(&self, tiles: Vec<T>) {
         let mut queue = self.shared.queue.lock().expect("relief queue");
         queue.wanted.clear();
@@ -194,8 +267,13 @@ impl ReliefLoader {
                 queue.wanted.push_back(tile);
             }
         }
-        if !queue.wanted.is_empty() {
+        let has_wanted = !queue.wanted.is_empty();
+        drop(queue);
+        if has_wanted {
+            #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
+            #[cfg(target_arch = "wasm32")]
+            pump_relief_wasm(&self.shared, &self.tx, self.max_concurrent);
         }
     }
 
@@ -219,14 +297,49 @@ impl Drop for ReliefLoader {
             let mut queue = self.shared.queue.lock().expect("relief queue");
             queue.stop = true;
             queue.wanted.clear();
+            #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn pump_relief_wasm(shared: &Arc<Shared>, tx: &Sender<LandedRelief>, max_concurrent: usize) {
+    loop {
+        let tile = {
+            let mut queue = shared.queue.lock().expect("relief queue");
+            if queue.stop || queue.taken.len() >= max_concurrent {
+                return;
+            }
+            let Some(tile) = queue.wanted.pop_front() else {
+                return;
+            };
+            if !queue.taken.insert(key(tile)) {
+                continue;
+            }
+            shared.in_flight.fetch_add(1, Ordering::AcqRel);
+            tile
+        };
+        let shared_task = shared.clone();
+        let tx_task = tx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = shared_task.fetch_tile_wasm(tile).await;
+            {
+                let mut queue = shared_task.queue.lock().expect("relief queue");
+                queue.taken.remove(&key(tile));
+            }
+            shared_task.in_flight.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx_task.send(LandedRelief { tile, outcome });
+            pump_relief_wasm(&shared_task, &tx_task, max_concurrent);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(shared: Arc<Shared>, tx: Sender<LandedRelief>) {
     loop {
         let tile = {
@@ -257,13 +370,14 @@ fn worker_loop(shared: Arc<Shared>, tx: Sender<LandedRelief>) {
     }
 }
 
-/// One loaded terrain tile: CPU half-float heights + GPU `R16Float` texture view.
+/// One loaded terrain tile: CPU half-float heights + GPU `R16Float` height and `R8Unorm` occlusion texture views.
 pub struct ReliefTile {
     pub size: usize,
     pub halves: Vec<u16>,
     pub min_metres: f32,
     pub max_metres: f32,
     pub view: wgpu::TextureView,
+    pub occlusion_view: wgpu::TextureView,
     pub byte_length: u64,
 }
 
@@ -333,18 +447,31 @@ impl ReliefStore {
         if !settings.is_enabled || settings.terrain_url_template.is_empty() {
             return None;
         }
-        let cache = cache_dir.and_then(|dir| {
-            DiskCache::open(dir, &format!("relief:{}", settings.terrain_url_template), RELIEF_DISK_CACHE_BYTES)
-                .map_err(|why| log::warn!("no relief cache in {}: {why}", dir.display()))
-                .ok()
-        });
-        Some(ReliefLoader::new(
-            settings.terrain_url_template.clone(),
-            settings.max_zoom,
-            settings.encoding,
-            cache,
-            settings.maximum_concurrent_loads.clamp(1, 4),
-        ))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cache = cache_dir.and_then(|dir| {
+                DiskCache::open(dir, &format!("relief:{}", settings.terrain_url_template), RELIEF_DISK_CACHE_BYTES)
+                    .map_err(|why| log::warn!("no relief cache in {}: {why}", dir.display()))
+                    .ok()
+            });
+            Some(ReliefLoader::new(
+                settings.terrain_url_template.clone(),
+                settings.max_zoom,
+                settings.encoding,
+                cache,
+                settings.maximum_concurrent_loads.clamp(1, 4),
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cache_dir;
+            Some(ReliefLoader::new_wasm(
+                settings.terrain_url_template.clone(),
+                settings.max_zoom,
+                settings.encoding,
+                settings.maximum_concurrent_loads.clamp(1, 4),
+            ))
+        }
     }
 
     /// Replaces the terrain configuration, clearing cached tiles if the source changed.
@@ -412,7 +539,23 @@ impl ReliefStore {
                         &bytes,
                     );
                     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    let byte_length = (bytes.len() * 2) as u64;
+                    let occ_tex = device.create_texture_with_data(
+                        queue,
+                        &wgpu::TextureDescriptor {
+                            label: Some("ground relief sky occlusion"),
+                            size: wgpu::Extent3d { width: size_u32, height: size_u32, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::R8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        &decoded.occlusion,
+                    );
+                    let occlusion_view = occ_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let byte_length = (bytes.len() * 2 + decoded.occlusion.len()) as u64;
                     self.resident.insert(
                         tile_key,
                         ResidentRelief {
@@ -422,6 +565,7 @@ impl ReliefStore {
                                 min_metres: decoded.min_metres,
                                 max_metres: decoded.max_metres,
                                 view,
+                                occlusion_view,
                                 byte_length,
                             }),
                             last_used: self.use_clock,
@@ -518,6 +662,10 @@ impl ReliefStore {
 
     pub fn tile_view(&self, tile_key: TileKey) -> Option<&wgpu::TextureView> {
         self.resident.get(&tile_key)?.tile.as_ref().map(|t| &t.view)
+    }
+
+    pub fn occlusion_view(&self, tile_key: TileKey) -> Option<&wgpu::TextureView> {
+        self.resident.get(&tile_key)?.tile.as_ref().map(|t| &t.occlusion_view)
     }
 
     /// Finds the tile itself or its finest resident ancestor that holds heights.

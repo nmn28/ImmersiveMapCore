@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::FrameFormats;
 use crate::tiles::pipelines::stencil;
+use crate::webgl2_data::DynamicDrawBuffer;
 
 use super::ModelTileId;
 
@@ -58,18 +59,23 @@ impl ModelTilePipelines {
         formats: FrameFormats,
         standing_frame_layout: &wgpu::BindGroupLayout,
         clip_distances: bool,
+        is_webgl2: bool,
     ) -> Self {
         let draws_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model tile draws"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(MODEL_TILE_DRAW_BYTES),
-                },
-                count: None,
+            entries: &[if is_webgl2 {
+                DynamicDrawBuffer::layout_entry(0, wgpu::ShaderStages::VERTEX, MODEL_TILE_DRAW_BYTES)
+            } else {
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(MODEL_TILE_DRAW_BYTES),
+                    },
+                    count: None,
+                }
             }],
         });
 
@@ -106,9 +112,14 @@ impl ModelTilePipelines {
             ..Default::default()
         });
 
-        let raw = map_shaders::module("scene-models/shaders/model-tile.wgsl")
-            .expect("map-shaders has scene-models/shaders/model-tile.wgsl");
-        let source = map_shaders::clip_distance_variant(&raw, clip_distances);
+        let source = if is_webgl2 {
+            map_shaders::module("webgl2/model-tile-webgl2.wgsl")
+                .expect("map-shaders has webgl2/model-tile-webgl2.wgsl")
+        } else {
+            let raw = map_shaders::module("scene-models/shaders/model-tile.wgsl")
+                .expect("map-shaders has scene-models/shaders/model-tile.wgsl");
+            map_shaders::clip_distance_variant(&raw, clip_distances)
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("model tile"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

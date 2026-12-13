@@ -8,5 +8,5 @@ description = "The map's WGSL shaders, the one copy every port reads, with the r
 [dependencies]
 
 [dev-dependencies]
-# The front end and validator wgpu 30 builds the shaders with.
-naga = { version = "30", features = ["wgsl-in"] }
+# The front end, validator, and GLSL ES 3.00 backend wgpu 30 builds the shaders with.
+naga = { version = "30", features = ["wgsl-in", "glsl-out"] }

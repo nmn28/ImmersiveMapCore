@@ -16,6 +16,7 @@ use super::glb::{SKINNED_VERTEX_STRIDE, SceneModelError, parse_glb};
 use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::pipelines::stencil;
+use crate::webgl2_data::{DataTextureBuffer, DynamicDrawBuffer};
 
 /// Size of `SkinnedSceneModelDraw` in `scene-model-skinned.wgsl` (128 bytes).
 pub const SKINNED_SCENE_MODEL_DRAW_BYTES: u64 = 128;
@@ -77,9 +78,20 @@ fn identity_joint_matrices(count: usize) -> Vec<f32> {
     out
 }
 
+enum SkinnedDrawsStore {
+    Storage(wgpu::Buffer),
+    Dynamic(DynamicDrawBuffer),
+}
+
+enum JointsStore {
+    Storage(wgpu::Buffer),
+    DataTexture(DataTextureBuffer),
+}
+
 pub struct SceneModelSubsystem {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    is_webgl2: bool,
     standing_group: wgpu::BindGroup,
     shadow_empty_group: wgpu::BindGroup,
     draws_layout: wgpu::BindGroupLayout,
@@ -89,10 +101,10 @@ pub struct SceneModelSubsystem {
     pipeline_culled: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
-    draws_buffer: wgpu::Buffer,
-    shadow_draws_near_buffer: wgpu::Buffer,
-    shadow_draws_far_buffer: wgpu::Buffer,
-    joints_buffer: wgpu::Buffer,
+    draws_store: SkinnedDrawsStore,
+    shadow_draws_near_store: SkinnedDrawsStore,
+    shadow_draws_far_store: SkinnedDrawsStore,
+    joints_store: JointsStore,
     draws_group: wgpu::BindGroup,
     shadow_draws_near_group: wgpu::BindGroup,
     shadow_draws_far_group: wgpu::BindGroup,
@@ -111,32 +123,40 @@ impl SceneModelSubsystem {
         formats: FrameFormats,
         standing_frame: (wgpu::BindGroupLayout, wgpu::BindGroup),
         clip_distances: bool,
+        is_webgl2: bool,
     ) -> SceneModelSubsystem {
         let (standing_layout, standing_group) = standing_frame;
         let draws_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("skinned scene model draws"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SKINNED_SCENE_MODEL_DRAW_BYTES),
+            entries: &if is_webgl2 {
+                [
+                    DynamicDrawBuffer::layout_entry(0, wgpu::ShaderStages::VERTEX, SKINNED_SCENE_MODEL_DRAW_BYTES),
+                    DataTextureBuffer::layout_entry(1, wgpu::ShaderStages::VERTEX),
+                ]
+            } else {
+                [
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(SKINNED_SCENE_MODEL_DRAW_BYTES),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(JOINT_MATRIX_BYTES),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(JOINT_MATRIX_BYTES),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
+                ]
+            },
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene model texture"),
@@ -196,9 +216,14 @@ impl SceneModelSubsystem {
             ],
         });
 
-        let raw_source = map_shaders::module("scene-models/shaders/scene-model-skinned.wgsl")
-            .expect("map-shaders has scene-model-skinned.wgsl");
-        let source = map_shaders::clip_distance_variant(&raw_source, clip_distances);
+        let source = if is_webgl2 {
+            map_shaders::module("webgl2/scene-model-skinned-webgl2.wgsl")
+                .expect("map-shaders has webgl2/scene-model-skinned-webgl2.wgsl")
+        } else {
+            let raw_source = map_shaders::module("scene-models/shaders/scene-model-skinned.wgsl")
+                .expect("map-shaders has scene-model-skinned.wgsl");
+            map_shaders::clip_distance_variant(&raw_source, clip_distances)
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skinned scene model"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -316,30 +341,39 @@ impl SceneModelSubsystem {
             cache: None,
         });
 
-        let make_draws_buf = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: SKINNED_SCENE_MODEL_DRAW_BYTES * 16,
+        let make_draws_store = |label: &str| {
+            if is_webgl2 {
+                SkinnedDrawsStore::Dynamic(DynamicDrawBuffer::new(device, label, SKINNED_SCENE_MODEL_DRAW_BYTES, 16))
+            } else {
+                SkinnedDrawsStore::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: SKINNED_SCENE_MODEL_DRAW_BYTES * 16,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }))
+            }
+        };
+        let draws_store = make_draws_store("skinned scene model draws");
+        let shadow_draws_near_store = make_draws_store("skinned scene model shadow near");
+        let shadow_draws_far_store = make_draws_store("skinned scene model shadow far");
+        let joints_store = if is_webgl2 {
+            JointsStore::DataTexture(DataTextureBuffer::new(device, "skinned scene model joints tex", 64 * 4))
+        } else {
+            JointsStore::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skinned scene model joints"),
+                size: JOINT_MATRIX_BYTES * 64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            }))
         };
-        let draws_buffer = make_draws_buf("skinned scene model draws");
-        let shadow_draws_near_buffer = make_draws_buf("skinned scene model shadow near");
-        let shadow_draws_far_buffer = make_draws_buf("skinned scene model shadow far");
-        let joints_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skinned scene model joints"),
-            size: JOINT_MATRIX_BYTES * 64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draws_group = Self::make_draws_group(device, &draws_layout, &draws_buffer, &joints_buffer);
-        let shadow_draws_near_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_near_buffer, &joints_buffer);
-        let shadow_draws_far_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_far_buffer, &joints_buffer);
+        let draws_group = Self::make_draws_group(device, &draws_layout, &draws_store, &joints_store);
+        let shadow_draws_near_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_near_store, &joints_store);
+        let shadow_draws_far_group = Self::make_draws_group(device, &draws_layout, &shadow_draws_far_store, &joints_store);
 
         SceneModelSubsystem {
             device: device.clone(),
             queue: queue.clone(),
+            is_webgl2,
             standing_group,
             shadow_empty_group,
             draws_layout,
@@ -349,10 +383,10 @@ impl SceneModelSubsystem {
             pipeline_culled,
             pipeline_double_sided,
             shadow_pipeline,
-            draws_buffer,
-            shadow_draws_near_buffer,
-            shadow_draws_far_buffer,
-            joints_buffer,
+            draws_store,
+            shadow_draws_near_store,
+            shadow_draws_far_store,
+            joints_store,
             draws_group,
             shadow_draws_near_group,
             shadow_draws_far_group,
@@ -368,15 +402,23 @@ impl SceneModelSubsystem {
     fn make_draws_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        draws_buffer: &wgpu::Buffer,
-        joints_buffer: &wgpu::Buffer,
+        draws_store: &SkinnedDrawsStore,
+        joints_store: &JointsStore,
     ) -> wgpu::BindGroup {
+        let draw_res = match draws_store {
+            SkinnedDrawsStore::Storage(b) => b.as_entire_binding(),
+            SkinnedDrawsStore::Dynamic(d) => d.binding_resource(),
+        };
+        let joint_res = match joints_store {
+            JointsStore::Storage(b) => b.as_entire_binding(),
+            JointsStore::DataTexture(t) => wgpu::BindingResource::TextureView(t.view()),
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skinned scene model draws"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: draws_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: joints_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: draw_res },
+                wgpu::BindGroupEntry { binding: 1, resource: joint_res },
             ],
         })
     }
@@ -741,42 +783,54 @@ impl RenderSubsystem for SceneModelSubsystem {
         }
 
         let mut rebuild_group = false;
-        if self.draw_records.len() as u64 > self.draws_buffer.size() {
-            let count = (self.draw_records.len() as u64 / SKINNED_SCENE_MODEL_DRAW_BYTES).next_power_of_two();
-            let make_buf = |label: &str| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: count * SKINNED_SCENE_MODEL_DRAW_BYTES,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            };
-            self.draws_buffer = make_buf("skinned scene model draws");
-            self.shadow_draws_near_buffer = make_buf("skinned scene model shadow near");
-            self.shadow_draws_far_buffer = make_buf("skinned scene model shadow far");
-            rebuild_group = true;
-        }
-        if self.joint_bytes.len() as u64 > self.joints_buffer.size() {
-            let count = (self.joint_bytes.len() as u64 / JOINT_MATRIX_BYTES).next_power_of_two();
-            self.joints_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("skinned scene model joints"),
-                size: count * JOINT_MATRIX_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            rebuild_group = true;
+        let write_draw_store = |store: &mut SkinnedDrawsStore, label: &str, bytes: &[u8]| -> bool {
+            if bytes.is_empty() {
+                return false;
+            }
+            match store {
+                SkinnedDrawsStore::Storage(buf) => {
+                    let mut grew = false;
+                    if bytes.len() as u64 > buf.size() {
+                        let count = (bytes.len() as u64 / SKINNED_SCENE_MODEL_DRAW_BYTES).next_power_of_two();
+                        *buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(label),
+                            size: count * SKINNED_SCENE_MODEL_DRAW_BYTES,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        grew = true;
+                    }
+                    queue.write_buffer(buf, 0, bytes);
+                    grew
+                }
+                SkinnedDrawsStore::Dynamic(dyn_buf) => dyn_buf.write_packed_records(&self.device, queue, bytes),
+            }
+        };
+        rebuild_group |= write_draw_store(&mut self.draws_store, "skinned scene model draws", &self.draw_records);
+        rebuild_group |= write_draw_store(&mut self.shadow_draws_near_store, "skinned scene model shadow near", &self.shadow_records_near);
+        rebuild_group |= write_draw_store(&mut self.shadow_draws_far_store, "skinned scene model shadow far", &self.shadow_records_far);
+        match &mut self.joints_store {
+            JointsStore::Storage(buf) => {
+                if self.joint_bytes.len() as u64 > buf.size() {
+                    let count = (self.joint_bytes.len() as u64 / JOINT_MATRIX_BYTES).next_power_of_two();
+                    *buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("skinned scene model joints"),
+                        size: count * JOINT_MATRIX_BYTES,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    rebuild_group = true;
+                }
+                queue.write_buffer(buf, 0, &self.joint_bytes);
+            }
+            JointsStore::DataTexture(tex) => {
+                rebuild_group |= tex.write_bytes(&self.device, queue, &self.joint_bytes);
+            }
         }
         if rebuild_group {
-            self.draws_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.draws_buffer, &self.joints_buffer);
-            self.shadow_draws_near_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_near_buffer, &self.joints_buffer);
-            self.shadow_draws_far_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_far_buffer, &self.joints_buffer);
-        }
-
-        queue.write_buffer(&self.draws_buffer, 0, &self.draw_records);
-        queue.write_buffer(&self.joints_buffer, 0, &self.joint_bytes);
-        if !self.shadow_records_near.is_empty() {
-            queue.write_buffer(&self.shadow_draws_near_buffer, 0, &self.shadow_records_near);
-            queue.write_buffer(&self.shadow_draws_far_buffer, 0, &self.shadow_records_far);
+            self.draws_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.draws_store, &self.joints_store);
+            self.shadow_draws_near_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_near_store, &self.joints_store);
+            self.shadow_draws_far_group = Self::make_draws_group(&self.device, &self.draws_layout, &self.shadow_draws_far_store, &self.joints_store);
         }
     }
 
@@ -794,17 +848,27 @@ impl RenderSubsystem for SceneModelSubsystem {
             }
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_empty_group, &[]);
-            pass.set_bind_group(
-                1,
-                if layer == RenderLayer::ShadowCasters { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group },
-                &[],
-            );
+            let (shadow_store, shadow_group) = if layer == RenderLayer::ShadowCasters {
+                (&self.shadow_draws_near_store, &self.shadow_draws_near_group)
+            } else {
+                (&self.shadow_draws_far_store, &self.shadow_draws_far_group)
+            };
+            if !self.is_webgl2 {
+                pass.set_bind_group(1, shadow_group, &[]);
+            }
             for draw in &self.prepared_draws {
                 let Some(model) = self.models.get(&draw.model_id) else { continue };
                 let Some(prim) = model.primitives.get(draw.primitive_index) else { continue };
+                let instances = match shadow_store {
+                    SkinnedDrawsStore::Storage(_) => draw.instance..draw.instance + 1,
+                    SkinnedDrawsStore::Dynamic(dyn_buf) => {
+                        pass.set_bind_group(1, shadow_group, &[dyn_buf.offset_of(draw.instance)]);
+                        0..1
+                    }
+                };
                 pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
                 pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..prim.index_count, 0, draw.instance..draw.instance + 1);
+                pass.draw_indexed(0..prim.index_count, 0, instances);
             }
             return;
         }
@@ -812,7 +876,9 @@ impl RenderSubsystem for SceneModelSubsystem {
             return;
         }
         pass.set_bind_group(0, &self.standing_group, &[]);
-        pass.set_bind_group(1, &self.draws_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, &self.draws_group, &[]);
+        }
         pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
         let mut bound_double_sided: Option<bool> = None;
         for draw in &self.prepared_draws {
@@ -822,10 +888,17 @@ impl RenderSubsystem for SceneModelSubsystem {
                 bound_double_sided = Some(draw.double_sided);
                 pass.set_pipeline(if draw.double_sided { &self.pipeline_double_sided } else { &self.pipeline_culled });
             }
+            let instances = match &self.draws_store {
+                SkinnedDrawsStore::Storage(_) => draw.instance..draw.instance + 1,
+                SkinnedDrawsStore::Dynamic(dyn_buf) => {
+                    pass.set_bind_group(1, &self.draws_group, &[dyn_buf.offset_of(draw.instance)]);
+                    0..1
+                }
+            };
             pass.set_bind_group(2, &prim.texture_group, &[]);
             pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
             pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..prim.index_count, 0, draw.instance..draw.instance + 1);
+            pass.draw_indexed(0..prim.index_count, 0, instances);
         }
     }
 }

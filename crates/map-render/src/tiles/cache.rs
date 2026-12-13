@@ -9,16 +9,22 @@
 //! instead (`prepared-tile-cache.ts`); keeping the MVT costs a parse on
 //! every load and leaves the cache valid across style and format changes.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::{Hash, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 use map_frame::planner::T;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DiskCache {
     folder: PathBuf,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DiskCache {
     /// The cache of an archive under `root`. The folders of other archives
     /// are removed, and this one's oldest files go past `byte_budget`.

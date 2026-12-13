@@ -26,6 +26,7 @@
 
 use crate::frame::FrameFormats;
 use crate::globe::GLOBE_FRAME_BYTES;
+use crate::webgl2_data::{DataTextureBuffer, DynamicDrawBuffer};
 
 /// The flat tile shader, put together as the web does: the libraries its
 /// `// requires:` line names, then the tile shader.
@@ -221,10 +222,15 @@ pub(super) fn sampler(binding: u32, visibility: wgpu::ShaderStages, kind: wgpu::
 
 impl FlatTilePipelines {
     /// The pipelines for `formats`, the sphere's in the clip-distance variant `clip_distances` says the device runs.
-    pub fn new(device: &wgpu::Device, formats: FrameFormats, clip_distances: bool) -> FlatTilePipelines {
+    pub fn new(device: &wgpu::Device, formats: FrameFormats, clip_distances: bool, is_webgl2: bool) -> FlatTilePipelines {
         use wgpu::ShaderStages as S;
         let both = S::VERTEX | S::FRAGMENT;
         let float = wgpu::TextureSampleType::Float { filterable: true };
+        let palette_entry = if is_webgl2 {
+            DataTextureBuffer::layout_entry(9, both)
+        } else {
+            storage(9, both, Some(PALETTE_COLOR_BYTES))
+        };
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tile frame"),
             entries: &[
@@ -242,11 +248,25 @@ impl FlatTilePipelines {
                 texture(7, S::FRAGMENT, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2Array),
                 sampler(8, S::FRAGMENT, wgpu::SamplerBindingType::Comparison),
                 // The frame's palette (`kTilePaletteBinding`): the colour every style names.
-                storage(9, both, Some(PALETTE_COLOR_BYTES)),
+                palette_entry,
             ],
         });
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tile draw"), entries: &[storage(0, both, Some(TILE_DRAW_BYTES))] });
-        let styles_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tile styles"), entries: &[storage(0, both, None), storage(1, both, None), storage(2, both, None)] });
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile draw"),
+            entries: &[if is_webgl2 {
+                DynamicDrawBuffer::layout_entry(0, both, TILE_DRAW_BYTES)
+            } else {
+                storage(0, both, Some(TILE_DRAW_BYTES))
+            }],
+        });
+        let styles_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile styles"),
+            entries: &if is_webgl2 {
+                [DataTextureBuffer::layout_entry(0, both), DataTextureBuffer::layout_entry(1, both), DataTextureBuffer::layout_entry(2, both)]
+            } else {
+                [storage(0, both, None), storage(1, both, None), storage(2, both, None)]
+            },
+        });
         let relief_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ground relief"),
             entries: &[
@@ -258,7 +278,12 @@ impl FlatTilePipelines {
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tile"), bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout), Some(&styles_layout), Some(&relief_layout)], immediate_size: 0 });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile"), source: wgpu::ShaderSource::Wgsl(tile_shader().into()) });
+        let tile_source = if is_webgl2 {
+            map_shaders::module("webgl2/tile-webgl2.wgsl").expect("map-shaders has webgl2/tile-webgl2.wgsl")
+        } else {
+            tile_shader()
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile"), source: wgpu::ShaderSource::Wgsl(tile_source.into()) });
         let build_classes = |relief: bool| -> Vec<(FlatTileClass, wgpu::RenderPipeline)> {
             FlatTileClass::ALL
                 .iter()
@@ -302,7 +327,12 @@ impl FlatTilePipelines {
         // written, the priority bits are replaced by the source's reference.
         let mark = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Replace };
         let placement_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("placement"), bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout)], immediate_size: 0 });
-        let placement_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement"), source: wgpu::ShaderSource::Wgsl(placement_shader().into()) });
+        let placement_source = if is_webgl2 {
+            map_shaders::module("webgl2/placement-webgl2.wgsl").expect("map-shaders has webgl2/placement-webgl2.wgsl")
+        } else {
+            placement_shader().to_owned()
+        };
+        let placement_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement"), source: wgpu::ShaderSource::Wgsl(placement_source.into()) });
         let placement = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("placement stencil"),
             layout: Some(&placement_layout),
@@ -334,7 +364,11 @@ impl FlatTilePipelines {
             bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout), Some(&placement_empty_layout), Some(&relief_layout)],
             immediate_size: 0,
         });
-        let placement_relief_source = map_shaders::module("tile/shaders/placement-relief.wgsl").expect("map-shaders has placement-relief.wgsl");
+        let placement_relief_source = if is_webgl2 {
+            map_shaders::module("webgl2/placement-relief-webgl2.wgsl").expect("map-shaders has webgl2/placement-relief-webgl2.wgsl")
+        } else {
+            map_shaders::module("tile/shaders/placement-relief.wgsl").expect("map-shaders has placement-relief.wgsl")
+        };
         let placement_relief_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement relief"), source: wgpu::ShaderSource::Wgsl(placement_relief_source.into()) });
         let relief_ground_depth_state = wgpu::DepthStencilState {
             format: formats.world_depth_stencil,
@@ -404,7 +438,12 @@ impl FlatTilePipelines {
         // the sphere does not mirror: culling back faces removes the far
         // side of the planet by orientation alone.
         let sphere_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tile sphere"), bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout), Some(&styles_layout)], immediate_size: 0 });
-        let sphere_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile sphere"), source: wgpu::ShaderSource::Wgsl(globe_shader("tile/shaders/tile-sphere.wgsl", clip_distances).into()) });
+        let sphere_source = if is_webgl2 {
+            map_shaders::module("webgl2/tile-sphere-webgl2.wgsl").expect("map-shaders has webgl2/tile-sphere-webgl2.wgsl")
+        } else {
+            globe_shader("tile/shaders/tile-sphere.wgsl", clip_distances)
+        };
+        let sphere_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile sphere"), source: wgpu::ShaderSource::Wgsl(sphere_source.into()) });
         let culled = wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: Some(wgpu::Face::Back), ..Default::default() };
         let mut sphere_classes = Vec::new();
         for class in SphereTileClass::ALL {
@@ -438,7 +477,12 @@ impl FlatTilePipelines {
         }
 
         // The sphere's marks: a tile's grid where the ground lies, the plane's stencil write.
-        let grid_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement sphere"), source: wgpu::ShaderSource::Wgsl(globe_shader("tile/shaders/tile-raster-sphere.wgsl", clip_distances).into()) });
+        let grid_source = if is_webgl2 {
+            map_shaders::module("webgl2/tile-raster-sphere-webgl2.wgsl").expect("map-shaders has webgl2/tile-raster-sphere-webgl2.wgsl")
+        } else {
+            globe_shader("tile/shaders/tile-raster-sphere.wgsl", clip_distances)
+        };
+        let grid_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("placement sphere"), source: wgpu::ShaderSource::Wgsl(grid_source.into()) });
         let sphere_placement = [false, true].map(|morph| {
             let constants = [("kGlobeMorph", if morph { 1.0 } else { 0.0 })];
             let options = wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false };
@@ -474,7 +518,12 @@ impl FlatTilePipelines {
         // The polar caps: fans of the sphere past the Mercator edge, culled
         // as the tiles are, under the scene depth tested less-equal and
         // never written, the stencil left alone (`globeCapDepthState`).
-        let cap_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("globe cap"), source: wgpu::ShaderSource::Wgsl(globe_shader("globe/shaders/globe-cap.wgsl", clip_distances).into()) });
+        let cap_source = if is_webgl2 {
+            map_shaders::module("webgl2/globe-cap-webgl2.wgsl").expect("map-shaders has webgl2/globe-cap-webgl2.wgsl")
+        } else {
+            globe_shader("globe/shaders/globe-cap.wgsl", clip_distances)
+        };
+        let cap_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("globe cap"), source: wgpu::ShaderSource::Wgsl(cap_source.into()) });
         let keep = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Keep };
         let globe_cap = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("globe cap"),

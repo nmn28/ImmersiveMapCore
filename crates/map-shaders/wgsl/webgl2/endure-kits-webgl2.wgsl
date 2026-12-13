@@ -1,0 +1,165 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+// requires: ../endure/endure-common.wgsl webgl2-data-tex.wgsl
+
+// WebGL2 downlevel variant of endure-kits.wgsl: reads EndureInstance (5 vec4f texels
+// per instance) from an Rgba32Float data texture instead of a storage buffer.
+
+struct EndureKitCamera {
+    projectionView: mat4x4f,
+    cameraPos: vec4f,
+    lightProjectionView: mat4x4f,
+}
+
+struct EndureInstance {
+    model: mat4x4f,
+    tint_and_flags: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> camera: EndureKitCamera;
+@group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(1) @binding(0) var instanceTex: texture_2d<f32>;
+@group(2) @binding(0) var albedoTex: texture_2d<f32>;
+@group(2) @binding(1) var albedoSampler: sampler;
+
+fn loadEndureInstance(index: u32) -> EndureInstance {
+    let base = index * 5u;
+    var inst: EndureInstance;
+    inst.model = mat4x4f(
+        dataTexLoad(instanceTex, base),
+        dataTexLoad(instanceTex, base + 1u),
+        dataTexLoad(instanceTex, base + 2u),
+        dataTexLoad(instanceTex, base + 3u),
+    );
+    inst.tint_and_flags = dataTexLoad(instanceTex, base + 4u);
+    return inst;
+}
+
+struct KitVertexIn {
+    @location(0) pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) wind_flex: f32,
+}
+
+struct KitVertexOut {
+    @builtin(position) clipPos: vec4f,
+    @location(0) worldPos: vec3f,
+    @location(1) worldNormal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) @interpolate(flat) tint: vec3f,
+    @location(4) @interpolate(flat) flags: u32,
+}
+
+fn computeWindOffset(localPos: vec3f, model: mat4x4f, windFlex: f32, flags: u32) -> vec3f {
+    if ((flags & 16u) == 0u || windFlex <= 0.0001) {
+        return vec3f(0.0);
+    }
+    let t = env.fogParams.w;
+    let mPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    let wp = (model * vec4f(localPos, 1.0)).xyz * mPerUnit;
+    let wave1 = sin(t * 1.8 + wp.x * 0.7 + wp.y * 0.5);
+    let wave2 = sin(t * 2.9 + wp.x * 0.3 - wp.y * 0.8) * 0.4;
+    let windMag = clamp(length(env.windVecAndPad.xy) * 0.15 + 0.5, 0.35, 2.5);
+    let sway = (wave1 + wave2) * windFlex * 0.08 * windMag;
+    let windDir = normalize(env.windVecAndPad.xy + vec2f(0.7, 0.3));
+    return vec3f(sway * windDir.x, sway * windDir.y, 0.0);
+}
+
+fn kitWorldNormal(model: mat4x4f, normal: vec3f, flags: u32) -> vec3f {
+    let c0 = model[0].xyz;
+    let c1 = model[1].xyz;
+    let c2 = model[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    let cofactors = mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    var signDet = select(1.0, -1.0, det < 0.0);
+    if ((flags & 4u) != 0u && det >= 0.0) {
+        signDet = -1.0;
+    }
+    return normalize((cofactors * normal) * signDet);
+}
+
+@vertex
+fn vs_main(in: KitVertexIn, @builtin(instance_index) instanceIndex: u32) -> KitVertexOut {
+    let inst = loadEndureInstance(instanceIndex);
+    let flags = u32(max(inst.tint_and_flags.w, 0.0) + 0.5);
+    let swayedLocal = in.pos + computeWindOffset(in.pos, inst.model, in.wind_flex, flags);
+    let worldPos4 = inst.model * vec4f(swayedLocal, 1.0);
+
+    var out: KitVertexOut;
+    out.clipPos = camera.projectionView * worldPos4;
+    out.worldPos = worldPos4.xyz;
+    out.worldNormal = kitWorldNormal(inst.model, in.normal, flags);
+    out.uv = in.uv;
+    out.tint = inst.tint_and_flags.rgb;
+    out.flags = flags;
+    return out;
+}
+
+@fragment
+fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
+    let tex = textureSample(albedoTex, albedoSampler, in.uv);
+
+    if (tex.a < 0.25) {
+        discard;
+    }
+    if (checkAvatarCutout(in.clipPos.xy, in.clipPos.z, env.avatarCutout)) {
+        discard;
+    }
+
+    let uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
+    let snowDepth = clamp(env.fogParams.y, 0.0, 1.0);
+    let wetness = clamp(env.fogParams.z, 0.0, 1.0);
+    let lightningFlash = max(env.fxParams.z, 0.0);
+
+    var normal = normalize(in.worldNormal);
+    if (!frontFacing) {
+        normal = -normal;
+    }
+
+    let sunDir = normalize(env.sunDirAndNight.xyz);
+    let viewVec = camera.cameraPos.xyz - in.worldPos;
+    let distWorld = length(viewVec);
+    let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    let distMetres = distWorld * metersPerUnit;
+
+    var albedo = tex.rgb * in.tint;
+    let snowFactor = clamp(snowDepth * smoothstep(0.45, 0.85, normal.z), 0.0, 0.85);
+    albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
+    albedo *= (1.0 - 0.14 * wetness * (1.0 - snowFactor));
+
+    let ndotl = max(dot(normal, sunDir), 0.0);
+    let direct = env.sunColorAndDusk.rgb * ndotl;
+    let ambient = env.ambientColorAndHour.rgb * (0.55 + 0.45 * normal.z);
+    let flash = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(normal.z, 0.0));
+
+    var emissive = vec3f(0.0);
+    if ((in.flags & 1u) != 0u && uNight > 0.5) {
+        emissive += vec3f(1.0, 0.77, 0.42) * 0.8;
+    }
+    if ((in.flags & 2u) != 0u) {
+        emissive += albedo * vec3f(0.58, 0.50, 0.42) * uNight;
+    }
+
+    var color = albedo * (direct + ambient + flash) + emissive;
+    if ((in.flags & 8u) != 0u) {
+        color *= vec3f(0.55, 0.80, 1.0);
+    }
+
+    color = endureDistanceFog(color, distMetres, env);
+    return vec4f(color, tex.a);
+}
+
+@vertex
+fn vs_shadow(
+    @location(0) pos: vec3f,
+    @location(3) wind_flex: f32,
+    @builtin(instance_index) instanceIndex: u32,
+) -> @builtin(position) vec4f {
+    let inst = loadEndureInstance(instanceIndex);
+    let flags = u32(max(inst.tint_and_flags.w, 0.0) + 0.5);
+    let swayedLocal = pos + computeWindOffset(pos, inst.model, wind_flex, flags);
+    let worldPos = inst.model * vec4f(swayedLocal, 1.0);
+    let clip = camera.lightProjectionView * worldPos;
+    return vec4f(clip.xy, clamp(clip.z, 0.0, clip.w), clip.w);
+}

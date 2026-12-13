@@ -256,10 +256,13 @@ fn hidden_building_index_buffers_omit_replaced_buildings_and_preserve_quarter_al
     let extruded = ExtrudedGeometry {
         vertex_offset: 0,
         vertex_byte_count: 144,
+        index_offset: 0,
+        index_byte_count: index_bytes.len() as u64,
         first_index: 0,
         index_count: 12,
         index_format: wgpu::IndexFormat::Uint16,
         styles: dummy_group,
+        _styles_texture: None,
         quarter_index_starts: vec![0, 3, 6, 9, 12],
         building_ranges: vec![
             TileBuildingRange { feature_id: b1, index_start: 0, index_count: 3 },

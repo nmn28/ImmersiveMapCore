@@ -21,6 +21,7 @@ use super::tile_labels::{LABEL_VERTEX_BYTES, TileLabels};
 use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::globe;
 use crate::render_layer::RenderLayer;
+use crate::webgl2_data::DynamicDrawBuffer;
 
 /// One tile's names painted on the map, in one world copy.
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +102,17 @@ struct Draw {
     vertex_count: u32,
 }
 
+enum SurfaceDrawStore {
+    Storage {
+        buffer: wgpu::Buffer,
+        group: wgpu::BindGroup,
+    },
+    DynamicUniform {
+        buffer: DynamicDrawBuffer,
+        group: wgpu::BindGroup,
+    },
+}
+
 /// The names painted on the map.
 pub struct SurfaceLabelSubsystem {
     device: wgpu::Device,
@@ -111,8 +123,7 @@ pub struct SurfaceLabelSubsystem {
     pipelines: [wgpu::RenderPipeline; 3],
     frame_group: wgpu::BindGroup,
     draw_layout: wgpu::BindGroupLayout,
-    draw_buffer: wgpu::Buffer,
-    draw_group: wgpu::BindGroup,
+    draw_store: SurfaceDrawStore,
     atlas_groups: [wgpu::BindGroup; 2],
     surface: Surface,
     records: Vec<u8>,
@@ -128,22 +139,35 @@ fn draw_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &wg
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("surface label draws"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] })
 }
 
+fn draw_group_dynamic(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffer: &DynamicDrawBuffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("surface label draws webgl2"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.binding_resource() }] })
+}
+
 impl SurfaceLabelSubsystem {
     /// The names over the world frame's bindings (`frame`, the tiles'), the
     /// text atlases of `atlases` and the frame's label `sources`, in the
     /// clip-distance variant the device runs. An error where the device
     /// cannot build the pipelines: the map then draws without them.
-    pub fn new(device: &wgpu::Device, formats: FrameFormats, frame: (wgpu::BindGroupLayout, wgpu::BindGroup), atlases: &LabelAtlases, sources: SharedLabelSources, clip_distances: bool) -> Result<SurfaceLabelSubsystem, String> {
+    pub fn new(device: &wgpu::Device, formats: FrameFormats, frame: (wgpu::BindGroupLayout, wgpu::BindGroup), atlases: &LabelAtlases, sources: SharedLabelSources, clip_distances: bool, is_webgl2: bool) -> Result<SurfaceLabelSubsystem, String> {
         let (frame_layout, frame_group) = frame;
-        let code = crate::tiles::pipelines::globe_shader("labels/shaders/surface-label.wgsl", clip_distances);
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surface label draws"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+        let code = if is_webgl2 {
+            map_shaders::module("webgl2/surface-label-webgl2.wgsl").expect("map-shaders has webgl2 surface label shader")
+        } else {
+            crate::tiles::pipelines::globe_shader("labels/shaders/surface-label.wgsl", clip_distances)
+        };
+        let draw_entries = [if is_webgl2 {
+            DynamicDrawBuffer::layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, SURFACE_LABEL_DRAW_BYTES)
+        } else {
+            wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(SURFACE_LABEL_DRAW_BYTES) },
                 count: None,
-            }],
+            }
+        }];
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("surface label draws"),
+            entries: &draw_entries,
         });
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("surface label atlas"),
@@ -209,8 +233,15 @@ impl SurfaceLabelSubsystem {
         };
         let atlas_groups = [atlas_group(&atlases.text, "surface label atlas bold"), atlas_group(&atlases.thin_text, "surface label atlas thin")];
         let em_texels = atlases.field.em_texels;
-        let buffer = draw_buffer(device, 64 * SURFACE_LABEL_DRAW_BYTES);
-        let group = draw_group(device, &draw_layout, &buffer);
+        let draw_store = if is_webgl2 {
+            let buffer = DynamicDrawBuffer::new(device, "surface label draws ubo", SURFACE_LABEL_DRAW_BYTES, 64);
+            let group = draw_group_dynamic(device, &draw_layout, &buffer);
+            SurfaceDrawStore::DynamicUniform { buffer, group }
+        } else {
+            let buffer = draw_buffer(device, 64 * SURFACE_LABEL_DRAW_BYTES);
+            let group = draw_group(device, &draw_layout, &buffer);
+            SurfaceDrawStore::Storage { buffer, group }
+        };
         Ok(SurfaceLabelSubsystem {
             device: device.clone(),
             sources,
@@ -219,8 +250,7 @@ impl SurfaceLabelSubsystem {
             pipelines,
             frame_group,
             draw_layout,
-            draw_buffer: buffer,
-            draw_group: group,
+            draw_store,
             atlas_groups,
             surface: Surface::Flat,
             records: Vec::new(),
@@ -318,12 +348,21 @@ impl RenderSubsystem for SurfaceLabelSubsystem {
             }
         }
         let needed = self.records.len() as u64;
-        if needed > self.draw_buffer.size() {
-            self.draw_buffer = draw_buffer(&self.device, needed.next_power_of_two());
-            self.draw_group = draw_group(&self.device, &self.draw_layout, &self.draw_buffer);
-        }
         if needed > 0 {
-            queue.write_buffer(&self.draw_buffer, 0, &self.records);
+            match &mut self.draw_store {
+                SurfaceDrawStore::Storage { buffer, group } => {
+                    if needed > buffer.size() {
+                        *buffer = draw_buffer(&self.device, needed.next_power_of_two());
+                        *group = draw_group(&self.device, &self.draw_layout, buffer);
+                    }
+                    queue.write_buffer(buffer, 0, &self.records);
+                }
+                SurfaceDrawStore::DynamicUniform { buffer, group } => {
+                    if buffer.write_packed_records(&self.device, queue, &self.records) {
+                        *group = draw_group_dynamic(&self.device, &self.draw_layout, buffer);
+                    }
+                }
+            }
         }
     }
 
@@ -333,7 +372,9 @@ impl RenderSubsystem for SurfaceLabelSubsystem {
         }
         pass.set_pipeline(&self.pipelines[self.surface as usize]);
         pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, &self.draw_group, &[]);
+        if let SurfaceDrawStore::Storage { group, .. } = &self.draw_store {
+            pass.set_bind_group(1, group, &[]);
+        }
         let mut bound_atlas = None;
         for (instance, draw) in self.draws.iter().enumerate() {
             if bound_atlas != Some(draw.atlas) {
@@ -343,7 +384,15 @@ impl RenderSubsystem for SurfaceLabelSubsystem {
             let span = draw.tile.runs.surface_glyphs;
             pass.set_vertex_buffer(0, draw.tile.buffer.slice(span.byte_offset..span.byte_offset + u64::from(span.vertex_count) * LABEL_VERTEX_BYTES));
             let instance = instance as u32;
-            pass.draw(draw.vertex_start..draw.vertex_start + draw.vertex_count, instance..instance + 1);
+            match &self.draw_store {
+                SurfaceDrawStore::Storage { .. } => {
+                    pass.draw(draw.vertex_start..draw.vertex_start + draw.vertex_count, instance..instance + 1);
+                }
+                SurfaceDrawStore::DynamicUniform { buffer, group } => {
+                    pass.set_bind_group(1, group, &[buffer.offset_of(instance)]);
+                    pass.draw(draw.vertex_start..draw.vertex_start + draw.vertex_count, 0..1);
+                }
+            }
         }
     }
 }

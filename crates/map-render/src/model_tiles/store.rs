@@ -7,9 +7,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use model_tile::ModelTileContents;
 use tile_loading::retry::TileRetryController;
@@ -47,6 +51,7 @@ struct Queue {
 
 struct WorkerShared {
     queue: Mutex<Queue>,
+    #[cfg(not(target_arch = "wasm32"))]
     wake: Condvar,
     source: ModelTileSource,
     use_astc: bool,
@@ -56,11 +61,21 @@ struct WorkerShared {
 struct ModelTileLoader {
     shared: Arc<WorkerShared>,
     landed: Receiver<LandedModelTile>,
+    #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    sender: Sender<LandedModelTile>,
+    #[cfg(target_arch = "wasm32")]
+    max_concurrent: usize,
 }
 
-fn decode_tile(tile: ModelTileId, source: &ModelTileSource, use_astc: bool) -> WorkerOutcome {
-    let (bytes, from_disk) = match source.tile_bytes(tile) {
+fn decode_fetched_bytes(
+    tile: ModelTileId,
+    source: &ModelTileSource,
+    use_astc: bool,
+    fetched: Result<FetchOutcome, ArchiveError>,
+) -> WorkerOutcome {
+    let (bytes, from_disk) = match fetched {
         Ok(FetchOutcome::Tile { bytes, from_disk }) => (bytes, from_disk),
         Ok(FetchOutcome::Missing) => return WorkerOutcome::Missing,
         Ok(FetchOutcome::ZoomMissing) => return WorkerOutcome::ZoomMissing,
@@ -130,6 +145,7 @@ fn decode_tile(tile: ModelTileId, source: &ModelTileSource, use_astc: bool) -> W
     }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(shared: Arc<WorkerShared>, sender: Sender<LandedModelTile>) {
     loop {
         let tile = {
@@ -145,7 +161,7 @@ fn worker_loop(shared: Arc<WorkerShared>, sender: Sender<LandedModelTile>) {
                 queue = shared.wake.wait(queue).expect("not poisoned");
             }
         };
-        let outcome = decode_tile(tile, &shared.source, shared.use_astc);
+        let outcome = decode_fetched_bytes(tile, &shared.source, shared.use_astc, shared.source.tile_bytes(tile));
         shared.unclaimed.fetch_add(1, Ordering::SeqCst);
         let sent = sender.send(LandedModelTile { tile, outcome });
         shared.queue.lock().expect("not poisoned").taken.remove(&tile);
@@ -155,27 +171,67 @@ fn worker_loop(shared: Arc<WorkerShared>, sender: Sender<LandedModelTile>) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn pump_model_wasm(shared: &Arc<WorkerShared>, sender: &Sender<LandedModelTile>, max_concurrent: usize) {
+    loop {
+        let tile = {
+            let mut queue = shared.queue.lock().expect("not poisoned");
+            if queue.stop || queue.taken.len() >= max_concurrent {
+                return;
+            }
+            let Some(tile) = queue.wanted.pop_front() else {
+                return;
+            };
+            queue.taken.insert(tile);
+            tile
+        };
+        let shared_task = shared.clone();
+        let sender_task = sender.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let fetched = shared_task.source.tile_bytes_wasm(tile).await;
+            let outcome = decode_fetched_bytes(tile, &shared_task.source, shared_task.use_astc, fetched);
+            shared_task.unclaimed.fetch_add(1, Ordering::SeqCst);
+            let _ = sender_task.send(LandedModelTile { tile, outcome });
+            shared_task.queue.lock().expect("not poisoned").taken.remove(&tile);
+            pump_model_wasm(&shared_task, &sender_task, max_concurrent);
+        });
+    }
+}
+
 impl ModelTileLoader {
     fn new(source: ModelTileSource, use_astc: bool, threads: usize) -> Self {
-        let shared = Arc::new(WorkerShared {
-            queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
-            wake: Condvar::new(),
-            source,
-            use_astc,
-            unclaimed: AtomicUsize::new(0),
-        });
-        let (sender, landed) = channel();
         let count = threads.clamp(1, MAXIMUM_CONCURRENT_LOADS);
-        let workers = (0..count)
-            .map(|idx| {
-                let (shared, sender) = (shared.clone(), sender.clone());
-                std::thread::Builder::new()
-                    .name(format!("model-tile-loader-{idx}"))
-                    .spawn(move || worker_loop(shared, sender))
-                    .expect("spawn model tile worker")
-            })
-            .collect();
-        Self { shared, landed, workers }
+        let (sender, landed) = channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let shared = Arc::new(WorkerShared {
+                queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
+                wake: Condvar::new(),
+                source,
+                use_astc,
+                unclaimed: AtomicUsize::new(0),
+            });
+            let workers = (0..count)
+                .map(|idx| {
+                    let (shared, sender) = (shared.clone(), sender.clone());
+                    std::thread::Builder::new()
+                        .name(format!("model-tile-loader-{idx}"))
+                        .spawn(move || worker_loop(shared, sender))
+                        .expect("spawn model tile worker")
+                })
+                .collect();
+            Self { shared, landed, workers }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let shared = Arc::new(WorkerShared {
+                queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
+                source,
+                use_astc,
+                unclaimed: AtomicUsize::new(0),
+            });
+            Self { shared, landed, sender, max_concurrent: count }
+        }
     }
 
     fn want(&self, tiles: impl IntoIterator<Item = ModelTileId>) {
@@ -183,8 +239,13 @@ impl ModelTileLoader {
         let taken = std::mem::take(&mut queue.taken);
         queue.wanted = tiles.into_iter().filter(|t| !taken.contains(t)).collect();
         queue.taken = taken;
-        if !queue.wanted.is_empty() {
+        let has_wanted = !queue.wanted.is_empty();
+        drop(queue);
+        if has_wanted {
+            #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
+            #[cfg(target_arch = "wasm32")]
+            pump_model_wasm(&self.shared, &self.sender, self.max_concurrent);
         }
     }
 
@@ -212,8 +273,11 @@ impl Drop for ModelTileLoader {
             queue.stop = true;
             queue.wanted.clear();
         }
-        self.shared.wake.notify_all();
-        self.workers.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.wake.notify_all();
+            self.workers.clear();
+        }
     }
 }
 
@@ -250,9 +314,12 @@ impl ModelTileStore {
         use_astc: bool,
         cost_limit_bytes: usize,
     ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism()
             .map_or(2, |c| c.get().saturating_sub(1))
             .clamp(1, MAXIMUM_CONCURRENT_LOADS);
+        #[cfg(target_arch = "wasm32")]
+        let threads = MAXIMUM_CONCURRENT_LOADS;
         let loader = ModelTileLoader::new(source, use_astc, threads);
         Self {
             device,

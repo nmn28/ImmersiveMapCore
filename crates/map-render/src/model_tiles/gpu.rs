@@ -5,18 +5,70 @@
 //! both native ASTC `2d-array` textures and CPU-decoded RGBA8 fallback textures.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use model_tile::ModelTileContents;
+use model_tile::contents::Model as ModelTileModel;
 use wgpu::util::DeviceExt;
 
 use crate::frame::FrameFormats;
 use crate::tiles::pipelines::stencil;
 use crate::webgl2_data::DynamicDrawBuffer;
 
-use super::ModelTileId;
+use super::{ModelTileId, is_landmark_model_id};
 
-/// Size of `ModelTileDraw` in `model-tile.wgsl`: `mat4x4f` (64) + `depthBias` + 3 padding floats (16) = 80 bytes.
+/// Size of `ModelTileDraw` in `model-tile.wgsl`: `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16) = 80 bytes.
 pub const MODEL_TILE_DRAW_BYTES: u64 = 80;
+
+/// Partitions a model tile's models (sorted by `first_index`) into coalesced contiguous
+/// index ranges for regular models vs Endure landmarks (`is_landmark_model_id`).
+/// If `models` is empty and `total_index_count > 0`, falls back to putting `0..total_index_count`
+/// into `regular_index_ranges`.
+pub fn partition_model_index_ranges(
+    models: &[ModelTileModel],
+    total_index_count: u32,
+) -> (Vec<Range<u32>>, Vec<Range<u32>>) {
+    if models.is_empty() {
+        let regular = if total_index_count > 0 { vec![0..total_index_count] } else { Vec::new() };
+        return (regular, Vec::new());
+    }
+
+    let mut entries: Vec<(u32, u32, bool)> = models
+        .iter()
+        .filter_map(|m| {
+            let start = u32::try_from(m.first_index).ok()?;
+            let count = u32::try_from(m.index_count).ok()?;
+            if count == 0 {
+                return None;
+            }
+            let end = start.saturating_add(count).min(total_index_count);
+            (start < end).then_some((start, end, is_landmark_model_id(&m.id)))
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(start, end, _)| (start, end));
+
+    let mut regular: Vec<Range<u32>> = Vec::new();
+    let mut landmark: Vec<Range<u32>> = Vec::new();
+    let push_coalesced = |ranges: &mut Vec<Range<u32>>, start: u32, end: u32| {
+        if let Some(last) = ranges.last_mut()
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            ranges.push(start..end);
+        }
+    };
+
+    for (start, end, is_landmark) in entries {
+        if is_landmark {
+            push_coalesced(&mut landmark, start, end);
+        } else {
+            push_coalesced(&mut regular, start, end);
+        }
+    }
+
+    (regular, landmark)
+}
 
 /// Stride of a model-tile vertex (`ModelTileContents::VERTEX_STRIDE`), 16 bytes.
 pub const MODEL_TILE_VERTEX_STRIDE: u64 = 16;
@@ -208,7 +260,10 @@ pub struct DecodedModelTile {
     /// Either raw ASTC blocks (`texture_is_rgba8 == false`) or RGBA8 pixels (`texture_is_rgba8 == true`).
     pub texture_bytes: Vec<u8>,
     pub texture_is_rgba8: bool,
+    pub regular_index_ranges: Vec<Range<u32>>,
+    pub landmark_index_ranges: Vec<Range<u32>>,
     pub replaced_buildings: HashMap<u32, HashSet<u64>>,
+    pub landmark_replaced_buildings: HashMap<u32, HashSet<u64>>,
 }
 
 /// One model tile resident on the GPU.
@@ -217,12 +272,15 @@ pub struct GpuModelTile {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
+    pub regular_index_ranges: Vec<Range<u32>>,
+    pub landmark_index_ranges: Vec<Range<u32>>,
     pub texture_group: wgpu::BindGroup,
     pub _texture: wgpu::Texture,
     pub bounds_minimum: [f32; 3],
     pub bounds_maximum: [f32; 3],
     pub position_matrix: [f64; 16],
     pub replaced_buildings: HashMap<u32, HashSet<u64>>,
+    pub landmark_replaced_buildings: HashMap<u32, HashSet<u64>>,
     pub cost_bytes: usize,
     pub uploaded_as_astc: bool,
 }
@@ -345,12 +403,15 @@ impl GpuModelTile {
             vertex_buffer,
             index_buffer,
             index_count: decoded.contents.index_count as u32,
+            regular_index_ranges: decoded.regular_index_ranges,
+            landmark_index_ranges: decoded.landmark_index_ranges,
             texture_group,
             _texture: texture,
             bounds_minimum: decoded.contents.bounds_minimum,
             bounds_maximum: decoded.contents.bounds_maximum,
             position_matrix,
             replaced_buildings: decoded.replaced_buildings,
+            landmark_replaced_buildings: decoded.landmark_replaced_buildings,
             cost_bytes,
             uploaded_as_astc: !decoded.texture_is_rgba8,
         })
@@ -363,14 +424,62 @@ mod tests {
 
     #[test]
     fn model_tile_draw_struct_matches_shader_size() {
-        let raw = map_shaders::module("scene-models/shaders/model-tile.wgsl").expect("shader");
-        let code = map_shaders::clip_distance_variant(&raw, false);
-        let module = naga::front::wgsl::parse_str(&code).expect("parses");
-        let draw = module
-            .types
-            .iter()
-            .find(|(_, ty)| ty.name.as_deref() == Some("ModelTileDraw"))
-            .expect("ModelTileDraw");
-        assert_eq!(draw.1.inner.size(module.to_ctx()) as u64, MODEL_TILE_DRAW_BYTES);
+        for (path, clip) in [
+            ("scene-models/shaders/model-tile.wgsl", false),
+            ("scene-models/shaders/model-tile.wgsl", true),
+            ("webgl2/model-tile-webgl2.wgsl", false),
+        ] {
+            let raw = map_shaders::module(path).expect("shader");
+            let code = if map_shaders::has_clip_distance_variants(&raw) {
+                map_shaders::clip_distance_variant(&raw, clip)
+            } else {
+                raw
+            };
+            let module = naga::front::wgsl::parse_str(&code).expect("parses");
+            let draw = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some("ModelTileDraw"))
+                .expect("ModelTileDraw");
+            assert_eq!(draw.1.inner.size(module.to_ctx()) as u64, MODEL_TILE_DRAW_BYTES, "{path}");
+        }
+    }
+
+    #[test]
+    fn partition_model_index_ranges_coalesces_landmarks_and_regulars() {
+        let make = |id: &str, first: usize, count: usize| ModelTileModel {
+            id: id.to_owned(),
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_meters: 0.0,
+            replaced_buildings: Vec::new(),
+            first_index: first,
+            index_count: count,
+            bounds_minimum: [0.0; 3],
+            bounds_maximum: [1.0; 3],
+        };
+
+        // Unsorted mixed models: adjacent regulars coalesce, adjacent landmarks coalesce.
+        let models = vec![
+            make("lmk_transamerica", 30, 18),
+            make("photo_bldg_1", 0, 12),
+            make("lmk_coit_tower", 48, 12),
+            make("photo_bldg_2", 12, 18),
+            make("photo_bldg_3", 60, 9),
+        ];
+        let (regular, landmark) = partition_model_index_ranges(&models, 69);
+        assert_eq!(regular, vec![0..30, 60..69]);
+        assert_eq!(landmark, vec![30..60]);
+
+        // Single-kind landmark tile -> 0 regular ranges, 1 coalesced landmark range.
+        let lmk_only = vec![make("lmk_a", 0, 15), make("lmk_b", 15, 21)];
+        let (reg_only, lmk_ranges) = partition_model_index_ranges(&lmk_only, 36);
+        assert!(reg_only.is_empty());
+        assert_eq!(lmk_ranges, vec![0..36]);
+
+        // Empty model table fallback -> 0..total_index_count in regular.
+        let (fallback_reg, fallback_lmk) = partition_model_index_ranges(&[], 24);
+        assert_eq!(fallback_reg, vec![0..24]);
+        assert!(fallback_lmk.is_empty());
     }
 }

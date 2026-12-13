@@ -29,6 +29,9 @@ export interface ClosedRange {
 /** Built-in Endure basemap visual presets matching `ImmersiveMapCore::EndureStylePreset`. */
 export type EndureStylePreset = 'light' | 'dark' | 'ancient-light' | 'ancient-dark';
 
+/** GPU backend preference for `ImmersiveMap.create(...)` and `?backend=...` URL queries. */
+export type ImmersiveMapBackend = 'auto' | 'webgpu' | 'webgl2';
+
 /** How a terrain tile pixel encodes elevation in metres. */
 export type GroundReliefEncoding = 'terrarium' | 'mapbox';
 

@@ -55,6 +55,28 @@ pub fn resolve_style_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
+/// Requested GPU backend selection for `MapWebEngine::create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedBackend {
+    Auto,
+    WebGpu,
+    WebGl2,
+}
+
+/// Normalizes an optional forced backend string (`"webgl2"`, `"webgpu"`, `"auto"`, or empty).
+/// Unknown values return `None` so the caller can log a warning and default to `Auto`.
+pub fn parse_forced_backend(raw: Option<&str>) -> Option<RequestedBackend> {
+    let Some(s) = raw else {
+        return Some(RequestedBackend::Auto);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(RequestedBackend::Auto),
+        "webgpu" => Some(RequestedBackend::WebGpu),
+        "webgl2" => Some(RequestedBackend::WebGl2),
+        _ => None,
+    }
+}
+
 /// Parses a terrain encoding name (`"terrarium"` or `"mapbox"`).
 pub fn parse_terrain_encoding(encoding: &str) -> Result<TerrainEncoding, String> {
     match encoding.trim().to_ascii_lowercase().as_str() {
@@ -1113,6 +1135,16 @@ mod tests {
         .unwrap();
         assert_eq!(mvt_cfg.source_layer, "routes_mvt");
         assert_eq!(mvt_cfg.filter_activity_types, vec!["run".to_owned()]);
+    }
+
+    #[test]
+    fn parse_forced_backend_normalizes_modes() {
+        assert_eq!(parse_forced_backend(None), Some(RequestedBackend::Auto));
+        assert_eq!(parse_forced_backend(Some("")), Some(RequestedBackend::Auto));
+        assert_eq!(parse_forced_backend(Some("  auto ")), Some(RequestedBackend::Auto));
+        assert_eq!(parse_forced_backend(Some("WebGL2")), Some(RequestedBackend::WebGl2));
+        assert_eq!(parse_forced_backend(Some(" webgpu ")), Some(RequestedBackend::WebGpu));
+        assert_eq!(parse_forced_backend(Some("unknown")), None);
     }
 
     #[test]

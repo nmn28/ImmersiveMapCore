@@ -16,9 +16,18 @@ use flate2::write::GzEncoder;
 use map_render::model_tiles::{ReplacedBuildings, tile_feature_id};
 use map_render::tiles::buildings::{BuildingIndices, HiddenBuildingIndexBuffers, compact_index_bytes, working_index_layout};
 use map_render::tiles::gpu::{ExtrudedGeometry, TileBuildingRange};
-use map_render::{EngineError, MapEngine, MapSettings, TileArchiveLocation, TileSettings};
+use map_render::{EndureEnvironmentConfig, EngineError, MapEngine, MapSettings, TileArchiveLocation, TileSettings};
 use model_tile::writer::{Model, ModelTile, Texture};
 use model_tile::{ModelTileElement, ModelTileVertex, ReplacedBuilding};
+
+/// ASTC 8x8 void-extent block decoding to solid neutral mid-gray RGBA (~144, 144, 144, 255).
+const GRAY_ASTC_BLOCK: [u8; 16] = [
+    0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x90, // R = 0x9000 -> ~144
+    0x00, 0x90, // G = 0x9000 -> ~144
+    0x00, 0x90, // B = 0x9000 -> ~144
+    0xFF, 0xFF, // A = 0xFFFF -> 255
+];
 
 /// ASTC 8x8 void-extent block decoding to solid bright orange-red RGBA (~240, 64, 32, 255).
 const ORANGE_ASTC_BLOCK: [u8; 16] = [
@@ -308,4 +317,345 @@ fn hidden_building_index_buffers_omit_replaced_buildings_and_preserve_quarter_al
     // Clear replaced buildings -> back to BuildingIndices::Whole.
     hidden.update(&ReplacedBuildings::default());
     assert!(matches!(hidden.indices_for(&tile_key), BuildingIndices::Whole));
+}
+
+/// Builds a v6 IMMT tile with a single gray box whose model id is `model_id`.
+fn build_labeled_gray_model_tile(
+    z: u32,
+    x: u32,
+    y: u32,
+    lat: f64,
+    lon: f64,
+    model_id: &str,
+    replaced_way_id: u64,
+) -> Vec<u8> {
+    let min = [512.0f32, 512.0, 0.0];
+    let max = [3584.0f32, 3584.0, 1200.0];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut push_quad = |corners: [[f32; 3]; 4], normal: [f32; 3]| {
+        let base = (vertices.len() / 16) as u32;
+        let uvs = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
+        for (pos, uv) in corners.iter().zip(uvs.iter()) {
+            let mut v = ModelTileVertex::new(normal, 0, *uv);
+            v.place(*pos, min, max);
+            v.append_to(&mut vertices);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    push_quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0]);
+    push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0]);
+    push_quad([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [0.0, 1.0, 0.0]);
+    push_quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], [1.0, 0.0, 0.0]);
+    push_quad([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]], [-1.0, 0.0, 0.0]);
+
+    let mip0: Vec<u8> = (0..4).flat_map(|_| GRAY_ASTC_BLOCK).collect();
+    let mip1: Vec<u8> = GRAY_ASTC_BLOCK.to_vec();
+
+    ModelTile {
+        zoom: z,
+        x,
+        y,
+        models: vec![Model {
+            id: model_id.to_owned(),
+            latitude: lat,
+            longitude: lon,
+            altitude_meters: 0.0,
+            replaced_buildings: vec![
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 14 },
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 15 },
+            ],
+            first_index: 0,
+            index_count: indices.len() as u32,
+            first_vertex: 0,
+            vertex_count: (vertices.len() / 16) as u32,
+            bounds_minimum: min,
+            bounds_maximum: max,
+        }],
+        bounds_minimum: min,
+        bounds_maximum: max,
+        vertices,
+        indices,
+        texture: Texture {
+            width: 16,
+            height: 16,
+            block_edge: 8,
+            layer_count: 1,
+            levels: vec![vec![mip0], vec![mip1]],
+        },
+    }
+    .serialized()
+}
+
+/// Builds a mixed v6 IMMT tile containing one regular `photo_*` box and one `lmk_*` box.
+fn build_mixed_model_tile(
+    z: u32,
+    x: u32,
+    y: u32,
+    lat: f64,
+    lon: f64,
+    regular_way_id: u64,
+    landmark_way_id: u64,
+) -> Vec<u8> {
+    let min = [256.0f32, 256.0, 0.0];
+    let max = [3840.0f32, 3840.0, 1200.0];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut push_box = |bmin: [f32; 3], bmax: [f32; 3]| -> (u32, u32, u32, u32) {
+        let first_index = indices.len() as u32;
+        let first_vertex = (vertices.len() / 16) as u32;
+        let mut push_quad = |corners: [[f32; 3]; 4], normal: [f32; 3]| {
+            let base = (vertices.len() / 16) as u32;
+            let uvs = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
+            for (pos, uv) in corners.iter().zip(uvs.iter()) {
+                let mut v = ModelTileVertex::new(normal, 0, *uv);
+                v.place(*pos, min, max);
+                v.append_to(&mut vertices);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        let [x0, y0, z0] = bmin;
+        let [x1, y1, z1] = bmax;
+        push_quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0]);
+        push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0]);
+        push_quad([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [0.0, 1.0, 0.0]);
+        push_quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], [1.0, 0.0, 0.0]);
+        push_quad([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]], [-1.0, 0.0, 0.0]);
+        let index_count = indices.len() as u32 - first_index;
+        let vertex_count = (vertices.len() / 16) as u32 - first_vertex;
+        (first_index, index_count, first_vertex, vertex_count)
+    };
+
+    let reg_min = [256.0, 256.0, 0.0];
+    let reg_max = [1792.0, 1792.0, 800.0];
+    let (r_fi, r_ic, r_fv, r_vc) = push_box(reg_min, reg_max);
+
+    let lmk_min = [2048.0, 2048.0, 0.0];
+    let lmk_max = [3840.0, 3840.0, 1200.0];
+    let (l_fi, l_ic, l_fv, l_vc) = push_box(lmk_min, lmk_max);
+
+    let mip0: Vec<u8> = (0..4).flat_map(|_| ORANGE_ASTC_BLOCK).collect();
+    let mip1: Vec<u8> = ORANGE_ASTC_BLOCK.to_vec();
+
+    ModelTile {
+        zoom: z,
+        x,
+        y,
+        models: vec![
+            Model {
+                id: "photo_regular_box".to_owned(),
+                latitude: lat,
+                longitude: lon,
+                altitude_meters: 0.0,
+                replaced_buildings: vec![ReplacedBuilding {
+                    element: ModelTileElement::Way(regular_way_id),
+                    map_tile_zoom: 14,
+                }],
+                first_index: r_fi,
+                index_count: r_ic,
+                first_vertex: r_fv,
+                vertex_count: r_vc,
+                bounds_minimum: reg_min,
+                bounds_maximum: reg_max,
+            },
+            Model {
+                id: "lmk_skyline_spire".to_owned(),
+                latitude: lat,
+                longitude: lon,
+                altitude_meters: 0.0,
+                replaced_buildings: vec![ReplacedBuilding {
+                    element: ModelTileElement::Way(landmark_way_id),
+                    map_tile_zoom: 14,
+                }],
+                first_index: l_fi,
+                index_count: l_ic,
+                first_vertex: l_fv,
+                vertex_count: l_vc,
+                bounds_minimum: lmk_min,
+                bounds_maximum: lmk_max,
+            },
+        ],
+        bounds_minimum: min,
+        bounds_maximum: max,
+        vertices,
+        indices,
+        texture: Texture {
+            width: 16,
+            height: 16,
+            block_edge: 8,
+            layer_count: 1,
+            levels: vec![vec![mip0], vec![mip1]],
+        },
+    }
+    .serialized()
+}
+
+fn mean_changed_rgb(baseline: &[u8], rendered: &[u8]) -> ([f64; 3], usize) {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    for (b, r) in baseline.chunks_exact(4).zip(rendered.chunks_exact(4)) {
+        let diff = b[0].abs_diff(r[0]) as u32 + b[1].abs_diff(r[1]) as u32 + b[2].abs_diff(r[2]) as u32;
+        if diff > 12 {
+            sum[0] += f64::from(r[0]);
+            sum[1] += f64::from(r[1]);
+            sum[2] += f64::from(r[2]);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        for c in &mut sum {
+            *c /= count as f64;
+        }
+    }
+    (sum, count)
+}
+
+#[test]
+fn offscreen_landmark_night_uplight_is_warmer_and_brighter_on_webgpu_and_webgl2() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    let regular_immt = build_labeled_gray_model_tile(14, tx, ty, center_lat, center_lon, "photo_regular_box", 10_001);
+    let landmark_immt = build_labeled_gray_model_tile(14, tx, ty, center_lat, center_lon, "lmk_night_tower", 10_002);
+
+    let regular_archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&regular_immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("regular archive")
+    .into();
+    let landmark_archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&landmark_immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("landmark archive")
+    .into();
+
+    let mut settings = MapSettings::night("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    for is_webgl2 in [false, true] {
+        let mut engine = match pollster::block_on(MapEngine::offscreen_with_webgl2(256, 256, &tiles, &settings, is_webgl2)) {
+            Ok(engine) => engine,
+            Err(EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter, skipping landmark uplight test (is_webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+
+        engine.set_camera_position(center_lat, center_lon, 15.0, 0.0, 0.45).expect("camera");
+        engine.set_frame_time(Some(0.0));
+        engine.set_model_tile_use_astc(false);
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 1.0,
+            fog_near_m: 20_000.0,
+            fog_far_m: 40_000.0,
+            ..Default::default()
+        });
+
+        validated_frame(&mut engine);
+        let baseline = engine.read_pixels().expect("baseline");
+
+        engine.set_model_archive_memory("regular", regular_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let reg_pixels = engine.read_pixels().expect("regular pixels");
+        let (reg_rgb, reg_count) = mean_changed_rgb(&baseline, &reg_pixels);
+        assert!(reg_count > 500, "expected regular model pixels (is_webgl2={is_webgl2}), got {reg_count}");
+
+        engine.set_model_archive_memory("landmark", landmark_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let lmk_pixels = engine.read_pixels().expect("landmark pixels");
+        let (lmk_rgb, lmk_count) = mean_changed_rgb(&baseline, &lmk_pixels);
+        assert!(lmk_count > 500, "expected landmark model pixels (is_webgl2={is_webgl2}), got {lmk_count}");
+
+        let reg_luma = 0.2126 * reg_rgb[0] + 0.7152 * reg_rgb[1] + 0.0722 * reg_rgb[2];
+        let lmk_luma = 0.2126 * lmk_rgb[0] + 0.7152 * lmk_rgb[1] + 0.0722 * lmk_rgb[2];
+        let reg_warmth = reg_rgb[0] - reg_rgb[2];
+        let lmk_warmth = lmk_rgb[0] - lmk_rgb[2];
+
+        println!(
+            "[night uplight is_webgl2={is_webgl2}] regular RGB=({:.1},{:.1},{:.1}) luma={:.1} R-B={:.1} | landmark RGB=({:.1},{:.1},{:.1}) luma={:.1} R-B={:.1}",
+            reg_rgb[0], reg_rgb[1], reg_rgb[2], reg_luma, reg_warmth,
+            lmk_rgb[0], lmk_rgb[1], lmk_rgb[2], lmk_luma, lmk_warmth
+        );
+
+        assert!(
+            lmk_luma > reg_luma + 35.0,
+            "landmark should be strictly brighter at night (is_webgl2={is_webgl2}): lmk={lmk_luma:.1} vs reg={reg_luma:.1}"
+        );
+        assert!(
+            lmk_warmth > reg_warmth + 12.0,
+            "landmark should be strictly warmer (R-B) at night (is_webgl2={is_webgl2}): lmk={lmk_warmth:.1} vs reg={reg_warmth:.1}"
+        );
+    }
+}
+
+#[test]
+fn offscreen_landmark_horizon_draws_below_z14_with_landmark_only_replaced_buildings() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    let mixed_immt = build_mixed_model_tile(14, tx, ty, center_lat, center_lon, 111_001, 222_002);
+    let archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&mixed_immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("mixed archive")
+    .into();
+
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    let mut engine = match pollster::block_on(MapEngine::offscreen(256, 256, &tiles, &settings)) {
+        Ok(engine) => engine,
+        Err(EngineError::NoAdapter(why)) => {
+            eprintln!("no GPU adapter, skipping z12.5 horizon landmark test: {why}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+
+    engine.set_frame_time(Some(0.0));
+    engine.set_model_tile_use_astc(false);
+    engine.set_model_archive_memory("mixed", archive);
+
+    // At z = 12.5 (below minimum_zoom = 14.0, above landmark_minimum_zoom = 12.0):
+    // ONLY the landmark range draws (1 draw item) and ONLY landmark_replaced_buildings (222_002) are suppressed.
+    engine.set_camera_position(center_lat, center_lon, 12.5, 0.0, 0.45).expect("camera z12.5");
+    wait_for_model_draw(&mut engine);
+    assert_eq!(engine.model_tile_drawn_count(), 1, "z12.5 should draw only landmark range");
+    let replaced_z12 = engine.model_archive_replaced_osm_ids();
+    assert!(replaced_z12.contains(&222_002), "landmark building should be suppressed at z12.5");
+    assert!(!replaced_z12.contains(&111_001), "regular building must NOT be suppressed at z12.5");
+
+    // At z = 15.0 (near-raised): BOTH regular and landmark ranges draw (2 draw items) and BOTH buildings are suppressed.
+    engine.set_camera_position(center_lat, center_lon, 15.0, 0.0, 0.45).expect("camera z15.0");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        validated_frame(&mut engine);
+        if engine.model_tile_drawn_count() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for mixed tile to draw both ranges at z15");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let replaced_z15 = engine.model_archive_replaced_osm_ids();
+    assert!(replaced_z15.contains(&111_001), "regular building should be suppressed at z15");
+    assert!(replaced_z15.contains(&222_002), "landmark building should be suppressed at z15");
 }

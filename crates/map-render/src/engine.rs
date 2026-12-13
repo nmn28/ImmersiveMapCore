@@ -885,9 +885,10 @@ impl MapEngine {
     }
 
     /// Updates the Endure environment uniform AND syncs the map's sun direction,
-    /// ground fog / replay haze, and horizon sky/stars settings.
+    /// ground fog / replay haze, horizon sky/stars, and archive landmark night uplighting.
     pub fn set_endure_environment(&mut self, env: EndureEnvironmentConfig) {
         self.endure.set_environment(env);
+        self.model_tiles.set_night_factor(env.night.clamp(0.0, 1.0));
         let mut scene = self.scene.clone();
         scene.light.direction = env.sun_dir;
         scene.fog.is_enabled = true;

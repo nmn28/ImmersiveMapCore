@@ -20,9 +20,9 @@ use tile_loading::retry::TileRetryController;
 
 use crate::tiles::archive::ArchiveError;
 
-use super::gpu::{DecodedModelTile, GpuModelTile, astc_texture_format};
+use super::gpu::{DecodedModelTile, GpuModelTile, astc_texture_format, partition_model_index_ranges};
 use super::source::{FetchOutcome, ModelTileSource};
-use super::{ModelTileId, tile_feature_id};
+use super::{ModelTileId, is_landmark_model_id, tile_feature_id};
 
 /// Maximum concurrent model-tile background fetches/decodes (matches Swift `ModelTileStore.maximumConcurrentLoads`).
 pub const MAXIMUM_CONCURRENT_LOADS: usize = 4;
@@ -126,13 +126,24 @@ fn decode_fetched_bytes(
     };
 
     let mut replaced_buildings: HashMap<u32, HashSet<u64>> = HashMap::new();
+    let mut landmark_replaced_buildings: HashMap<u32, HashSet<u64>> = HashMap::new();
     for model in &contents.models {
+        let is_landmark = is_landmark_model_id(&model.id);
         for entry in &model.replaced_buildings {
             if let Some(feature_id) = tile_feature_id(entry.element) {
                 replaced_buildings.entry(entry.map_tile_zoom).or_default().insert(feature_id);
+                if is_landmark {
+                    landmark_replaced_buildings
+                        .entry(entry.map_tile_zoom)
+                        .or_default()
+                        .insert(feature_id);
+                }
             }
         }
     }
+
+    let (regular_index_ranges, landmark_index_ranges) =
+        partition_model_index_ranges(&contents.models, contents.index_count as u32);
 
     WorkerOutcome::Ready(Box::new(DecodedModelTile {
         tile,
@@ -141,7 +152,10 @@ fn decode_fetched_bytes(
         indices,
         texture_bytes,
         texture_is_rgba8,
+        regular_index_ranges,
+        landmark_index_ranges,
         replaced_buildings,
+        landmark_replaced_buildings,
     }))
 }
 

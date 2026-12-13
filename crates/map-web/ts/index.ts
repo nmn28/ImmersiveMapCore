@@ -1,8 +1,8 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
 
-export { ImmersiveMap } from './immersiveMap.js';
-export type { ImmersiveMapOptions } from './immersiveMap.js';
+export { ImmersiveMap, parseBackendParam } from './immersiveMap.js';
+export type { ImmersiveMapBackend, ImmersiveMapOptions } from './immersiveMap.js';
 
 export { ImmersiveMapSettings, ImmersiveMapTerrainSource } from './settings.js';
 export type {

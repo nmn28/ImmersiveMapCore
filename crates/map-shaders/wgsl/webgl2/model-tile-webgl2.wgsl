@@ -11,9 +11,9 @@ override kModelTileClipsBelowGround: bool = false;
 struct ModelTileDraw {
     model: mat4x4f,
     depthBias: f32,
-    padding0: f32,
-    padding1: f32,
-    padding2: f32,
+    nightFactor: f32,
+    landmarkUplight: f32,
+    isLandmark: f32,
 }
 
 @group(1) @binding(0) var<uniform> draw: ModelTileDraw;
@@ -34,6 +34,7 @@ struct ModelTileVertexOut {
     @location(1) worldNormal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
+    @location(4) lightingParams: vec3f,
 }
 
 struct ModelTileFragmentIn {
@@ -41,6 +42,7 @@ struct ModelTileFragmentIn {
     @location(1) worldNormal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
+    @location(4) lightingParams: vec3f,
 }
 
 @vertex
@@ -53,6 +55,7 @@ fn modelTileVertex(in: ModelTileVertexIn) -> ModelTileVertexOut {
     out.worldNormal = vec3f(in.normalXY, in.normalZ);
     out.uv = in.shortsFromFour.yz;
     out.layer = in.layer;
+    out.lightingParams = vec3f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark);
     return out;
 }
 
@@ -67,6 +70,19 @@ fn modelTileFragment(in: ModelTileFragmentIn) -> @location(0) vec4f {
     let base = textureSample(baseColorTextures, baseColorSampler, in.uv, in.layer);
     if (kModelTileClipsBelowGround && in.worldPosition.z < 0.0) { discard; }
     let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPosition, normalize(in.worldNormal));
-    let lit = base.rgb * shadowColorMultiplier(shadow, shadowFactor);
-    return vec4f(applyGroundFog(lit, in.worldPosition, buildingFog), 1.0);
+    var lit = base.rgb * shadowColorMultiplier(shadow, shadowFactor);
+    let nightFactor = clamp(in.lightingParams.x, 0.0, 1.0);
+    let landmarkUplight = clamp(in.lightingParams.y, 0.0, 1.0);
+    let isLandmark = in.lightingParams.z;
+    if (nightFactor > 0.01) {
+        // Subtle nocturnal darkening so archive tiles blend with night buildings/kits.
+        lit *= mix(vec3f(1.0), vec3f(0.42, 0.46, 0.58), nightFactor * 0.65);
+    }
+    if (landmarkUplight > 0.01) {
+        // Warm architectural floodlight uplighting matching MapLibreEnvPropsLayer.ts:395 & endure-kits.wgsl:143.
+        lit += base.rgb * vec3f(0.58, 0.50, 0.42) * landmarkUplight;
+    }
+    let fogged = applyGroundFog(lit, in.worldPosition, buildingFog);
+    let finalColor = select(fogged, mix(lit, fogged, 0.45), isLandmark > 0.5);
+    return vec4f(finalColor, 1.0);
 }

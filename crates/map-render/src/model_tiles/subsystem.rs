@@ -29,6 +29,7 @@ struct ModelTileDrawItem {
     mesh: Arc<GpuModelTile>,
     instance: u32,
     is_rising: bool,
+    is_landmark: bool,
 }
 
 enum ModelDrawsStore {
@@ -97,6 +98,7 @@ pub struct ModelTileSubsystem {
     draw_items: Vec<ModelTileDrawItem>,
     store: Option<ModelTileStore>,
     settings: ModelArchiveSettings,
+    night_factor: f32,
     cache_dir: Option<PathBuf>,
     use_astc: bool,
     rise_seconds: f64,
@@ -136,6 +138,7 @@ impl ModelTileSubsystem {
             draw_items: Vec::new(),
             store: None,
             settings: ModelArchiveSettings::default(),
+            night_factor: 0.0,
             cache_dir,
             use_astc,
             rise_seconds,
@@ -190,6 +193,12 @@ impl ModelTileSubsystem {
 
     pub fn set_settings(&mut self, settings: ModelArchiveSettings) {
         self.settings = settings;
+    }
+
+    /// Sets the `[0, 1]` solar night factor used for nocturnal archive darkening and
+    /// warm architectural floodlight uplighting on `lmk_*` landmarks.
+    pub fn set_night_factor(&mut self, night: f32) {
+        self.night_factor = if night.is_finite() { night.clamp(0.0, 1.0) } else { 0.0 };
     }
 
     /// Overrides ASTC native upload vs CPU RGBA8 decode (for tests verifying both paths).
@@ -257,29 +266,69 @@ impl RenderSubsystem for ModelTileSubsystem {
 
         store.poll_landed();
 
-        let is_raised = context.view.presentation.surface_mode == SurfaceMode::Flat
+        let is_near_raised = context.view.presentation.surface_mode == SurfaceMode::Flat
             && context.planning_zoom >= self.settings.minimum_zoom;
+        let is_landmark_raised = context.view.presentation.surface_mode == SurfaceMode::Flat
+            && context.planning_zoom >= self.settings.landmark_minimum_zoom;
 
         let detail = ModelTilePlanner::detail(context.planning_zoom, self.detail, &self.settings);
         self.detail = Some(detail);
 
-        let base_map_zoom = if is_raised { context.view.target_zoom } else { i32::MAX };
-        let visible_tiles: Vec<(i32, i32, i32, i32)> = context
-            .view
-            .content
-            .targets
-            .iter()
-            .map(|t| (t.tile.z, t.tile.x, t.tile.y, t.tile.wrap))
-            .collect();
-
-        let wanted = match ModelTilePlanner::tile_zoom(detail, store.missing_zooms()) {
-            Some(zoom) => ModelTilePlanner::wanted_tiles(&visible_tiles, zoom, base_map_zoom),
-            None => Vec::new(),
+        let near_wanted = if is_near_raised {
+            let visible_tiles: Vec<(i32, i32, i32, i32)> = context
+                .view
+                .content
+                .targets
+                .iter()
+                .map(|t| (t.tile.z, t.tile.x, t.tile.y, t.tile.wrap))
+                .collect();
+            match ModelTilePlanner::tile_zoom(detail, store.missing_zooms()) {
+                Some(zoom) => ModelTilePlanner::wanted_tiles(&visible_tiles, zoom, context.view.target_zoom),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
 
-        let mut unique_tiles = Vec::new();
-        let mut seen = HashSet::new();
-        for w in &wanted {
+        let flat = &context.view.presentation.flat;
+        let frustum = &context.view.camera.frustum;
+
+        let horizon_wanted = if is_landmark_raised
+            && !store.missing_zooms().contains(&ModelTileDetail::Low.tile_zoom())
+        {
+            let camera_state = context.view.presentation.camera_state;
+            let center_lat_rad = camera_state.latitude();
+            let center_lat_deg = center_lat_rad.to_degrees();
+            let center_lon_deg = camera_state.longitude().to_degrees();
+            let max_h = 900.0
+                * map_geo::projection::world_units_per_meter(center_lat_rad, flat.render_map_size);
+            ModelTilePlanner::landmark_horizon_tiles(
+                center_lat_deg,
+                center_lon_deg,
+                0,
+                &near_wanted,
+                self.settings.landmark_view_distance_meters,
+            )
+            .into_iter()
+            .filter(|cand| {
+                let [ox, oy, size] = flat.tile_origin_and_size(
+                    cand.tile.x as i32,
+                    cand.tile.y as i32,
+                    cand.tile.z as i32,
+                    i32::from(cand.world_wrap),
+                );
+                let center = [ox + size * 0.5, oy + size * 0.5, max_h * 0.5];
+                let radius = (2.0 * size * size + max_h * max_h).sqrt() * 0.5;
+                frustum.is_sphere_visible(center, radius)
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut unique_tiles = Vec::with_capacity(near_wanted.len() + horizon_wanted.len());
+        let mut seen = HashSet::with_capacity(near_wanted.len() + horizon_wanted.len());
+        for w in near_wanted.iter().chain(horizon_wanted.iter()) {
             if seen.insert(w.tile) {
                 unique_tiles.push(w.tile);
             }
@@ -294,7 +343,7 @@ impl RenderSubsystem for ModelTileSubsystem {
         let pending_set: HashSet<ModelTileId> = pending.into_iter().collect();
 
         let plan = ModelTilePlanner::plan(
-            &wanted,
+            &near_wanted,
             |tile| {
                 if ready_set.contains(&tile) {
                     ModelTileState::Ready
@@ -317,27 +366,53 @@ impl RenderSubsystem for ModelTileSubsystem {
         store.evict();
 
         self.pending_tiles = plan.waiting;
-        let drawn = if is_raised { plan.drawn } else { Vec::new() };
-        self.shown_tiles = drawn.iter().copied().collect();
+        let near_drawn = if is_near_raised { plan.drawn } else { Vec::new() };
+        self.shown_tiles = near_drawn.iter().copied().collect();
 
-        self.rise.advance(&drawn, context.time_seconds, self.rise_seconds, |a, b| {
+        let mut drawn_entries: Vec<(WantedTile, bool)> =
+            Vec::with_capacity(near_drawn.len() + horizon_wanted.len());
+        for &tile in &near_drawn {
+            drawn_entries.push((tile, false));
+        }
+        for &tile in &horizon_wanted {
+            if near_drawn
+                .iter()
+                .any(|near| near.world_wrap == tile.world_wrap && near.tile.shares_ground(tile.tile))
+            {
+                continue;
+            }
+            if ready_set.contains(&tile.tile) {
+                drawn_entries.push((tile, true));
+            } else if pending_set.contains(&tile.tile) {
+                self.pending_tiles.insert(tile.tile);
+            }
+        }
+
+        let all_drawn_tiles: Vec<WantedTile> = drawn_entries.iter().map(|&(t, _)| t).collect();
+        self.rise.advance(&all_drawn_tiles, context.time_seconds, self.rise_seconds, |a, b| {
             a.world_wrap == b.world_wrap && a.tile.shares_ground(b.tile)
         });
 
-        if drawn.is_empty() {
+        if drawn_entries.is_empty() {
             self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
             return;
         }
 
-        let flat = &context.view.presentation.flat;
-        let frustum = &context.view.camera.frustum;
         let depth_bias = self.settings.depth_bias(context.planning_zoom);
-        let mut named_tiles = HashSet::new();
+        let night_factor = self.night_factor;
+        let landmark_uplight = if night_factor > 0.01 { night_factor } else { 0.0 };
+        let mut named_full_tiles = HashSet::new();
+        let mut named_landmark_tiles = HashSet::new();
 
-        for drawn_tile in &drawn {
+        for &(drawn_tile, landmarks_only) in &drawn_entries {
             let Some(mesh) = meshes_by_tile.get(&drawn_tile.tile) else {
                 continue;
             };
+            let has_regular = !landmarks_only && !mesh.regular_index_ranges.is_empty();
+            let has_landmark = !mesh.landmark_index_ranges.is_empty();
+            if !has_regular && !has_landmark {
+                continue;
+            }
 
             let [ox, oy, size] = flat.tile_origin_and_size(
                 mesh.tile.x as i32,
@@ -346,7 +421,7 @@ impl RenderSubsystem for ModelTileSubsystem {
                 i32::from(drawn_tile.world_wrap),
             );
             let scale = size / f64::from(ModelTileContents::TILE_EXTENT);
-            let height_scale = self.rise.height_scale(drawn_tile, context.time_seconds);
+            let height_scale = self.rise.height_scale(&drawn_tile, context.time_seconds);
             let depth = (1.0 - height_scale) * f64::from(mesh.bounds_maximum[2].max(0.0)) * scale;
 
             let min = mesh.bounds_minimum.map(f64::from);
@@ -365,7 +440,15 @@ impl RenderSubsystem for ModelTileSubsystem {
             ];
 
             // Record replaced buildings only for model tiles actually drawn this frame.
-            if named_tiles.insert(mesh.tile) {
+            if landmarks_only {
+                if named_landmark_tiles.insert(mesh.tile) {
+                    for (&zoom, ids) in &mesh.landmark_replaced_buildings {
+                        if !ids.is_empty() {
+                            replaced_by_zoom.entry(zoom).or_default().extend(ids.iter().copied());
+                        }
+                    }
+                }
+            } else if named_full_tiles.insert(mesh.tile) {
                 for (&zoom, ids) in &mesh.replaced_buildings {
                     if !ids.is_empty() {
                         replaced_by_zoom.entry(zoom).or_default().extend(ids.iter().copied());
@@ -385,21 +468,35 @@ impl RenderSubsystem for ModelTileSubsystem {
                 ox, oy, -depth, 1.0,
             ];
             let model_matrix = matrix::multiply(&placement, &mesh.position_matrix);
+            let is_rising = height_scale < 1.0;
 
-            let instance = (self.draw_records.len() as u64 / MODEL_TILE_DRAW_BYTES) as u32;
-            for &v in &model_matrix {
-                self.draw_records.extend_from_slice(&(v as f32).to_le_bytes());
+            let push_draw = |draw_records: &mut Vec<u8>,
+                             draw_items: &mut Vec<ModelTileDrawItem>,
+                             uplight: f32,
+                             is_landmark: bool| {
+                let instance = (draw_records.len() as u64 / MODEL_TILE_DRAW_BYTES) as u32;
+                for &v in &model_matrix {
+                    draw_records.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                draw_records.extend_from_slice(&depth_bias.to_le_bytes());
+                draw_records.extend_from_slice(&night_factor.to_le_bytes());
+                draw_records.extend_from_slice(&uplight.to_le_bytes());
+                draw_records.extend_from_slice(&(if is_landmark { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+
+                draw_items.push(ModelTileDrawItem {
+                    mesh: mesh.clone(),
+                    instance,
+                    is_rising,
+                    is_landmark,
+                });
+            };
+
+            if has_regular {
+                push_draw(&mut self.draw_records, &mut self.draw_items, 0.0, false);
             }
-            self.draw_records.extend_from_slice(&depth_bias.to_le_bytes());
-            self.draw_records.extend_from_slice(&0.0f32.to_le_bytes());
-            self.draw_records.extend_from_slice(&0.0f32.to_le_bytes());
-            self.draw_records.extend_from_slice(&0.0f32.to_le_bytes());
-
-            self.draw_items.push(ModelTileDrawItem {
-                mesh: mesh.clone(),
-                instance,
-                is_rising: height_scale < 1.0,
-            });
+            if has_landmark {
+                push_draw(&mut self.draw_records, &mut self.draw_items, landmark_uplight, true);
+            }
         }
 
         self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
@@ -430,7 +527,12 @@ impl RenderSubsystem for ModelTileSubsystem {
         for rising in [false, true] {
             let mut pipeline_bound = false;
             for item in &self.draw_items {
-                if item.is_rising != rising || item.mesh.index_count == 0 {
+                let ranges = if item.is_landmark {
+                    &item.mesh.landmark_index_ranges
+                } else {
+                    &item.mesh.regular_index_ranges
+                };
+                if item.is_rising != rising || ranges.is_empty() {
                     continue;
                 }
                 if !pipeline_bound {
@@ -451,7 +553,9 @@ impl RenderSubsystem for ModelTileSubsystem {
                 pass.set_bind_group(2, &item.mesh.texture_group, &[]);
                 pass.set_vertex_buffer(0, item.mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(item.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..item.mesh.index_count, 0, instances);
+                for range in ranges {
+                    pass.draw_indexed(range.clone(), 0, instances.clone());
+                }
             }
         }
     }

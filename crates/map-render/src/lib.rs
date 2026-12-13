@@ -41,7 +41,7 @@ pub use ground_relief::Encoding as TerrainEncoding;
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use labels::prepare::LabelBaseSettings;
-pub use model_tiles::{ModelArchiveSettings, ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, ModelTileSubsystem, ReplacedBuildings, WantedTile};
+pub use model_tiles::{ModelArchiveSettings, ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, ModelTileSubsystem, ReplacedBuildings, WantedTile, is_landmark_model_id};
 pub use scene_models::{SceneModelError, SceneModelSubsystem};
 pub use settings::{GestureSettings, GroundReliefSettings, LabelGlyphs, MapSettings, SettingsError};
 pub use map_frame::cluster::{

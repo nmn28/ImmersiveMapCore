@@ -200,6 +200,77 @@ impl ModelTilePlanner {
         wanted
     }
 
+    /// Coarsest-LOD (`z14`) horizon tiles around `(center_lat_deg, center_lon_deg)`
+    /// guaranteeing at least `min_distance_meters` of cardinal ground reach for
+    /// archive landmarks, ordered nearest-first and excluding any tile whose ground
+    /// is already covered by `near_wanted`.
+    pub fn landmark_horizon_tiles(
+        center_lat_deg: f64,
+        center_lon_deg: f64,
+        world_wrap: i8,
+        near_wanted: &[WantedTile],
+        min_distance_meters: f64,
+    ) -> Vec<WantedTile> {
+        if !(min_distance_meters > 0.0) || !center_lat_deg.is_finite() || !center_lon_deg.is_finite() {
+            return Vec::new();
+        }
+        let z = ModelTileDetail::Low.tile_zoom();
+        let side = 1i64 << z;
+        let meters_per_tile =
+            (40_075_016.686 * center_lat_deg.to_radians().cos().max(0.15)) / (1u32 << z) as f64;
+        let tile_radius = ((min_distance_meters / meters_per_tile) + 0.5).ceil().clamp(1.0, 5.0) as i64;
+
+        let [mx, my] = map_geo::projection::world_mercator(
+            center_lat_deg.to_radians(),
+            center_lon_deg.to_radians(),
+        );
+        let n = side as f64;
+        let cx = (mx * n).floor().clamp(0.0, n - 1.0) as i64;
+        let cy = (my * n).floor().clamp(0.0, n - 1.0) as i64;
+
+        let span = (2 * tile_radius + 1) as usize;
+        let mut offsets = Vec::with_capacity(span * span);
+        for dy in -tile_radius..=tile_radius {
+            for dx in -tile_radius..=tile_radius {
+                offsets.push((dx, dy));
+            }
+        }
+        offsets.sort_unstable_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy.abs() + dx.abs(), dy, dx));
+
+        let mut horizon = Vec::with_capacity(offsets.len());
+        let mut seen = HashSet::with_capacity(offsets.len());
+        for (dx, dy) in offsets {
+            let y = cy + dy;
+            if y < 0 || y >= side {
+                continue;
+            }
+            let mut x = cx + dx;
+            let mut wrap = i32::from(world_wrap);
+            while x < 0 {
+                x += side;
+                wrap -= 1;
+            }
+            while x >= side {
+                x -= side;
+                wrap += 1;
+            }
+            let Ok(wrap_i8) = i8::try_from(wrap) else {
+                continue;
+            };
+            let candidate = WantedTile::new(ModelTileId::new(z, x as u32, y as u32), wrap_i8);
+            if near_wanted
+                .iter()
+                .any(|near| near.world_wrap == candidate.world_wrap && near.tile.shares_ground(candidate.tile))
+            {
+                continue;
+            }
+            if seen.insert(candidate) {
+                horizon.push(candidate);
+            }
+        }
+        horizon
+    }
+
     /// Computes this frame's no-pop handover plan.
     ///
     /// Keeps loaded coarser/finer stand-in tiles on screen via `hold_if_loaded`
@@ -482,5 +553,209 @@ mod tests {
         );
         assert_eq!(plan.drawn, vec![z15_a]);
         assert!(plan.waiting.is_empty());
+    }
+
+    #[test]
+    fn landmark_horizon_tiles_excludes_near_overlap_and_orders_nearest_first() {
+        // SF at 37.8, -122.4: z14 tile is (2621, 6331).
+        let center_horizon = ModelTilePlanner::landmark_horizon_tiles(37.8, -122.4, 0, &[], 4_500.0);
+        assert!(!center_horizon.is_empty());
+        let center_tile = center_horizon[0];
+        assert_eq!(center_tile.tile.z, 14);
+        assert_eq!(center_tile.world_wrap, 0);
+
+        // If a z15 child of the center z14 tile is in near_wanted, the center z14 tile must be excluded.
+        let near_child = WantedTile::new(
+            ModelTileId::new(15, center_tile.tile.x * 2, center_tile.tile.y * 2),
+            0,
+        );
+        let filtered = ModelTilePlanner::landmark_horizon_tiles(37.8, -122.4, 0, &[near_child], 4_500.0);
+        assert!(!filtered.contains(&center_tile), "center z14 overlaps near z15 child");
+        assert!(
+            filtered.iter().all(|h| !(h.world_wrap == near_child.world_wrap && h.tile.shares_ground(near_child.tile))),
+            "horizon tiles must have zero ground overlap with near_wanted"
+        );
+
+        // Antimeridian wrap check near -179.99 deg longitude.
+        let wrapped = ModelTilePlanner::landmark_horizon_tiles(0.0, -179.99, 0, &[], 4_500.0);
+        assert!(wrapped.iter().any(|t| t.world_wrap == -1), "west neighbors should wrap to world_wrap = -1");
+        assert!(wrapped.iter().any(|t| t.world_wrap == 0));
+    }
+
+    #[test]
+    fn landmark_view_distance_before_vs_after_table_reaches_4500m_at_all_cities() {
+        use map_camera::CameraState;
+        use map_frame::view::{FrameView, ViewInput, ViewSettings};
+        use map_geo::projection::{EARTH_CIRCUMFERENCE_METERS, world_mercator, world_units_per_meter};
+        use map_visibility::rule_sets::RingRuleSets;
+
+        let settings = ModelArchiveSettings::default();
+        assert_eq!(settings.minimum_zoom, 14.0);
+        assert_eq!(settings.landmark_minimum_zoom, 12.0);
+        assert_eq!(settings.landmark_view_distance_meters, 4_500.0);
+
+        let view_settings = ViewSettings {
+            presentation: crate::MapSettings::day("en").presentation,
+            maximum_zoom_level: 15,
+            raster_band_margin_share: 0.0,
+            rule_sets: RingRuleSets::default(),
+        };
+
+        let cities = [
+            ("Equator (0.0°)", 0.0_f64, 0.0_f64),
+            ("SF (37.8°)", 37.8_f64, -122.4_f64),
+            ("NYC (40.7°)", 40.7_f64, -74.0_f64),
+            ("London (51.5°)", 51.5_f64, -0.1_f64),
+        ];
+        let zooms = [12.0_f64, 12.5, 13.0, 14.0, 15.0, 16.0];
+        let empty_missing = HashSet::new();
+
+        println!();
+        println!("=== Archive Landmark View Distance: BEFORE (min_zoom=14.0) vs AFTER (min_zoom=12.0, >=4500m z14 horizon) ===");
+        println!(
+            "{:<16} {:>5} | {:>9} | {:>13} | {:>12} | {:>12}",
+            "City", "Zoom", "CamDist(m)", "BEFORE(m)", "AFTER(m)", "HorizonTiles"
+        );
+        println!("{}", "-".repeat(82));
+
+        let mut frame_view = FrameView::new();
+        for &(name, lat_deg, lon_deg) in &cities {
+            let mpt_z14 = (EARTH_CIRCUMFERENCE_METERS * lat_deg.to_radians().cos().max(0.15))
+                / (1u32 << 14) as f64;
+            let [mx, my] = world_mercator(lat_deg.to_radians(), lon_deg.to_radians());
+            let side14 = 1i64 << 14;
+            let cx14 = (mx * side14 as f64).floor().clamp(0.0, (side14 - 1) as f64) as i64;
+            let cy14 = (my * side14 as f64).floor().clamp(0.0, (side14 - 1) as f64) as i64;
+
+            for &zoom in &zooms {
+                let input = ViewInput {
+                    camera_state: CameraState::new([mx, my], zoom, 0.0, 60.0_f64.to_radians()),
+                    planning_zoom: zoom,
+                    draw_width: 1024.0,
+                    draw_height: 768.0,
+                    forced_surface: None,
+                    relief_heights: None,
+                };
+                let view = frame_view.resolve(&view_settings, &input).expect("valid view");
+                let wupm = world_units_per_meter(lat_deg.to_radians(), view.presentation.flat.render_map_size);
+                let eye = view.camera.eye;
+                let cam_dist_m = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt() / wupm;
+
+                let visible_tiles: Vec<(i32, i32, i32, i32)> = view
+                    .content
+                    .targets
+                    .iter()
+                    .map(|t| (t.tile.z, t.tile.x, t.tile.y, t.tile.wrap))
+                    .collect();
+
+                let near_wanted = if zoom >= settings.minimum_zoom {
+                    let detail = ModelTilePlanner::detail(zoom, None, &settings);
+                    let tz = ModelTilePlanner::tile_zoom(detail, &empty_missing).unwrap();
+                    ModelTilePlanner::wanted_tiles(&visible_tiles, tz, view.target_zoom)
+                } else {
+                    Vec::new()
+                };
+
+                // Helper: guaranteed cardinal ground reach (worst-case sub-tile camera offset)
+                // in meters for a set of covered WantedTiles, evaluated in z14 cells.
+                let cardinal_reach_m = |tiles: &[WantedTile]| -> f64 {
+                    if tiles.is_empty() {
+                        return 0.0;
+                    }
+                    // For each z14 cell (x, y) around (cx14, cy14), it is covered if any tile
+                    // in `tiles` shares ground with it (at wrap 0).
+                    let is_covered = |dx: i64, dy: i64| -> bool {
+                        let tx = (cx14 + dx).rem_euclid(side14) as u32;
+                        let ty = cy14 + dy;
+                        if ty < 0 || ty >= side14 {
+                            return false;
+                        }
+                        let wrap = (cx14 + dx).div_euclid(side14) as i8;
+                        let cell = ModelTileId::new(14, tx, ty as u32);
+                        tiles.iter().any(|t| t.world_wrap == wrap && t.tile.shares_ground(cell))
+                    };
+                    if !is_covered(0, 0) {
+                        return 0.0;
+                    }
+                    let mut min_steps = i64::MAX;
+                    for (sdx, sdy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let mut steps = 0i64;
+                        while steps < 16 && is_covered(sdx * (steps + 1), sdy * (steps + 1)) {
+                            steps += 1;
+                        }
+                        min_steps = min_steps.min(steps);
+                    }
+                    // If near tiles are finer than z14 (e.g. z15/z16), compute exact reach at the tile zoom too.
+                    let first_z = tiles[0].tile.z;
+                    if tiles.iter().all(|t| t.tile.z == first_z) && first_z > 14 {
+                        let side_z = 1i64 << first_z;
+                        let cx_z = (mx * side_z as f64).floor().clamp(0.0, (side_z - 1) as f64) as i64;
+                        let cy_z = (my * side_z as f64).floor().clamp(0.0, (side_z - 1) as f64) as i64;
+                        let mpt_z = (EARTH_CIRCUMFERENCE_METERS * lat_deg.to_radians().cos().max(0.15))
+                            / (1u32 << first_z) as f64;
+                        let set: HashSet<WantedTile> = tiles.iter().copied().collect();
+                        let mut min_z = i64::MAX;
+                        for (sdx, sdy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let mut steps = 0i64;
+                            loop {
+                                let nx = cx_z + sdx * (steps + 1);
+                                let ny = cy_z + sdy * (steps + 1);
+                                if ny < 0 || ny >= side_z {
+                                    break;
+                                }
+                                let w = WantedTile::new(
+                                    ModelTileId::new(first_z, nx.rem_euclid(side_z) as u32, ny as u32),
+                                    nx.div_euclid(side_z) as i8,
+                                );
+                                if !set.contains(&w) {
+                                    break;
+                                }
+                                steps += 1;
+                            }
+                            min_z = min_z.min(steps);
+                        }
+                        return (min_z as f64) * mpt_z;
+                    }
+                    (min_steps as f64) * mpt_z14
+                };
+
+                let before_m = cardinal_reach_m(&near_wanted);
+                let horizon = ModelTilePlanner::landmark_horizon_tiles(
+                    lat_deg,
+                    lon_deg,
+                    0,
+                    &near_wanted,
+                    settings.landmark_view_distance_meters,
+                );
+                // Zero overlap invariant.
+                for h in &horizon {
+                    assert!(
+                        !near_wanted
+                            .iter()
+                            .any(|n| n.world_wrap == h.world_wrap && n.tile.shares_ground(h.tile)),
+                        "overlap detected at {name} z={zoom}"
+                    );
+                }
+                let mut combined = near_wanted.clone();
+                combined.extend_from_slice(&horizon);
+                let after_m = cardinal_reach_m(&combined);
+
+                println!(
+                    "{:<16} {:>5.1} | {:>9.0} | {:>13.0} | {:>12.0} | {:>12}",
+                    name,
+                    zoom,
+                    cam_dist_m,
+                    before_m,
+                    after_m,
+                    horizon.len()
+                );
+
+                assert!(
+                    after_m >= 4_500.0,
+                    "{name} at z={zoom} reached only {after_m:.0} m (< 4500 m)"
+                );
+            }
+        }
+        println!();
     }
 }

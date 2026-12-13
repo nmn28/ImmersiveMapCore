@@ -13,13 +13,13 @@ use web_sys::HtmlCanvasElement;
 use web_time::Instant;
 
 use crate::wire::{
-    cluster_points_flat_vec, endure_style_bytes_for_name, parse_circles_2d_json,
+    RequestedBackend, cluster_points_flat_vec, endure_style_bytes_for_name, parse_circles_2d_json,
     parse_draped_routes_json, parse_endure_environment_json, parse_endure_style_preset,
-    parse_instanced_batch_json, parse_mvt_route_overlay_json, parse_overlay_volumes_json,
-    parse_pins_2d_json, parse_polygons_2d_json, parse_polylines_2d_json,
-    parse_procedural_covered_tiles_json, parse_terrain_encoding, parse_weather_state_json,
-    resolve_style_bytes, serialize_mvt_route_hits, serialize_pick_result, serialize_pin_2d,
-    serialize_vector_2d_hit,
+    parse_forced_backend, parse_instanced_batch_json, parse_mvt_route_overlay_json,
+    parse_overlay_volumes_json, parse_pins_2d_json, parse_polygons_2d_json,
+    parse_polylines_2d_json, parse_procedural_covered_tiles_json, parse_terrain_encoding,
+    parse_weather_state_json, resolve_style_bytes, serialize_mvt_route_hits,
+    serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
 };
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -144,7 +144,9 @@ impl MapWebEngine {
 #[wasm_bindgen]
 impl MapWebEngine {
     /// Creates a new `MapWebEngine` bound to `canvas`, preferring WebGPU and
-    /// falling back automatically to WebGL2.
+    /// falling back automatically to WebGL2 unless `forced_backend` pins
+    /// `"webgpu"` or `"webgl2"`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         canvas: HtmlCanvasElement,
         width: u32,
@@ -153,6 +155,7 @@ impl MapWebEngine {
         style_bytes: &[u8],
         tile_url_template: String,
         max_zoom: u8,
+        forced_backend: Option<String>,
     ) -> Result<MapWebEngine, JsValue> {
         console_error_panic_hook::set_once();
 
@@ -174,15 +177,41 @@ impl MapWebEngine {
         }
         let tiles = default_tile_settings();
 
-        let engine = match try_create_webgpu(&canvas, w, h, dpr_f64, &tiles, &settings).await {
-            Ok(engine) => engine,
-            Err(_webgpu_err) => {
-                match try_create_webgl2(&canvas, w, h, dpr_f64, &tiles, &settings).await {
+        let requested = match parse_forced_backend(forced_backend.as_deref()) {
+            Some(mode) => mode,
+            None => {
+                if let Some(raw) = forced_backend.as_deref() {
+                    web_sys::console::warn_1(
+                        &format!("[3D-PERF] Unknown backend '{raw}', defaulting to auto").into(),
+                    );
+                }
+                RequestedBackend::Auto
+            }
+        };
+
+        let engine = match requested {
+            RequestedBackend::WebGl2 => {
+                try_create_webgl2(&canvas, w, h, dpr_f64, &tiles, &settings)
+                    .await
+                    .map_err(|err| js_err(format!("Forced WebGL2 backend unavailable: {err}")))?
+            }
+            RequestedBackend::WebGpu => {
+                try_create_webgpu(&canvas, w, h, dpr_f64, &tiles, &settings)
+                    .await
+                    .map_err(|err| js_err(format!("Forced WebGPU backend unavailable: {err}")))?
+            }
+            RequestedBackend::Auto => {
+                match try_create_webgpu(&canvas, w, h, dpr_f64, &tiles, &settings).await {
                     Ok(engine) => engine,
-                    Err(_webgl2_err) => {
-                        return Err(js_err(
-                            "Neither WebGPU nor WebGL2 is available in this browser",
-                        ));
+                    Err(_webgpu_err) => {
+                        match try_create_webgl2(&canvas, w, h, dpr_f64, &tiles, &settings).await {
+                            Ok(engine) => engine,
+                            Err(_webgl2_err) => {
+                                return Err(js_err(
+                                    "Neither WebGPU nor WebGL2 is available in this browser",
+                                ));
+                            }
+                        }
                     }
                 }
             }

@@ -201,6 +201,7 @@ export interface WasmMapWebModule {
       style_bytes: Uint8Array,
       tile_url_template: string,
       max_zoom: number,
+      forced_backend?: string,
     ): Promise<WasmMapEngine>;
   };
   endure_style_bytes(preset: string): Uint8Array;

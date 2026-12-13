@@ -23,6 +23,7 @@ import type {
   CameraFitBoundsOptions,
   EndureStylePreset,
   FrameEvent,
+  ImmersiveMapBackend,
   ImmersiveMapLayerTapEvent,
   ImmersiveMapLongPressEvent,
   ImmersiveMapPinTapEvent,
@@ -34,6 +35,32 @@ import {
   parsePresetSentinel,
   type WasmMapEngine,
 } from './wasmBridge.js';
+
+export type { ImmersiveMapBackend } from './types.js';
+
+/**
+ * Parses the `?backend=webgl2|webgpu|auto` query parameter from `search`
+ * (or `window.location.search` when omitted).
+ */
+export function parseBackendParam(search?: string): ImmersiveMapBackend | undefined {
+  const query =
+    search !== undefined
+      ? search
+      : typeof window !== 'undefined' && window.location
+        ? window.location.search
+        : '';
+  if (!query) return undefined;
+  try {
+    const params = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query);
+    const raw = params.get('backend')?.trim().toLowerCase();
+    if (raw === 'webgl2' || raw === 'webgpu' || raw === 'auto') {
+      return raw;
+    }
+  } catch {
+    // Ignore malformed query strings
+  }
+  return undefined;
+}
 
 export interface ImmersiveMapOptions {
   readonly container: HTMLElement;
@@ -49,6 +76,7 @@ export interface ImmersiveMapOptions {
   readonly cameraControls?: boolean | { readonly isEnabled?: boolean; readonly maximumPitch?: number };
   readonly loadingIndicator?: boolean;
   readonly wasmUrl?: string | URL;
+  readonly backend?: ImmersiveMapBackend;
 }
 
 interface ActivePointer {
@@ -137,6 +165,9 @@ export class ImmersiveMap {
 
     const tileTemplate = settings.data.tiles.network.tileURLTemplate || '';
     const maxZoom = settings.data.tiles.network.tileURLMaximumZoom ?? 15;
+    const resolvedBackend = options.backend ?? parseBackendParam();
+    const forcedBackend =
+      resolvedBackend === 'webgpu' || resolvedBackend === 'webgl2' ? resolvedBackend : undefined;
 
     const engine = await wasm.MapWebEngine.create(
       canvas,
@@ -146,6 +177,7 @@ export class ImmersiveMap {
       styleBytes,
       tileTemplate,
       maxZoom,
+      forcedBackend,
     );
 
     const instance = new ImmersiveMap(

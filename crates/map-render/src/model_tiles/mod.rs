@@ -25,6 +25,11 @@ pub use planner::{
 pub use source::{ModelArchiveLocation, ModelTileSource};
 pub use subsystem::ModelTileSubsystem;
 
+/// Returns `true` if a baked model ID belongs to an Endure landmark (`lmk_*`).
+pub fn is_landmark_model_id(id: &str) -> bool {
+    id.starts_with("lmk_")
+}
+
 /// Settings governing model-tile LOD selection, memory budget, and depth bias.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArchiveSettings {
@@ -32,8 +37,12 @@ pub struct ModelArchiveSettings {
     pub memory_budget_bytes: usize,
     /// Disk cache byte quota for fetched model tiles (default 128 MiB).
     pub disk_cache_bytes: u64,
-    /// Camera zoom from which models are drawn and stand in for buildings.
+    /// Camera zoom from which regular models are drawn and stand in for buildings.
     pub minimum_zoom: f64,
+    /// Camera zoom from which archive landmarks (`lmk_*`) are drawn at coarsest LOD (`z14`).
+    pub landmark_minimum_zoom: f64,
+    /// Guaranteed cardinal ground view distance (metres) for archive landmarks (`z14` horizon).
+    pub landmark_view_distance_meters: f64,
     /// Camera zoom from which medium detail (z15) is shown.
     pub medium_detail_zoom: f64,
     /// Camera zoom from which high detail (z16) is shown.
@@ -84,6 +93,8 @@ impl Default for ModelArchiveSettings {
             memory_budget_bytes: Self::DEFAULT_MEMORY_BUDGET_BYTES,
             disk_cache_bytes: Self::DEFAULT_DISK_CACHE_BYTES,
             minimum_zoom: 14.0,
+            landmark_minimum_zoom: 12.0,
+            landmark_view_distance_meters: 4_500.0,
             medium_detail_zoom: 15.0,
             high_detail_zoom: 16.0,
             detail_switch_margin: 0.15,
@@ -290,6 +301,17 @@ mod tests {
         let high = ModelArchiveSettings { depth_bias_stops: vec![(14.0, 0.9), (15.0, -0.2)], ..Default::default() };
         assert_eq!(high.depth_bias(14.0), ModelArchiveSettings::MAXIMUM_DEPTH_BIAS);
         assert_eq!(high.depth_bias(15.0), 0.0);
+    }
+
+    #[test]
+    fn is_landmark_model_id_distinguishes_landmarks_from_regular_models() {
+        assert!(is_landmark_model_id("lmk_golden_gate_bridge"));
+        assert!(is_landmark_model_id("lmk_eiffel_tower"));
+        assert!(is_landmark_model_id("lmk_"));
+        assert!(!is_landmark_model_id("photo_123456"));
+        assert!(!is_landmark_model_id("building_lmk_1"));
+        assert!(!is_landmark_model_id("LMK_uppercase"));
+        assert!(!is_landmark_model_id(""));
     }
 
     #[test]

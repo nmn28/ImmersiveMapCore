@@ -39,14 +39,23 @@ pub use labels::prepare::LabelBaseSettings;
 pub use model_tiles::{ModelArchiveSettings, ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, ModelTileSubsystem, ReplacedBuildings, WantedTile};
 pub use scene_models::{SceneModelError, SceneModelSubsystem};
 pub use settings::{GestureSettings, GroundReliefSettings, MapSettings, SettingsError};
+pub use map_frame::cluster::{
+    CLUSTER_INPUT_STRIDE, CLUSTER_OUTPUT_STRIDE, ClusterInputPoint, ClusterOutput,
+    DEFAULT_CLUSTER_MAX_ZOOM, DEFAULT_CLUSTER_RADIUS_PX, cluster_points, cluster_points_flat,
+};
+pub use map_style_file::{EndureStylePreset, endure_style_bytes};
 pub use endure::{
     DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
     ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
     ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
-    ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput,
-    EndureLightningBolt, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
-    EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig, EndureWorldSubsystem,
+    ENDURE_WATER_VERTEX_STRIDE, Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute,
+    EndureEnvironmentConfig, EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit,
+    EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
+    EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies,
+    EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit, EndureVector2DKind,
+    EndureWeatherConfig, EndureWorldSubsystem, MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity,
+    route_activity_color,
 };
 pub use shadows::{FrameShadow, SHADOW_MAP_SIZE, ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

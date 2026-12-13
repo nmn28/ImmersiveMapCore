@@ -1212,6 +1212,7 @@ version = "0.1.0"
 name = "map-render"
 version = "0.1.0"
 dependencies = [
+ "earcut",
  "flate2",
  "ground-relief",
  "image-webp",

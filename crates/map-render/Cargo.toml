@@ -6,6 +6,8 @@ version.workspace = true
 description = "The native renderer: the core's camera, tiles and style drawn with wgpu on the shaders of map-shaders, the tiles loaded from a PMTiles archive over HTTP or from a file. Not built for the web, which draws with its own TypeScript renderer."
 
 [dependencies]
+earcut = { workspace = true }
+mvt = { workspace = true }
 ground-relief = { path = "../ground-relief" }
 map-camera = { path = "../map-camera" }
 map-frame = { path = "../map-frame" }
@@ -42,4 +44,3 @@ naga = { version = "30", features = ["wgsl-in"] }
 pollster = "0.4"
 # The overview archive the tests lay into the fixtures' tiles, and the tiles' layers read back.
 map-assets = { path = "../map-assets" }
-mvt = { workspace = true }

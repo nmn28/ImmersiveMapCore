@@ -45,9 +45,13 @@ use map_geo::matrix;
 use map_visibility::rule_sets::RingRuleSets;
 
 use crate::endure::{
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureOverlayVolume,
-    EndurePickResult, EndureWeatherConfig, EndureWorldSubsystem,
+    Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
+    EndureInstanceInput, EndureMvtRouteHit, EndureOverlayVolume, EndurePickKind, EndurePickResult,
+    EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig,
+    EndureWorldSubsystem, projection2d::SurfaceProjection, string_id_to_u64,
 };
+use map_frame::cluster::{ClusterInputPoint, ClusterOutput, cluster_points};
+use map_style_file::{EndureStylePreset, endure_style_bytes};
 use crate::frame::{FrameContext, FrameEngine, FrameFormats, FrameSetup, RenderSubsystem};
 use crate::gpu::GpuContext;
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
@@ -299,6 +303,8 @@ pub struct MapEngine {
     scene_models: SceneModelSubsystem,
     /// Endure T1–T7 world subsystem (procedural buildings, kits, water, weather, routes, volumes, picking).
     endure: EndureWorldSubsystem,
+    /// Endure Phase 3B 2D + Globe subsystem (GPU pins, user location, 2D vectors, raster & MVT route overlays).
+    endure_2d: Endure2DSubsystem,
     /// 2-cascade directional shadow map & ground shadow mask resources.
     shadows: ShadowResources,
     shadows_enabled: bool,
@@ -449,6 +455,7 @@ impl MapEngine {
         flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances);
         let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats);
+        let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats);
         let sources = SharedLabelSources::default();
         if label_atlases.is_some() {
             flat_tiles.share_label_sources(sources.clone());
@@ -485,6 +492,7 @@ impl MapEngine {
             model_tiles,
             scene_models,
             endure,
+            endure_2d,
             shadows,
             shadows_enabled: true,
             tile_settings: tiles.clone(),
@@ -831,13 +839,377 @@ impl MapEngine {
         self.endure.set_overlay_volumes(volumes);
     }
 
-    /// Unprojects `(screen_x, screen_y)` in device pixels and tests instanced props ->
-    /// procedural buildings -> ground water -> terrain heightfield raymarch.
+    /// Unprojects `(screen_x, screen_y)` in device pixels and tests in priority order:
+    /// `Pin2D` -> `RouteMvt` -> `InstancedProp` -> `ProceduralBuilding` -> `GroundWater` -> `Terrain`.
     pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<EndurePickResult> {
+        if let Some(pin) = self.endure_2d.pick_pin_2d(screen_x, screen_y) {
+            return Some(EndurePickResult {
+                kind: EndurePickKind::Pin2D,
+                id: string_id_to_u64(&pin.id),
+                seed: 0.0,
+                tile_key: pin.id,
+                lng: pin.lng,
+                lat: pin.lat,
+                elev_m: 0.0,
+                distance_m: 0.0,
+            });
+        }
+        let mvt_radius = 22.0 * self.pixels_per_point.max(0.5) as f32;
+        if let Some(route) = self.endure_2d.pick_mvt_routes(screen_x, screen_y, mvt_radius).into_iter().next() {
+            let (lng, lat) = self.unproject_point(screen_x, screen_y).unwrap_or((0.0, 0.0));
+            return Some(EndurePickResult {
+                kind: EndurePickKind::RouteMvt,
+                id: string_id_to_u64(&route.id),
+                seed: 0.0,
+                tile_key: route.id,
+                lng,
+                lat,
+                elev_m: 0.0,
+                distance_m: route.distance_m as f32,
+            });
+        }
         self.endure
             .pick(screen_x, screen_y, self.width, self.height, |lng, lat| {
                 self.flat_tiles.elevation(lng, lat)
             })
+    }
+
+    // ---- Phase 3B: 2D GPU Pins, Clustering & User Location ----
+
+    /// Replaces the active set of GPU-rendered 2D screen-space pins & clusters.
+    pub fn set_pins_2d(&mut self, pins: Vec<EndurePin2D>) {
+        self.endure_2d.set_pins_2d(pins);
+    }
+
+    /// Clusters geographic points deterministically via shared `map_frame::cluster::cluster_points`.
+    pub fn cluster_points_2d(
+        &self,
+        points: &[ClusterInputPoint],
+        zoom: f64,
+        radius_px: f64,
+        max_zoom: f64,
+    ) -> Vec<ClusterOutput> {
+        cluster_points(points, zoom, radius_px, max_zoom)
+    }
+
+    /// Hit-tests GPU 2D pins at `(screen_x, screen_y)` in device pixels.
+    pub fn pick_pin_2d(&self, screen_x: f32, screen_y: f32) -> Option<EndurePin2D> {
+        self.endure_2d.pick_pin_2d(screen_x, screen_y)
+    }
+
+    /// Updates the live user-location blue dot, pulsing accuracy ring, and compass heading cone.
+    pub fn set_user_location(
+        &mut self,
+        lng: f64,
+        lat: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        visible: bool,
+    ) {
+        self.endure_2d
+            .set_user_location(lng, lat, accuracy_m, heading_deg, visible);
+    }
+
+    // ---- Phase 3B: 2D App Vector Layers ----
+
+    /// Sets GeoJSON polygons (exterior + holes, earcut-triangulated) for `layer_id`.
+    pub fn set_geojson_polygons_2d(&mut self, layer_id: String, polygons: Vec<EndurePolygon2D>) {
+        self.endure_2d.set_geojson_polygons_2d(layer_id, polygons);
+    }
+
+    /// Sets mitered 2D polylines (with optional casing) for `layer_id`.
+    pub fn set_polylines_2d(&mut self, layer_id: String, polylines: Vec<EndurePolyline2D>) {
+        self.endure_2d.set_polylines_2d(layer_id, polylines);
+    }
+
+    /// Sets 2D circles/discs (screen-pixel or ground-metre radius) for `layer_id`.
+    pub fn set_circles_2d(&mut self, layer_id: String, circles: Vec<EndureCircle2D>) {
+        self.endure_2d.set_circles_2d(layer_id, circles);
+    }
+
+    /// Removes a 2D vector overlay layer by ID.
+    pub fn remove_vector_layer_2d(&mut self, layer_id: &str) -> bool {
+        self.endure_2d.remove_vector_layer_2d(layer_id)
+    }
+
+    /// Hit-tests 2D app vector layers (circles -> polylines -> polygons) at `(screen_x, screen_y)`.
+    pub fn pick_vector_layer_2d(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        radius_px: f32,
+    ) -> Option<EndureVector2DHit> {
+        self.endure_2d.pick_vector_layer_2d(screen_x, screen_y, radius_px)
+    }
+
+    // ---- Phase 3B: External Raster Tile Overlays ----
+
+    /// Configures or updates an external `{z}/{x}/{y}` raster tile overlay
+    /// (RainViewer / NOAA MRMS precipitation radar, CAMS AQI heatmap).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_raster_overlay(
+        &mut self,
+        id: String,
+        url_template: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        opacity: f32,
+        fade_start_zoom: f32,
+        fade_end_zoom: f32,
+        visible: bool,
+    ) {
+        self.endure_2d.set_raster_overlay(
+            id,
+            url_template,
+            min_zoom,
+            max_zoom,
+            opacity,
+            fade_start_zoom,
+            fade_end_zoom,
+            visible,
+        );
+    }
+
+    /// Removes an external raster tile overlay and releases its cached GPU tiles.
+    pub fn remove_raster_overlay(&mut self, id: &str) -> bool {
+        self.endure_2d.remove_raster_overlay(id)
+    }
+
+    /// Directly uploads a decoded RGBA8 tile into a raster overlay's LRU GPU cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_raster_overlay_tile_rgba(
+        &mut self,
+        overlay_id: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.endure_2d
+            .upsert_raster_overlay_tile_rgba(overlay_id, z, x, y, rgba, width, height)
+    }
+
+    // ---- Phase 3B: Secondary MVT Route Overlays ----
+
+    /// Configures or updates a secondary MVT route vector tile overlay (e.g. `endure-martin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mvt_route_overlay(
+        &mut self,
+        id: String,
+        url_template: String,
+        source_layer: String,
+        min_zoom: u8,
+        max_zoom: u8,
+        visible: bool,
+        filter_activity_types: Vec<String>,
+        selected_route_ids: Vec<String>,
+    ) {
+        self.endure_2d.set_mvt_route_overlay(
+            id,
+            url_template,
+            source_layer,
+            min_zoom,
+            max_zoom,
+            visible,
+            filter_activity_types,
+            selected_route_ids,
+        );
+    }
+
+    /// Clears cached tiles for an MVT route overlay so it re-fetches fresh tiles on next frame.
+    pub fn refresh_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.endure_2d.refresh_mvt_route_overlay(id)
+    }
+
+    /// Removes a secondary MVT route overlay by ID.
+    pub fn remove_mvt_route_overlay(&mut self, id: &str) -> bool {
+        self.endure_2d.remove_mvt_route_overlay(id)
+    }
+
+    /// Injects raw or gzipped MVT protobuf bytes directly into an MVT route overlay cache.
+    pub fn upsert_mvt_route_tile_bytes(
+        &mut self,
+        overlay_id: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        pbf_bytes: &[u8],
+    ) -> Result<usize, String> {
+        self.endure_2d
+            .upsert_mvt_route_tile_bytes(overlay_id, z, x, y, pbf_bytes)
+    }
+
+    /// Tap hit-tests secondary MVT routes within `radius_px` (e.g. 22px for a 44×44px tap box).
+    pub fn pick_mvt_routes(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        radius_px: f32,
+    ) -> Vec<EndureMvtRouteHit> {
+        self.endure_2d.pick_mvt_routes(screen_x, screen_y, radius_px)
+    }
+
+    // ---- Phase 3B: Camera, Projection & Endure Preset Helpers ----
+
+    /// Returns `(lat_deg, lon_deg, zoom, bearing_rad, pitch_rad)` for the current camera.
+    pub fn camera_state_snapshot(&self) -> (f64, f64, f64, f64, f64) {
+        let state = self.camera.camera_state();
+        (
+            state.latitude().to_degrees(),
+            state.longitude().to_degrees(),
+            state.zoom,
+            state.bearing,
+            state.pitch,
+        )
+    }
+
+    /// Smoothly flies (or snaps when `duration_sec <= 0`) to frame the geographic bounding box
+    /// within the padded viewport, capped at `max_zoom`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_bounds(
+        &mut self,
+        south_lat: f64,
+        west_lng: f64,
+        north_lat: f64,
+        east_lng: f64,
+        pad_top: f32,
+        pad_left: f32,
+        pad_bottom: f32,
+        pad_right: f32,
+        max_zoom: f64,
+        duration_sec: f64,
+    ) {
+        let limit_deg = map_geo::projection::max_mercator_latitude().to_degrees();
+        let s_lat = south_lat.min(north_lat).clamp(-limit_deg, limit_deg);
+        let n_lat = north_lat.max(south_lat).clamp(-limit_deg, limit_deg);
+
+        let sw = map_geo::projection::world_mercator(s_lat.to_radians(), west_lng.to_radians());
+        let ne = map_geo::projection::world_mercator(n_lat.to_radians(), east_lng.to_radians());
+
+        let dx = if west_lng <= east_lng {
+            (ne[0] - sw[0]).abs()
+        } else {
+            ((east_lng + 360.0 - west_lng) / 360.0).clamp(0.0, 1.0)
+        };
+        let dy = (sw[1] - ne[1]).abs();
+
+        let center_x = map_geo::projection::wrap_normalized_world_x(sw[0] + dx * 0.5);
+        let center_y = ((sw[1] + ne[1]) * 0.5).clamp(0.0, 1.0);
+
+        let draw_w = f64::from(self.width.max(1));
+        let draw_h = f64::from(self.height.max(1));
+        let ppp = self.pixels_per_point.max(0.1);
+        let pad_l = f64::from(pad_left.max(0.0)) * ppp;
+        let pad_r = f64::from(pad_right.max(0.0)) * ppp;
+        let pad_t = f64::from(pad_top.max(0.0)) * ppp;
+        let pad_b = f64::from(pad_bottom.max(0.0)) * ppp;
+
+        let usable_w_frac = ((draw_w - pad_l - pad_r) / draw_w).clamp(0.05, 1.0);
+        let usable_h_frac = ((draw_h - pad_t - pad_b) / draw_h).clamp(0.05, 1.0);
+        let aspect = draw_w / draw_h;
+
+        let min_z = self.camera_settings.minimum_zoom;
+        let max_z = max_zoom.clamp(min_z, self.camera_settings.maximum_zoom);
+
+        let target_zoom = if dx < 1e-12 && dy < 1e-12 {
+            max_z
+        } else {
+            // Binary search exact camera zoom so the projected bounds fit within the usable viewport.
+            let half_tan = (RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan();
+            let mut lo = min_z;
+            let mut hi = max_z;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                let probe = CameraState::new([center_x, center_y], mid, 0.0, 0.0);
+                let pres = map_camera::Presentation::resolve(&probe, &self.settings.presentation, None);
+                let (eye, _) = RenderCamera::pose(&probe, pres.transition);
+                let dist = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt().max(1e-6);
+                let vis_h = 2.0 * dist * half_tan;
+                let vis_w = vis_h * aspect;
+                let map_size = pres.flat.render_map_size;
+                let fits = dx * map_size <= vis_w * usable_w_frac && dy * map_size <= vis_h * usable_h_frac;
+                if fits {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        // Apply asymmetric padding offset in normalized Mercator space so the bounds sit centered
+        // inside the padded inset box.
+        let probe = CameraState::new([center_x, center_y], target_zoom, 0.0, 0.0);
+        let pres = map_camera::Presentation::resolve(&probe, &self.settings.presentation, None);
+        let (eye, _) = RenderCamera::pose(&probe, pres.transition);
+        let dist = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt().max(1e-6);
+        let vis_h = 2.0 * dist * (RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan();
+        let vis_w = vis_h * aspect;
+        let map_size = pres.flat.render_map_size.max(1e-12);
+        let offset_x_norm = ((pad_r - pad_l) * 0.5 / draw_w) * (vis_w / map_size);
+        let offset_y_norm = ((pad_b - pad_t) * 0.5 / draw_h) * (vis_h / map_size);
+
+        let final_x = map_geo::projection::wrap_normalized_world_x(center_x + offset_x_norm);
+        let final_y = (center_y + offset_y_norm).clamp(0.0, 1.0);
+        let final_lat = map_geo::projection::latitude_from_normalized_world_y(final_y).to_degrees();
+        let final_lon = map_geo::projection::longitude_from_normalized_world_x(final_x).to_degrees();
+
+        let _ = self.fly_to(final_lat, final_lon, target_zoom, 0.0, 0.0, duration_sec);
+    }
+
+    fn current_surface_projection(&self) -> Option<SurfaceProjection> {
+        let state = self.camera.camera_state();
+        let pres = map_camera::Presentation::resolve(&state, &self.settings.presentation, None);
+        let camera = map_camera::CameraFrame::resolve(
+            &state,
+            pres.transition,
+            f64::from(self.width),
+            f64::from(self.height),
+        )?;
+        Some(SurfaceProjection::from_frame(
+            pres,
+            &camera,
+            self.width,
+            self.height,
+            self.pixels_per_point,
+            crate::frame::FrameRelief::default(),
+        ))
+    }
+
+    /// Projects geographic `(lng_deg, lat_deg)` to device screen pixels `(screen_x, screen_y)`
+    /// (works identically in Flat 2D, tilted 3D, and Globe/Unroll modes).
+    pub fn project_coordinate(&self, lng: f64, lat: f64) -> Option<(f32, f32)> {
+        self.current_surface_projection()?
+            .project_coordinate(lng, lat)
+    }
+
+    /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `(lng_deg, lat_deg)`
+    /// (works identically in Flat 2D, tilted 3D, and Globe/Unroll modes).
+    pub fn unproject_point(&self, screen_x: f32, screen_y: f32) -> Option<(f64, f64)> {
+        self.current_surface_projection()?
+            .unproject_point(screen_x, screen_y)
+    }
+
+    /// Enables or disables the automatic low-zoom 3D globe presentation.
+    pub fn set_globe_enabled(&mut self, enabled: bool) {
+        self.settings.presentation.is_globe_enabled = enabled;
+        self.horizon.set_presentation(self.settings.presentation);
+    }
+
+    /// Hot-swaps the active map style, scene colors, and label visibility to one of the
+    /// 4 built-in Endure `.imstyle` presets (`Light`, `Dark`, `AncientLight`, `AncientDark`).
+    pub fn set_endure_style_preset(&mut self, preset: EndureStylePreset) {
+        let bytes = endure_style_bytes(preset);
+        let settings = MapSettings::from_style_file(&bytes, "en")
+            .expect("built-in EndureStylePreset is always valid");
+        self.set_map_style(settings.style);
+        self.set_scene_settings(settings.scene);
+        self.set_label_settings(settings.labels);
+        if let Some(labels) = &mut self.screen_labels {
+            labels.set_base_settings(settings.label_base);
+        }
     }
 
     /// Starts a smooth camera flight to `(lat, lon)` in degrees, `zoom`, `bearing` (radians),
@@ -877,14 +1249,16 @@ impl MapEngine {
         self.endure.set_highlighted_building_seed(seed);
     }
 
-    /// Total GPU memory currently used by the Endure world subsystem (bytes).
+    /// Total GPU memory currently used by the Endure world & 2D subsystems (bytes).
     pub fn endure_gpu_bytes(&self) -> u64 {
-        self.endure.gpu_bytes()
+        self.endure.gpu_bytes() + self.endure_2d.gpu_bytes()
     }
 
-    /// Returns `true` when dynamic weather, water, wind sway, or active routes require continuous redraws.
+    /// Returns `true` when dynamic weather, water, wind sway, user-location pulse, or active routes require continuous redraws.
     pub fn needs_continuous_redraw(&self) -> bool {
-        self.endure.needs_continuous_redraw() || self.is_fading()
+        self.endure.needs_continuous_redraw()
+            || self.endure_2d.needs_continuous_redraw()
+            || self.is_fading()
     }
 
     /// Configures the PMTiles 3D model archive URL (HTTP(S), `file://`, or local path).
@@ -1052,7 +1426,7 @@ impl MapEngine {
 
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
-        self.flat_tiles.is_loading() || self.model_tiles.is_loading()
+        self.flat_tiles.is_loading() || self.model_tiles.is_loading() || self.endure_2d.is_loading()
     }
 
     /// How long until a tile that could not be fetched may be asked for
@@ -1330,7 +1704,7 @@ impl MapEngine {
         let setup = FrameSetup { availability: availability(view.presentation.surface_mode), clear_color: frame_clear_color(globe_handover, &self.scene.space, self.uncovered_color.unwrap_or(self.map_color)) };
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.endure, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.model_tiles, &mut self.flat_tiles, &mut self.scene_models, &mut self.endure_2d, &mut self.endure, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);

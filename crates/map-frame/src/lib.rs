@@ -14,6 +14,7 @@
 #[path = "../../map-camera/tests/support/mod.rs"]
 mod test_support;
 
+pub mod cluster;
 pub mod collisions;
 pub mod pins;
 pub mod planner;

@@ -313,6 +313,8 @@ pub struct EndureOverlayVolume {
 /// Classification of what a screen-space pick ray intersected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndurePickKind {
+    Pin2D,
+    RouteMvt,
     InstancedProp,
     ProceduralBuilding,
     GroundWater,

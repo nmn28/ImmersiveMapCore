@@ -7,10 +7,20 @@
 //! and exact raycast picking.
 
 pub mod geometry;
+pub mod layers2d;
+pub mod mvt_routes;
+pub mod pins2d;
+pub mod projection2d;
+pub mod raster_overlay;
 pub mod subsystem;
+pub mod subsystem2d;
 pub mod types;
+pub mod types2d;
 
+pub use mvt_routes::route_activity_color;
+pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::EndureWorldSubsystem;
+pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
     DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
     ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
@@ -19,6 +29,11 @@ pub use types::{
     ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput,
     EndureLightningBolt, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
     EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig,
+};
+pub use types2d::{
+    EndureCircle2D, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit,
+    EndureVector2DKind, string_id_to_u64,
 };
 
 #[cfg(test)]
@@ -305,5 +320,309 @@ mod tests {
         assert!(engine.fly_to(46.03, 7.75, 15.0, 0.2, 0.4, 1.0));
         assert!(engine.advance_animations(1.5));
         assert!(!engine.advance_animations(2.1));
+    }
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn encode_field_bytes(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_varint(((field as u64) << 3) | 2, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    fn encode_zz(v: i32) -> u64 {
+        ((v << 1) ^ (v >> 31)) as u32 as u64
+    }
+
+    /// Synthesizes a valid MVT protobuf tile with a single LineString route crossing the tile center.
+    fn make_sample_mvt_route_tile(
+        layer_name: &str,
+        route_id: &str,
+        activity_type: &str,
+        username: &str,
+        display_name: &str,
+        distance_m: f64,
+        created_at: &str,
+    ) -> Vec<u8> {
+        let mut geom = Vec::new();
+        // MoveTo(1024, 2048), LineTo(+2048, 0) -> horizontal line through tile center (2048, 2048)
+        encode_varint((1 << 3) | 1, &mut geom);
+        encode_varint(encode_zz(1024), &mut geom);
+        encode_varint(encode_zz(2048), &mut geom);
+        encode_varint((1 << 3) | 2, &mut geom);
+        encode_varint(encode_zz(2048), &mut geom);
+        encode_varint(encode_zz(0), &mut geom);
+
+        let keys = ["id", "activity_type", "username", "display_name", "distance_m", "created_at"];
+        let mut tags = Vec::new();
+        for i in 0..keys.len() {
+            encode_varint(i as u64, &mut tags);
+            encode_varint(i as u64, &mut tags);
+        }
+
+        let mut feature = Vec::new();
+        encode_field_bytes(2, &tags, &mut feature);
+        encode_varint(3 << 3, &mut feature);
+        encode_varint(2, &mut feature); // LineString
+        encode_field_bytes(4, &geom, &mut feature);
+
+        let str_val = |s: &str| {
+            let mut v = Vec::new();
+            encode_field_bytes(1, s.as_bytes(), &mut v);
+            v
+        };
+        let mut dist_val = Vec::new();
+        encode_varint((3 << 3) | 1, &mut dist_val); // double wire type 1
+        dist_val.extend_from_slice(&distance_m.to_le_bytes());
+
+        let mut layer = Vec::new();
+        encode_field_bytes(1, layer_name.as_bytes(), &mut layer);
+        encode_field_bytes(2, &feature, &mut layer);
+        for k in keys {
+            encode_field_bytes(3, k.as_bytes(), &mut layer);
+        }
+        encode_field_bytes(4, &str_val(route_id), &mut layer);
+        encode_field_bytes(4, &str_val(activity_type), &mut layer);
+        encode_field_bytes(4, &str_val(username), &mut layer);
+        encode_field_bytes(4, &str_val(display_name), &mut layer);
+        encode_field_bytes(4, &dist_val, &mut layer);
+        encode_field_bytes(4, &str_val(created_at), &mut layer);
+
+        let mut tile = Vec::new();
+        encode_field_bytes(3, &layer, &mut tile);
+        tile
+    }
+
+    #[test]
+    fn phase3b_2d_pins_vectors_raster_mvt_routes_and_camera_helpers() {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(200, 200, &tiles, &settings))
+            .expect("offscreen engine");
+        engine.set_frame_time(Some(2.0));
+
+        // 1. Hot-swap all 4 Endure .imstyle presets cleanly without panicking.
+        for preset in [
+            map_style_file::EndureStylePreset::Dark,
+            map_style_file::EndureStylePreset::AncientLight,
+            map_style_file::EndureStylePreset::AncientDark,
+            map_style_file::EndureStylePreset::Light,
+        ] {
+            engine.set_endure_style_preset(preset);
+        }
+
+        // 2. Camera helpers: snapshot, project/unproject round-trip on Flat AND Globe.
+        engine.set_camera_position(37.7749, -122.4194, 12.0, 0.0, 0.0).expect("camera");
+        let (lat, lon, zoom, bearing, pitch) = engine.camera_state_snapshot();
+        assert!((lat - 37.7749).abs() < 1e-4);
+        assert!((lon - (-122.4194)).abs() < 1e-4);
+        assert!((zoom - 12.0).abs() < 1e-6);
+        assert_eq!(bearing, 0.0);
+        assert_eq!(pitch, 0.0);
+
+        let (sx, sy) = engine.project_coordinate(-122.4194, 37.7749).expect("flat project");
+        assert!((sx - 100.0).abs() < 1.5 && (sy - 100.0).abs() < 1.5, "got ({sx}, {sy})");
+        let (ulng, ulat) = engine.unproject_point(sx, sy).expect("flat unproject");
+        assert!((ulng - (-122.4194)).abs() < 1e-3);
+        assert!((ulat - 37.7749).abs() < 1e-3);
+
+        // Globe mode round-trip
+        engine.set_globe_enabled(true);
+        engine.set_camera_position(20.0, 15.0, 2.0, 0.0, 0.0).expect("globe camera");
+        let (gsx, gsy) = engine.project_coordinate(15.0, 20.0).expect("globe project");
+        assert!((gsx - 100.0).abs() < 2.0 && (gsy - 100.0).abs() < 2.0, "globe ({gsx}, {gsy})");
+        let (gulng, gulat) = engine.unproject_point(gsx, gsy).expect("globe unproject");
+        assert!((gulng - 15.0).abs() < 0.25, "globe unproject lng {gulng}");
+        assert!((gulat - 20.0).abs() < 0.25, "globe unproject lat {gulat}");
+
+        // fit_bounds instant snap
+        engine.set_globe_enabled(false);
+        engine.fit_bounds(37.70, -122.52, 37.82, -122.36, 10.0, 10.0, 10.0, 10.0, 15.0, 0.0);
+        let (flat_lat, flat_lon, fit_z, _, _) = engine.camera_state_snapshot();
+        assert!((flat_lat - 37.76).abs() < 0.02, "fit lat {flat_lat}");
+        assert!((flat_lon - (-122.44)).abs() < 0.02, "fit lon {flat_lon}");
+        assert!(fit_z > 8.0 && fit_z <= 15.0, "fit zoom {fit_z}");
+
+        // 3. Render baseline at z12 centered on tile (12, 655, 1583) center.
+        let (center_lng, center_lat) = projection2d::tile_uv_to_geo(12, 655, 1583, 0.5, 0.5);
+        engine.set_camera_position(center_lat, center_lng, 12.0, 0.0, 0.0).expect("camera");
+        engine.render().expect("baseline");
+        let baseline = engine.read_pixels().expect("pixels");
+
+        // 4. External raster tile overlay (RainViewer radar style) + zoom fade check.
+        assert!((compute_raster_zoom_opacity(0.8, 8.0, 10.0, 14.0) - 0.8).abs() < 1e-6);
+        assert!((compute_raster_zoom_opacity(0.8, 12.0, 10.0, 14.0) - 0.4).abs() < 1e-6);
+        assert_eq!(compute_raster_zoom_opacity(0.8, 15.0, 10.0, 14.0), 0.0);
+
+        engine.set_raster_overlay(
+            "precip".to_owned(),
+            String::new(),
+            0,
+            12,
+            0.75,
+            14.0,
+            16.0,
+            true,
+        );
+        let radar_rgba = vec![0u8, 220, 255, 200].repeat(4);
+        assert!(engine.upsert_raster_overlay_tile_rgba("precip", 12, 655, 1583, &radar_rgba, 2, 2));
+        engine.render().expect("with raster");
+        let with_raster = engine.read_pixels().expect("pixels");
+        assert_ne!(baseline, with_raster, "raster tile overlay should draw visible pixels");
+
+        // 5. 2D App vector layers: polygon with hole, polyline with casing, disc + hit-test.
+        engine.set_geojson_polygons_2d(
+            "zones".to_owned(),
+            vec![EndurePolygon2D {
+                id: "isochrone-15m".to_owned(),
+                exterior: vec![
+                    [center_lng - 0.03, center_lat - 0.03],
+                    [center_lng + 0.03, center_lat - 0.03],
+                    [center_lng + 0.03, center_lat + 0.03],
+                    [center_lng - 0.03, center_lat + 0.03],
+                ],
+                holes: vec![vec![
+                    [center_lng - 0.005, center_lat - 0.005],
+                    [center_lng + 0.005, center_lat - 0.005],
+                    [center_lng + 0.005, center_lat + 0.005],
+                    [center_lng - 0.005, center_lat + 0.005],
+                ]],
+                fill_rgba: [0.1, 0.8, 0.4, 0.45],
+                stroke_rgba: [0.05, 0.5, 0.2, 0.9],
+                stroke_width_px: 2.0,
+                z_order: 1,
+            }],
+        );
+        engine.set_polylines_2d(
+            "ai-routes".to_owned(),
+            vec![EndurePolyline2D {
+                id: "ai-1".to_owned(),
+                points: vec![
+                    [center_lng - 0.02, center_lat + 0.015],
+                    [center_lng + 0.02, center_lat + 0.015],
+                ],
+                color_rgba: [0.2, 0.4, 1.0, 0.95],
+                width_px: 4.0,
+                casing_rgba: [1.0, 1.0, 1.0, 0.95],
+                casing_width_px: 7.0,
+                z_order: 2,
+            }],
+        );
+        engine.set_circles_2d(
+            "aqi-stations".to_owned(),
+            vec![EndureCircle2D {
+                id: "station-42".to_owned(),
+                lng: center_lng - 0.018,
+                lat: center_lat - 0.018,
+                radius_px: 8.0,
+                radius_m: 0.0,
+                fill_rgba: [1.0, 0.8, 0.1, 0.9],
+                stroke_rgba: [1.0, 1.0, 1.0, 1.0],
+                stroke_px: 2.0,
+                z_order: 3,
+            }],
+        );
+        engine.render().expect("with vectors");
+        // Center is inside the hole -> should NOT pick polygon
+        assert!(engine.pick_vector_layer_2d(100.0, 100.0, 6.0).is_none());
+        // Slightly offset into the polygon ring -> picks polygon
+        let (ring_x, ring_y) = engine.project_coordinate(center_lng + 0.015, center_lat).unwrap();
+        let poly_hit = engine.pick_vector_layer_2d(ring_x, ring_y, 6.0).expect("polygon hit");
+        assert_eq!(poly_hit.feature_id, "isochrone-15m");
+        assert_eq!(poly_hit.kind, EndureVector2DKind::Polygon);
+
+        // 6. Secondary MVT Route Overlay: inject real protobuf MVT tile, filter, selection glow, tap pick!
+        let mvt_bytes = make_sample_mvt_route_tile(
+            "routes",
+            "route-999",
+            "run",
+            "trailrunner",
+            "Alex Trail",
+            12450.5,
+            "2026-12-01T08:00:00Z",
+        );
+        engine.set_mvt_route_overlay(
+            "community-routes".to_owned(),
+            String::new(),
+            "routes".to_owned(),
+            10,
+            16,
+            true,
+            vec!["run".to_owned()],
+            vec!["route-999".to_owned()],
+        );
+        let decoded_count = engine
+            .upsert_mvt_route_tile_bytes("community-routes", 12, 655, 1583, &mvt_bytes)
+            .expect("decode mvt route tile");
+        assert_eq!(decoded_count, 1);
+        engine.render().expect("with mvt route");
+
+        let route_hits = engine.pick_mvt_routes(100.0, 100.0, 22.0);
+        assert_eq!(route_hits.len(), 1);
+        assert_eq!(route_hits[0].id, "route-999");
+        assert_eq!(route_hits[0].activity_type, "run");
+        assert_eq!(route_hits[0].username, "trailrunner");
+        assert_eq!(route_hits[0].display_name, "Alex Trail");
+        assert!((route_hits[0].distance_m - 12450.5).abs() < 1e-4);
+
+        // Unified pick() returns RouteMvt before terrain when no Pin2D is over center.
+        let mvt_pick = engine.pick(100.0, 100.0).expect("mvt pick");
+        assert_eq!(mvt_pick.kind, EndurePickKind::RouteMvt);
+        assert_eq!(mvt_pick.tile_key, "route-999");
+
+        // 7. 2D GPU Pins + Clustering + User Location + Pick Priority (`Pin2D` beats `RouteMvt`!).
+        let clustered = engine.cluster_points_2d(
+            &[
+                map_frame::cluster::ClusterInputPoint { id: 1, lng: center_lng, lat: center_lat },
+                map_frame::cluster::ClusterInputPoint { id: 2, lng: center_lng + 0.0005, lat: center_lat },
+            ],
+            12.0,
+            50.0,
+            14.0,
+        );
+        assert_eq!(clustered.len(), 1);
+        assert!(clustered[0].is_cluster);
+
+        engine.set_user_location(center_lng + 0.01, center_lat - 0.01, 25.0, Some(45.0), true);
+        assert!(engine.needs_continuous_redraw());
+
+        engine.set_pins_2d(vec![EndurePin2D {
+            id: "pin-summit".to_owned(),
+            lng: center_lng,
+            lat: center_lat,
+            color_rgba: [0.95, 0.25, 0.2, 1.0],
+            stroke_rgba: [1.0, 1.0, 1.0, 1.0],
+            radius_px: 12.0,
+            stroke_px: 2.5,
+            is_cluster: false,
+            count: 1,
+            selected: true,
+            category: "peak".to_owned(),
+            title: "Summit".to_owned(),
+            subtitle: "1,420m".to_owned(),
+            draw_priority: 10,
+        }]);
+        engine.render().expect("with pins");
+        let with_pins = engine.read_pixels().expect("pixels");
+        assert_ne!(with_raster, with_pins, "2D pins & routes should render visible pixels");
+
+        let pin_hit = engine.pick_pin_2d(100.0, 100.0).expect("pin hit");
+        assert_eq!(pin_hit.id, "pin-summit");
+        let unified_pin = engine.pick(100.0, 100.0).expect("unified pick");
+        assert_eq!(unified_pin.kind, EndurePickKind::Pin2D);
+        assert_eq!(unified_pin.tile_key, "pin-summit");
+
+        // Refresh clears cached MVT tiles cleanly
+        assert!(engine.refresh_mvt_route_overlay("community-routes"));
+        assert!(engine.remove_raster_overlay("precip"));
+        assert!(engine.remove_vector_layer_2d("zones"));
     }
 }

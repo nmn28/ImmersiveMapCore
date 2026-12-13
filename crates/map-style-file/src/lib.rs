@@ -15,10 +15,12 @@
 //! engine's shape (`to_engine_json`) and back.
 
 mod check;
+pub mod endure_styles;
 mod engine_json;
 mod schema;
 
 pub use check::{Problem, check};
+pub use endure_styles::{EndureStylePreset, endure_style_bytes, endure_style_json};
 pub use engine_json::{from_engine_json, to_engine_json};
 pub use schema::{pool, schema_docs_json, schema_json, settings_descriptor, style_file_descriptor};
 

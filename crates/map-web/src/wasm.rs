@@ -13,10 +13,11 @@ use crate::wire::{
     RequestedBackend, cluster_points_flat_vec, decode_png_rgba_exact, endure_style_bytes_for_name,
     parse_circles_2d_json, parse_draped_routes_json, parse_endure_environment_json,
     parse_endure_style_preset, parse_forced_backend, parse_instanced_batch_json,
-    parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
-    parse_polygons_2d_json, parse_polylines_2d_json, parse_procedural_covered_tiles_json,
-    parse_terrain_encoding, parse_weather_state_json, resolve_style_bytes,
-    serialize_mvt_route_hits, serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
+    parse_kit_tile_ranges_json, parse_mvt_route_overlay_json, parse_overlay_volumes_json,
+    parse_pins_2d_json, parse_polygons_2d_json, parse_polylines_2d_json,
+    parse_procedural_covered_tiles_json, parse_terrain_encoding, parse_weather_state_json,
+    resolve_style_bytes, serialize_endure_gpu_stats, serialize_mvt_route_hits,
+    serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
 };
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -735,6 +736,90 @@ impl MapWebEngine {
         self.engine
             .as_mut()
             .is_some_and(|e| e.remove_instanced_batch(batch_key))
+    }
+
+    // ---- Tree-Pattern Pack-Building Kit Tiles ----
+
+    pub fn set_kit_palette_png(
+        &mut self,
+        palette_id: String,
+        png_bytes: &[u8],
+    ) -> Result<(), JsValue> {
+        let (rgba, width, height) = decode_png_rgba_exact(png_bytes)
+            .map_err(|e| js_err(format!("kit palette PNG decode failed: {e}")))?;
+        self.engine_mut()?
+            .set_kit_palette_rgba(palette_id, &rgba, width, height);
+        Ok(())
+    }
+
+    pub fn set_kit_palette_rgba(
+        &mut self,
+        palette_id: String,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_kit_palette_rgba(palette_id, rgba, width, height);
+        }
+    }
+
+    pub fn register_kit_module(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertices: &[f32],
+        std_indices: &[u32],
+        night_indices: &[u32],
+    ) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.register_kit_module(module_key, palette_id, vertices, std_indices, night_indices);
+        }
+    }
+
+    pub fn has_kit_module(&self, module_key: String) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.has_kit_module(&module_key))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_kit_tile_instances(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges_json: &str,
+    ) -> Result<(), JsValue> {
+        let ranges = parse_kit_tile_ranges_json(ranges_json).map_err(js_err)?;
+        self.engine_mut()?.upsert_kit_tile_instances(
+            tile_key,
+            tile_lat,
+            tile_lng,
+            instances,
+            ranges,
+        );
+        Ok(())
+    }
+
+    pub fn remove_kit_tile_instances(&mut self, tile_key: String) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.remove_kit_tile_instances(&tile_key);
+        }
+    }
+
+    pub fn clear_kit_tile_instances(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.clear_kit_tile_instances();
+        }
+    }
+
+    pub fn get_endure_gpu_stats_json(&self) -> String {
+        match self.engine.as_ref() {
+            Some(e) => serialize_endure_gpu_stats(&e.endure_gpu_stats()),
+            None => serialize_endure_gpu_stats(&map_render::EndureGpuStats::default()),
+        }
     }
 
     pub fn set_weather_state_json(&mut self, json: &str) -> Result<(), JsValue> {

@@ -45,10 +45,10 @@ use map_geo::matrix;
 use map_visibility::rule_sets::RingRuleSets;
 
 use crate::endure::{
-    Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig,
+    Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
     EndureInstanceInput, EndureMvtRouteHit, EndureOverlayVolume, EndurePickKind, EndurePickResult,
     EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig,
-    EndureWorldSubsystem, projection2d::SurfaceProjection, string_id_to_u64,
+    EndureWorldSubsystem, KitTileRange, projection2d::SurfaceProjection, string_id_to_u64,
 };
 use map_frame::cluster::{ClusterInputPoint, ClusterOutput, cluster_points};
 use map_style_file::{EndureStylePreset, endure_style_bytes};
@@ -998,6 +998,60 @@ impl MapEngine {
         self.endure.remove_instanced_batch(batch_key)
     }
 
+    // ---- Tree-Pattern Pack-Building Kit Tiles ----
+
+    /// Uploads or replaces a shared sRGB pack palette texture (`Nearest` + `ClampToEdge`).
+    pub fn set_kit_palette_rgba(&mut self, palette_id: String, rgba: &[u8], width: u32, height: u32) {
+        self.endure.set_kit_palette_rgba(palette_id, rgba, width, height);
+    }
+
+    /// Configures the LRU GPU memory cap for cached pack-building kit module meshes.
+    pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u64) {
+        self.endure.set_kit_mesh_budget_bytes(budget_bytes);
+    }
+
+    /// Registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
+    /// with standard and night-lit submesh index lists.
+    pub fn register_kit_module(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertices: &[f32],
+        std_indices: &[u32],
+        night_indices: &[u32],
+    ) {
+        self.endure
+            .register_kit_module(module_key, palette_id, vertices, std_indices, night_indices);
+    }
+
+    /// Returns `true` if `module_key` is currently cached on the GPU.
+    pub fn has_kit_module(&self, module_key: &str) -> bool {
+        self.endure.has_kit_module(module_key)
+    }
+
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance).
+    pub fn upsert_kit_tile_instances(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+    ) {
+        self.endure
+            .upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, instances, ranges);
+    }
+
+    /// Removes a single tile's pack-building kit instance buffer by key.
+    pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
+        self.endure.remove_kit_tile_instances(tile_key)
+    }
+
+    /// Clears all per-tile pack-building kit instance buffers.
+    pub fn clear_kit_tile_instances(&mut self) {
+        self.endure.clear_kit_tile_instances();
+    }
+
     /// Updates volumetric precipitation, clouds, and lightning bolt state.
     pub fn set_weather_state(&mut self, weather: EndureWeatherConfig) {
         self.endure.set_weather_state(weather);
@@ -1427,6 +1481,15 @@ impl MapEngine {
     /// Total GPU memory currently used by the Endure world & 2D subsystems (bytes).
     pub fn endure_gpu_bytes(&self) -> u64 {
         self.endure.gpu_bytes() + self.endure_2d.gpu_bytes()
+    }
+
+    /// Separate-category resident GPU memory stats across Endure world & 2D subsystems.
+    pub fn endure_gpu_stats(&self) -> EndureGpuStats {
+        let mut stats = self.endure.gpu_stats();
+        let other_2d = self.endure_2d.gpu_bytes();
+        stats.props_and_other_bytes += other_2d;
+        stats.total_bytes += other_2d;
+        stats
     }
 
     /// Returns `true` when dynamic weather, water, wind sway, user-location pulse, or active routes require continuous redraws.

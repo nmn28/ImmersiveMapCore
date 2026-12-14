@@ -78,9 +78,10 @@ const WEBGL2_DOWNLEVEL_SHADERS: [&str; 14] = [
 ];
 
 /// Zero-storage runtime shaders shared directly between WebGPU and WebGL2.
-const WEBGL2_SHARED_RUNTIME_SHADERS: [&str; 14] = [
+const WEBGL2_SHARED_RUNTIME_SHADERS: [&str; 15] = [
     "endure/endure-2d-overlays.wgsl",
     "endure/endure-buildings.wgsl",
+    "endure/endure-kit-tiles.wgsl",
     "endure/endure-overlays.wgsl",
     "endure/endure-post.wgsl",
     "endure/endure-raster-overlay.wgsl",

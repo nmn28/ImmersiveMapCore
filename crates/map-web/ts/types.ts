@@ -422,6 +422,39 @@ export interface EndureInstancedAssetMesh {
   readonly maxDrawDistanceMeters?: number;
 }
 
+export interface EndureKitModuleMeshInput {
+  readonly vertices: Float32Array;
+  readonly stdIndices: Uint32Array;
+  readonly nightIndices?: Uint32Array;
+}
+
+export interface EndureKitTileRange {
+  readonly moduleKey: string;
+  readonly firstInstance: number;
+  readonly instanceCount: number;
+}
+
+export interface EndureKitTileInstancesInput {
+  readonly tileKey: string;
+  readonly tileLat: number;
+  readonly tileLng: number;
+  readonly instances: Float32Array;
+  readonly ranges: readonly EndureKitTileRange[];
+}
+
+export interface EndureGpuStats {
+  readonly buildingAndWaterBytes: number;
+  readonly kitPaletteBytes: number;
+  readonly kitPaletteCount: number;
+  readonly kitModuleBytes: number;
+  readonly kitModuleCount: number;
+  readonly kitTileInstanceBytes: number;
+  readonly kitTileCount: number;
+  readonly kitInstanceCount: number;
+  readonly propsAndOtherBytes: number;
+  readonly totalBytes: number;
+}
+
 export type EndureInstanceCategory = 'prop' | 'tree' | 'kit' | 'landmark';
 
 export interface EndureInstanceInput {

@@ -1,0 +1,217 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
+// SPDX-License-Identifier: MIT
+// requires: endure-common.wgsl
+
+// Tree-pattern instanced pack-building kit shader (zero storage buffers, single
+// WGSL module across WebGPU, WebGL2, Vulkan, Metal, and GLES 3.1).
+//
+// - Slot 0 (Vertex, 32B):   pos(vec3f), normal(vec3f), uv(vec2f)
+// - Slot 1 (Instance, 64B): instRow0..2(3x4 tile-local Z-up affine in metres),
+//                           instMeta(x = flags, y = seed, z = 0, w = 0)
+// - @group(0): camera (144B) + EndureEnvironmentUniform (160B)
+// - @group(1): per-tile floating-origin matrix EndureKitTile (80B, dynamic offset 256B)
+// - @group(2): shared sRGB pack palette texture + nearest clamp sampler
+//
+// Standard and night-lit window submeshes share one module vertex/index buffer
+// and one tile instance buffer via `override kForceNightLit: bool = false`.
+
+override kForceNightLit: bool = false;
+
+struct EndureBuildingCamera {
+    projectionView: mat4x4f,
+    // xyz = camera eye in render world units, w = metersPerWorldUnit.
+    cameraPos: vec4f,
+    lightProjectionView: mat4x4f,
+}
+
+struct EndureKitTile {
+    // Maps tile-local Z-up metres -> render world space.
+    model: mat4x4f,
+    // xyz = tile origin in world space, w = worldUnitsPerMeter.
+    originAndScale: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> camera: EndureBuildingCamera;
+@group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(1) @binding(0) var<uniform> tile: EndureKitTile;
+@group(2) @binding(0) var paletteTex: texture_2d<f32>;
+@group(2) @binding(1) var paletteSampler: sampler;
+
+struct KitTileVertexIn {
+    @location(0) pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) instRow0: vec4f,
+    @location(4) instRow1: vec4f,
+    @location(5) instRow2: vec4f,
+    @location(6) instMeta: vec4f,
+}
+
+struct KitTileVertexOut {
+    @builtin(position) clipPos: vec4f,
+    @location(0) worldPos: vec3f,
+    @location(1) worldNormal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) @interpolate(flat) flags: u32,
+    @location(4) @interpolate(flat) seed: f32,
+}
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return vec3f(
+        srgb_to_linear_channel(c.r),
+        srgb_to_linear_channel(c.g),
+        srgb_to_linear_channel(c.b),
+    );
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn linear_to_srgb(c: vec3f) -> vec3f {
+    return vec3f(
+        linear_to_srgb_channel(c.r),
+        linear_to_srgb_channel(c.g),
+        linear_to_srgb_channel(c.b),
+    );
+}
+
+@vertex
+fn vs_main(in: KitTileVertexIn) -> KitTileVertexOut {
+    let localPos = vec3f(
+        dot(in.instRow0.xyz, in.pos) + in.instRow0.w,
+        dot(in.instRow1.xyz, in.pos) + in.instRow1.w,
+        dot(in.instRow2.xyz, in.pos) + in.instRow2.w,
+    );
+
+    // Columns of the 3x3 linear part M; cof(M) = det(M) * M^{-T} handles
+    // non-uniform scale and mirrored determinant sign cleanly.
+    let c0 = vec3f(in.instRow0.x, in.instRow1.x, in.instRow2.x);
+    let c1 = vec3f(in.instRow0.y, in.instRow1.y, in.instRow2.y);
+    let c2 = vec3f(in.instRow0.z, in.instRow1.z, in.instRow2.z);
+    let det = dot(c0, cross(c1, c2));
+    let cofactors = mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let signDet = select(1.0, -1.0, det < 0.0);
+    let rawNormal = (cofactors * in.normal) * signDet;
+    let nLen = length(rawNormal);
+    let localNormal = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-6);
+
+    let worldPos4 = tile.model * vec4f(localPos, 1.0);
+    var flags = u32(max(in.instMeta.x, 0.0) + 0.5);
+    if (det < 0.0) {
+        flags = flags | 0x80000000u;
+    }
+
+    var out: KitTileVertexOut;
+    out.clipPos = camera.projectionView * worldPos4;
+    out.worldPos = worldPos4.xyz;
+    out.worldNormal = localNormal;
+    out.uv = in.uv;
+    out.flags = flags;
+    out.seed = in.instMeta.y;
+    return out;
+}
+
+@fragment
+fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
+    // Sample shared sRGB pack palette in uniform control flow before any discard.
+    let tex = textureSampleLevel(paletteTex, paletteSampler, in.uv, 0.0);
+
+    if (tex.a < 0.25) {
+        discard;
+    }
+    if (checkAvatarCutout(in.clipPos.xy, in.clipPos.z, env.avatarCutout)) {
+        discard;
+    }
+
+    let uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
+    let snowDepth = clamp(env.fogParams.y, 0.0, 1.0);
+    let wetness = clamp(env.fogParams.z, 0.0, 1.0);
+    let lightningFlash = max(env.fxParams.z, 0.0);
+    let highlightSeed = env.fxParams.w;
+
+    // Mirrored instances flip triangle winding so their outer faces have frontFacing == false;
+    // only flip the normal when viewing the actual back side of a double-sided face.
+    let isMirrored = (in.flags & 0x80000000u) != 0u;
+    var normal = normalize(in.worldNormal);
+    if (frontFacing == isMirrored) {
+        normal = -normal;
+    }
+
+    let sunDir = normalize(env.sunDirAndNight.xyz);
+    let viewVecWorld = camera.cameraPos.xyz - in.worldPos;
+    let distWorld = length(viewVecWorld);
+    let viewDir = viewVecWorld / max(distWorld, 1e-6);
+    let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    let distMetres = distWorld * metersPerUnit;
+
+    // Palette albedo (already linear from Rgba8UnormSrgb) + roof snow & rain wetness.
+    var albedo = tex.rgb;
+    let roofMask = smoothstep(0.45, 0.80, normal.z);
+    let snowFactor = clamp(snowDepth * roofMask * 1.15, 0.0, 0.90);
+    albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
+    albedo *= (1.0 - 0.15 * wetness * (1.0 - snowFactor));
+    let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.30 * (1.0 - snowFactor);
+
+    let ndotl = max(dot(normal, sunDir), 0.0);
+    let directLight = env.sunColorAndDusk.rgb * ndotl;
+    let hemi = 0.55 + 0.45 * normal.z;
+    let ambientLight = env.ambientColorAndHour.rgb * hemi;
+    let flashBoost = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(normal.z, 0.0));
+    let dayLight = directLight + ambientLight + flashBoost;
+    let dayOut = albedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
+
+    // Apple-Maps-style cool-blue moonlit night floor so kits are never pitch-black at night.
+    let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    let nightLight = max(directLight + ambientLight, nightFill * 0.85) + flashBoost;
+    let nightTint = mix(albedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25);
+    let nightOut = nightTint * nightLight;
+
+    var litColor = mix(dayOut, nightOut, uNight);
+
+    // Night-window glow matching STATUS.md `(1.0, 0.77, 0.42) * 0.8` when uNight > 0.5.
+    let isNightLit = kForceNightLit || ((in.flags & 1u) != 0u);
+    if (isNightLit && uNight > 0.5) {
+        litColor += vec3f(1.0, 0.77, 0.42) * 0.8;
+    }
+
+    // Blue tap highlight when seed matches highlightSeed.
+    if (highlightSeed > 0.0 && in.seed > 0.0 && abs(in.seed - highlightSeed) < 0.0005) {
+        litColor = mix(litColor, vec3f(0.18, 0.46, 1.0), 0.45);
+    }
+
+    // Distance haze in linear space matching sRGB fogColor, then encode linear -> sRGB.
+    let fogNear = env.fogColorAndNear.w;
+    let fogFar = env.fogParams.x;
+    if (fogFar > fogNear) {
+        let t = clamp((distMetres - fogNear) / (fogFar - fogNear), 0.0, 1.0);
+        let factor = t * t * (3.0 - 2.0 * t);
+        litColor = mix(litColor, srgb_to_linear(env.fogColorAndNear.rgb), factor);
+    }
+
+    return vec4f(linear_to_srgb(litColor), 1.0);
+}
+
+// Depth-only shadow caster pass.
+@vertex
+fn vs_shadow(
+    @location(0) pos: vec3f,
+    @location(3) instRow0: vec4f,
+    @location(4) instRow1: vec4f,
+    @location(5) instRow2: vec4f,
+) -> @builtin(position) vec4f {
+    let localPos = vec3f(
+        dot(instRow0.xyz, pos) + instRow0.w,
+        dot(instRow1.xyz, pos) + instRow1.w,
+        dot(instRow2.xyz, pos) + instRow2.w,
+    );
+    let worldPos = tile.model * vec4f(localPos, 1.0);
+    let clip = camera.lightProjectionView * worldPos;
+    return vec4f(clip.xy, clamp(clip.z, 0.0, clip.w), clip.w);
+}

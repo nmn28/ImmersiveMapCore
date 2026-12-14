@@ -161,6 +161,26 @@ export interface WasmMapEngine {
   ): void;
   set_instanced_batch_json(batch_key: string, asset_id: string, instances_json: string): void;
   remove_instanced_batch(batch_key: string): boolean;
+  set_kit_palette_png(palette_id: string, png_bytes: Uint8Array): void;
+  set_kit_palette_rgba(palette_id: string, rgba: Uint8Array, width: number, height: number): void;
+  register_kit_module(
+    module_key: string,
+    palette_id: string,
+    vertices: Float32Array,
+    std_indices: Uint32Array,
+    night_indices: Uint32Array,
+  ): void;
+  has_kit_module(module_key: string): boolean;
+  upsert_kit_tile_instances(
+    tile_key: string,
+    tile_lat: number,
+    tile_lng: number,
+    instances: Float32Array,
+    ranges_json: string,
+  ): void;
+  remove_kit_tile_instances(tile_key: string): void;
+  clear_kit_tile_instances(): void;
+  get_endure_gpu_stats_json(): string;
   set_weather_state_json(json: string): void;
   set_draped_routes_json(json: string): void;
   set_overlay_volumes_json(json: string): void;

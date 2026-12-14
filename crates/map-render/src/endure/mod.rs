@@ -22,13 +22,15 @@ pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::EndureWorldSubsystem;
 pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
-    DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
-    ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
-    ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES,
+    DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS,
+    ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED,
+    ENDURE_FLAG_LANDMARK, ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED,
+    ENDURE_INSTANCE_BYTES, ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE,
+    ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
-    ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput,
-    EndureLightningBolt, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
-    EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig,
+    ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
+    EndureInstanceInput, EndureLightningBolt, EndureOverlayVolume, EndureOverlayVolumeKind,
+    EndurePickKind, EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig, KitTileRange,
 };
 pub use types2d::{
     EndureCircle2D, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndurePin2D, EndurePolygon2D,
@@ -624,5 +626,308 @@ mod tests {
         assert!(engine.refresh_mvt_route_overlay("community-routes"));
         assert!(engine.remove_raster_overlay("precip"));
         assert!(engine.remove_vector_layer_2d("zones"));
+    }
+
+    fn run_kit_tile_render_case(is_webgl2: bool) {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = match pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+            160,
+            160,
+            &tiles,
+            &settings,
+            is_webgl2,
+        )) {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping kit tile GPU test (webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(err) => panic!("failed to create offscreen engine (webgl2={is_webgl2}): {err}"),
+        };
+
+        let validated_render = |eng: &mut crate::engine::MapEngine| {
+            let val_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            let int_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Internal);
+            eng.render().expect("render kit tile frame");
+            if let Some(err) = pollster::block_on(int_scope.pop()) {
+                panic!("internal GPU error (webgl2={is_webgl2}): {err}");
+            }
+            if let Some(err) = pollster::block_on(val_scope.pop()) {
+                panic!("validation GPU error (webgl2={is_webgl2}): {err}");
+            }
+        };
+
+        engine.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0).expect("camera");
+        engine.set_frame_time(Some(1.0));
+        engine.set_shadows_enabled(true);
+
+        // Baseline render with no kit tiles.
+        validated_render(&mut engine);
+        let baseline = engine.read_pixels().expect("baseline pixels");
+
+        // Shared 2x2 palette texture (warm terracotta swatch at UV (0.25, 0.25), dark glass at (0.75, 0.75)).
+        let palette_rgba: [u8; 16] = [
+            215, 110, 80, 255,  215, 110, 80, 255,
+            215, 110, 80, 255,   50,  65, 90, 255,
+        ];
+        engine.set_kit_palette_rgba("pack-alpine".to_owned(), &palette_rgba, 2, 2);
+
+        // Module A: has BOTH standard roof quad (indices 0..6) AND night-lit window quad (indices 6..12).
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut mod_a_verts = Vec::new();
+        // Standard quad (left half of module)
+        mod_a_verts.extend_from_slice(&kv(-12.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(-12.0, 12.0, 20.0, 0.25, 0.25));
+        // Night-lit window quad (right half of module, slightly higher z)
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, 12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 21.0, 0.75, 0.75));
+        let std_idx = [0u32, 1, 2, 0, 2, 3];
+        let night_idx = [4u32, 5, 6, 4, 6, 7];
+
+        engine.register_kit_module(
+            "pack-alpine:chalet".to_owned(),
+            "pack-alpine".to_owned(),
+            &mod_a_verts,
+            &std_idx,
+            &night_idx,
+        );
+        assert!(engine.has_kit_module("pack-alpine:chalet"));
+
+        // Module B: standard-only quad to exercise multi-range slicing (`first_instance > 0`).
+        let mut mod_b_verts = Vec::new();
+        mod_b_verts.extend_from_slice(&kv(-8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, 8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(-8.0, 8.0, 18.0, 0.25, 0.25));
+        engine.register_kit_module(
+            "pack-alpine:shed".to_owned(),
+            "pack-alpine".to_owned(),
+            &mod_b_verts,
+            &std_idx,
+            &[],
+        );
+
+        // 3 instances in tile 0:
+        //   idx 0: normal instance of chalet at (-20, 0, 0)
+        //   idx 1: mirrored instance (scale_x = -1, det < 0) of chalet at (+20, 0, 0)
+        //   idx 2: normal instance of shed at (0, +25, 0), testing non-zero first_instance slice!
+        #[rustfmt::skip]
+        let instances: Vec<f32> = vec![
+            // Instance 0: identity + translate (-20, 0, 0)
+             1.0, 0.0, 0.0, -20.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.11, 0.0,  0.0,
+            // Instance 1: mirrored X (-1, 1, 1) + translate (+20, 0, 0)
+            -1.0, 0.0, 0.0,  20.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.22, 0.0,  0.0,
+            // Instance 2: shed at (0, +25, 0) with night-lit flag bit 0 set
+             1.0, 0.0, 0.0,   0.0,
+             0.0, 1.0, 0.0,  25.0,
+             0.0, 0.0, 1.0,   0.0,
+             1.0, 0.33, 0.0,  0.0,
+        ];
+        engine.upsert_kit_tile_instances(
+            "15/17089/11641".to_owned(),
+            46.0207,
+            7.7491,
+            &instances,
+            vec![
+                KitTileRange {
+                    module_key: "pack-alpine:chalet".to_owned(),
+                    first_instance: 0,
+                    instance_count: 2,
+                },
+                KitTileRange {
+                    module_key: "pack-alpine:shed".to_owned(),
+                    first_instance: 2,
+                    instance_count: 1,
+                },
+            ],
+        );
+        // Second tile to exercise dynamic uniform buffer offset slot 1 (`offset = 256`).
+        engine.upsert_kit_tile_instances(
+            "15/17090/11641".to_owned(),
+            46.0207,
+            7.7496,
+            &instances[..ENDURE_KIT_TILE_INSTANCE_FLOATS],
+            vec![KitTileRange {
+                module_key: "pack-alpine:chalet".to_owned(),
+                first_instance: 0,
+                instance_count: 1,
+            }],
+        );
+
+        // Day render
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 0.0,
+            ..Default::default()
+        });
+        validated_render(&mut engine);
+        let day_pixels = engine.read_pixels().expect("day pixels");
+        assert_ne!(
+            baseline, day_pixels,
+            "kit tile should render visible pixels in day frame (webgl2={is_webgl2})"
+        );
+
+        // Night render (night > 0.5 activates kForceNightLit submesh + flag bit 0 warm glow)
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 1.0,
+            sun_color: [0.05, 0.06, 0.08],
+            ambient_color: [0.08, 0.10, 0.14],
+            ..Default::default()
+        });
+        validated_render(&mut engine);
+        let night_pixels = engine.read_pixels().expect("night pixels");
+        assert_ne!(
+            day_pixels, night_pixels,
+            "night frame should differ from day frame (webgl2={is_webgl2})"
+        );
+        // Verify warm golden glow pixels (high R > G > B) appear from the night-lit submesh.
+        let warm_glow_pixels = night_pixels
+            .chunks_exact(4)
+            .filter(|px| px[0] > 180 && px[1] > 140 && u16::from(px[0]) > u16::from(px[2]) + 35)
+            .count();
+        assert!(
+            warm_glow_pixels > 0,
+            "expected warm night-lit window glow pixels in night render (webgl2={is_webgl2})"
+        );
+
+        // Clear kit tiles and confirm stats drop to zero tiles/instances.
+        engine.clear_kit_tile_instances();
+        let stats = engine.endure_gpu_stats();
+        assert_eq!(stats.kit_tile_count, 0);
+        assert_eq!(stats.kit_instance_count, 0);
+        assert_eq!(stats.kit_palette_count, 1);
+    }
+
+    #[test]
+    fn offscreen_kit_tiles_render_std_night_and_mirrored_native_and_webgl2() {
+        run_kit_tile_render_case(false);
+        run_kit_tile_render_case(true);
+    }
+
+    #[test]
+    fn kit_module_lru_budget_is_isolated_from_buildings_and_water() {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(128, 128, &tiles, &settings))
+            .expect("offscreen engine");
+
+        // 1. Seed procedural building tile + ground water tile.
+        let bv = |x: f32, y: f32, z: f32| -> [f32; ENDURE_BUILDING_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, 0.5, 0.5, -1.0, 0.0, 0.5, 1.0, 3.0, 0.0]
+        };
+        let mut b_verts = Vec::new();
+        b_verts.extend_from_slice(&bv(-10.0, -10.0, 10.0));
+        b_verts.extend_from_slice(&bv(10.0, -10.0, 10.0));
+        b_verts.extend_from_slice(&bv(0.0, 10.0, 10.0));
+        engine.upsert_procedural_building_tile(
+            "b-tile-0".to_owned(),
+            46.0,
+            7.7,
+            &b_verts,
+            &[0, 1, 2],
+            &[],
+            128 * 1024 * 1024,
+        );
+
+        let wv = |x: f32, y: f32| -> [f32; ENDURE_WATER_VERTEX_FLOATS] {
+            [x, y, 0.0, 0.0, 0.0, 1.0, 0.1, 0.4, 0.7, 16.0]
+        };
+        let mut w_verts = Vec::new();
+        w_verts.extend_from_slice(&wv(-20.0, -20.0));
+        w_verts.extend_from_slice(&wv(20.0, -20.0));
+        w_verts.extend_from_slice(&wv(0.0, 20.0));
+        engine.upsert_ground_water_tile("w-tile-0".to_owned(), 46.0, 7.7, &w_verts, &[0, 1, 2]);
+
+        let bw_baseline = engine.endure_gpu_stats().building_and_water_bytes;
+        assert!(bw_baseline > 0);
+
+        // 2. Upload shared kit palette + kit modules + active kit tile.
+        let pal = vec![200u8; 64 * 64 * 4];
+        engine.set_kit_palette_rgba("pack-1".to_owned(), &pal, 64, 64);
+
+        let mod_verts: Vec<f32> = (0..16)
+            .flat_map(|i| [i as f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5])
+            .collect(); // 16 * 32 = 512 bytes
+        let mod_idx: Vec<u32> = vec![0, 1, 2, 0, 2, 3]; // 24 bytes -> 536 bytes per module
+
+        engine.register_kit_module("mod-active".to_owned(), "pack-1".to_owned(), &mod_verts, &mod_idx, &[]);
+        engine.register_kit_module("mod-old-unused".to_owned(), "pack-1".to_owned(), &mod_verts, &mod_idx, &[]);
+
+        // Reference `mod-active` from a loaded kit tile so it must never be evicted.
+        #[rustfmt::skip]
+        let one_inst: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        engine.upsert_kit_tile_instances(
+            "k-tile-0".to_owned(),
+            46.0,
+            7.7,
+            &one_inst,
+            vec![KitTileRange {
+                module_key: "mod-active".to_owned(),
+                first_instance: 0,
+                instance_count: 1,
+            }],
+        );
+
+        // 3. Verify `building_and_water_bytes` strictly excludes all `kit_*` bytes!
+        let stats_before = engine.endure_gpu_stats();
+        assert_eq!(stats_before.building_and_water_bytes, bw_baseline);
+        assert_eq!(stats_before.kit_palette_count, 1);
+        assert_eq!(stats_before.kit_palette_bytes, (64 * 64 * 4) as u64);
+        assert_eq!(stats_before.kit_module_count, 2);
+        assert!(stats_before.kit_module_bytes >= 1024);
+        assert_eq!(stats_before.kit_tile_count, 1);
+        assert_eq!(stats_before.kit_instance_count, 1);
+        assert_eq!(stats_before.kit_tile_instance_bytes, ENDURE_KIT_TILE_INSTANCE_STRIDE);
+        assert_eq!(
+            stats_before.total_bytes,
+            stats_before.building_and_water_bytes
+                + stats_before.kit_palette_bytes
+                + stats_before.kit_module_bytes
+                + stats_before.kit_tile_instance_bytes
+                + stats_before.props_and_other_bytes
+        );
+
+        // 4. Enforce a tight kit module budget (room for ~2 modules) and register a 3rd module.
+        //    `mod-old-unused` must be evicted by LRU, while `mod-active` (referenced) and
+        //    `mod-newest` (just inserted) stay, and building/water tiles are completely untouched!
+        engine.set_kit_mesh_budget_bytes(1100);
+        engine.register_kit_module("mod-newest".to_owned(), "pack-1".to_owned(), &mod_verts, &mod_idx, &[]);
+
+        assert!(!engine.has_kit_module("mod-old-unused"), "oldest unreferenced kit module must evict");
+        assert!(engine.has_kit_module("mod-active"), "referenced kit module must never evict");
+        assert!(engine.has_kit_module("mod-newest"), "newly registered kit module must stay");
+
+        // Even with an impossibly tiny budget (1 byte), referenced `mod-active` and building/water tiles survive.
+        engine.set_kit_mesh_budget_bytes(1);
+        assert!(engine.has_kit_module("mod-active"), "referenced kit module survives over-budget");
+        assert!(!engine.has_kit_module("mod-newest"), "unreferenced kit module evicts");
+        assert_eq!(
+            engine.endure_gpu_stats().building_and_water_bytes,
+            bw_baseline,
+            "kit LRU eviction must never touch building_tiles or water_tiles"
+        );
+        assert!(engine.remove_procedural_building_tile("b-tile-0"));
+        assert!(engine.remove_ground_water_tile("w-tile-0"));
     }
 }

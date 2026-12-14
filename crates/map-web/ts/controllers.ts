@@ -10,9 +10,12 @@ import {
   type EndureClusterItem,
   type EndureDrapedRoute,
   type EndureEnvironmentConfig,
+  type EndureGpuStats,
   type EndureGroundWaterTileInput,
   type EndureInstanceInput,
   type EndureInstancedAssetMesh,
+  type EndureKitModuleMeshInput,
+  type EndureKitTileInstancesInput,
   type EndureMvtRouteHit,
   type EndureMvtRouteOverlayConfig,
   type EndureOverlayVolume,
@@ -978,6 +981,7 @@ export class ImmersiveMapEndureController {
   private readonly buildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
   private readonly waterBodyTypesByTile = new Map<string, readonly string[]>();
   private readonly instancedBatchMeta = new Map<string, StoredBatchMeta>();
+  private readonly pendingKitPalettes = new Map<string, EndureTextureSource>();
   private pendingBuildingTextures: {
     readonly palette: EndureTextureSource;
     readonly facadeAtlas: EndureTextureSource;
@@ -1007,6 +1011,13 @@ export class ImmersiveMapEndureController {
       const pending = this.pendingBuildingTextures;
       this.pendingBuildingTextures = null;
       this.setProceduralBuildingTextures(pending.palette, pending.facadeAtlas);
+    }
+    if (engine && this.pendingKitPalettes.size > 0) {
+      const queued = Array.from(this.pendingKitPalettes.entries());
+      this.pendingKitPalettes.clear();
+      for (const [paletteId, source] of queued) {
+        this.setKitPalette(paletteId, source);
+      }
     }
   }
 
@@ -1197,6 +1208,113 @@ export class ImmersiveMapEndureController {
     this.instancedBatchMeta.delete(batchKey);
     this.engine?.remove_instanced_batch(batchKey);
     this.requestFrameFn?.();
+  }
+
+  setKitPalette(paletteId: string, source: EndureTextureSource): boolean {
+    if (!this.engine) {
+      this.pendingKitPalettes.set(paletteId, source);
+      return false;
+    }
+    this.pendingKitPalettes.delete(paletteId);
+    try {
+      if ('png' in source) {
+        this.engine.set_kit_palette_png(paletteId, source.png);
+        this.requestFrameFn?.();
+        return true;
+      }
+      const extracted = textureSourceToRgba(source);
+      if (!extracted) return false;
+      this.engine.set_kit_palette_rgba(
+        paletteId,
+        extracted.rgba,
+        extracted.width,
+        extracted.height,
+      );
+      this.requestFrameFn?.();
+      return true;
+    } catch (err) {
+      console.warn('[map-web] setKitPalette failed:', err);
+      return false;
+    }
+  }
+
+  registerKitModule(
+    moduleKey: string,
+    paletteId: string,
+    mesh: EndureKitModuleMeshInput,
+  ): boolean {
+    if (!this.engine) return false;
+    this.engine.register_kit_module(
+      moduleKey,
+      paletteId,
+      mesh.vertices,
+      mesh.stdIndices,
+      mesh.nightIndices ?? new Uint32Array(0),
+    );
+    this.requestFrameFn?.();
+    return true;
+  }
+
+  hasKitModule(moduleKey: string): boolean {
+    return this.engine?.has_kit_module(moduleKey) ?? false;
+  }
+
+  upsertKitTileInstances(tile: EndureKitTileInstancesInput): void {
+    this.engine?.upsert_kit_tile_instances(
+      tile.tileKey,
+      tile.tileLat,
+      tile.tileLng,
+      tile.instances,
+      JSON.stringify(tile.ranges),
+    );
+    this.requestFrameFn?.();
+  }
+
+  removeKitTileInstances(tileKey: string): void {
+    this.engine?.remove_kit_tile_instances(tileKey);
+    this.requestFrameFn?.();
+  }
+
+  clearKitTileInstances(): void {
+    this.engine?.clear_kit_tile_instances();
+    this.requestFrameFn?.();
+  }
+
+  getGpuStats(): EndureGpuStats {
+    const empty: EndureGpuStats = {
+      buildingAndWaterBytes: 0,
+      kitPaletteBytes: 0,
+      kitPaletteCount: 0,
+      kitModuleBytes: 0,
+      kitModuleCount: 0,
+      kitTileInstanceBytes: 0,
+      kitTileCount: 0,
+      kitInstanceCount: 0,
+      propsAndOtherBytes: 0,
+      totalBytes: 0,
+    };
+    if (!this.engine) return empty;
+    try {
+      const parsed = JSON.parse(this.engine.get_endure_gpu_stats_json()) as Partial<EndureGpuStats>;
+      return {
+        buildingAndWaterBytes: parsed.buildingAndWaterBytes ?? 0,
+        kitPaletteBytes: parsed.kitPaletteBytes ?? 0,
+        kitPaletteCount: parsed.kitPaletteCount ?? 0,
+        kitModuleBytes: parsed.kitModuleBytes ?? 0,
+        kitModuleCount: parsed.kitModuleCount ?? 0,
+        kitTileInstanceBytes: parsed.kitTileInstanceBytes ?? 0,
+        kitTileCount: parsed.kitTileCount ?? 0,
+        kitInstanceCount: parsed.kitInstanceCount ?? 0,
+        propsAndOtherBytes: parsed.propsAndOtherBytes ?? 0,
+        totalBytes: parsed.totalBytes ?? 0,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  getBuildingAndWaterGpuBytes(): number {
+    return this.getGpuStats().buildingAndWaterBytes;
   }
 
   setWeather(weather: EndureWeatherConfig): void {
@@ -1403,6 +1521,7 @@ export class ImmersiveMapEndureController {
     this.buildingSpansByTile.clear();
     this.waterBodyTypesByTile.clear();
     this.instancedBatchMeta.clear();
+    this.pendingKitPalettes.clear();
     this.pendingBuildingTextures = null;
     this.engine = null;
     this.requestFrameFn = null;

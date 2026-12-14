@@ -9,11 +9,11 @@ use map_render::endure::string_id_to_u64;
 use map_render::{
     DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
     ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, EndureCircle2D,
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureLightningBolt,
-    EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind,
-    EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D,
-    EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind, EndureWeatherConfig,
-    TerrainEncoding,
+    EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureInstanceInput,
+    EndureLightningBolt, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume,
+    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind,
+    EndureWeatherConfig, KitTileRange, TerrainEncoding,
 };
 use map_style_file::{EndureStylePreset, endure_style_bytes as core_endure_style_bytes};
 use serde::{Deserialize, Serialize};
@@ -1049,6 +1049,62 @@ pub fn decode_png_rgba_exact(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String
     Ok((rgba, info.width, info.height))
 }
 
+// ---- Tree-Pattern Pack-Building Kit Tiles JSON ----
+
+#[derive(Deserialize)]
+struct KitTileRangeWire {
+    #[serde(alias = "moduleKey")]
+    module_key: String,
+    #[serde(alias = "firstInstance")]
+    first_instance: u32,
+    #[serde(alias = "instanceCount")]
+    instance_count: u32,
+}
+
+pub fn parse_kit_tile_ranges_json(json: &str) -> Result<Vec<KitTileRange>, String> {
+    let items: Vec<KitTileRangeWire> =
+        serde_json::from_str(json).map_err(|e| format!("invalid kit tile ranges JSON: {e}"))?;
+    Ok(items
+        .into_iter()
+        .map(|item| KitTileRange {
+            module_key: item.module_key,
+            first_instance: item.first_instance,
+            instance_count: item.instance_count,
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndureGpuStatsWire {
+    building_and_water_bytes: u64,
+    kit_palette_bytes: u64,
+    kit_palette_count: u32,
+    kit_module_bytes: u64,
+    kit_module_count: u32,
+    kit_tile_instance_bytes: u64,
+    kit_tile_count: u32,
+    kit_instance_count: u32,
+    props_and_other_bytes: u64,
+    total_bytes: u64,
+}
+
+pub fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
+    let wire = EndureGpuStatsWire {
+        building_and_water_bytes: stats.building_and_water_bytes,
+        kit_palette_bytes: stats.kit_palette_bytes,
+        kit_palette_count: stats.kit_palette_count,
+        kit_module_bytes: stats.kit_module_bytes,
+        kit_module_count: stats.kit_module_count,
+        kit_tile_instance_bytes: stats.kit_tile_instance_bytes,
+        kit_tile_count: stats.kit_tile_count,
+        kit_instance_count: stats.kit_instance_count,
+        props_and_other_bytes: stats.props_and_other_bytes,
+        total_bytes: stats.total_bytes,
+    };
+    serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,5 +1339,48 @@ mod tests {
         let (idx_dec, iw, ih) = decode_png_rgba_exact(&idx_png).unwrap();
         assert_eq!((iw, ih), (2, 1));
         assert_eq!(idx_dec, vec![201, 155, 111, 0, 33, 66, 99, 255]);
+    }
+
+    #[test]
+    fn kit_tile_ranges_and_gpu_stats_wire_roundtrip() {
+        let ranges = parse_kit_tile_ranges_json(
+            r#"[
+                {"moduleKey": "alpine:chalet", "firstInstance": 0, "instanceCount": 4},
+                {"module_key": "alpine:shed", "first_instance": 4, "instance_count": 2}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].module_key, "alpine:chalet");
+        assert_eq!(ranges[0].first_instance, 0);
+        assert_eq!(ranges[0].instance_count, 4);
+        assert_eq!(ranges[1].module_key, "alpine:shed");
+        assert_eq!(ranges[1].first_instance, 4);
+        assert_eq!(ranges[1].instance_count, 2);
+
+        let stats = EndureGpuStats {
+            building_and_water_bytes: 1000,
+            kit_palette_bytes: 256,
+            kit_palette_count: 1,
+            kit_module_bytes: 2048,
+            kit_module_count: 3,
+            kit_tile_instance_bytes: 384,
+            kit_tile_count: 2,
+            kit_instance_count: 6,
+            props_and_other_bytes: 512,
+            total_bytes: 4200,
+        };
+        let json = serialize_endure_gpu_stats(&stats);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["buildingAndWaterBytes"], 1000);
+        assert_eq!(parsed["kitPaletteBytes"], 256);
+        assert_eq!(parsed["kitPaletteCount"], 1);
+        assert_eq!(parsed["kitModuleBytes"], 2048);
+        assert_eq!(parsed["kitModuleCount"], 3);
+        assert_eq!(parsed["kitTileInstanceBytes"], 384);
+        assert_eq!(parsed["kitTileCount"], 2);
+        assert_eq!(parsed["kitInstanceCount"], 6);
+        assert_eq!(parsed["propsAndOtherBytes"], 512);
+        assert_eq!(parsed["totalBytes"], 4200);
     }
 }

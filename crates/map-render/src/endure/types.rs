@@ -16,6 +16,18 @@ pub const ENDURE_BUILDING_VERTEX_STRIDE: u64 = (ENDURE_BUILDING_VERTEX_FLOATS * 
 pub const ENDURE_KIT_VERTEX_FLOATS: usize = 9;
 /// Byte stride per kit/prop vertex.
 pub const ENDURE_KIT_VERTEX_STRIDE: u64 = (ENDURE_KIT_VERTEX_FLOATS * 4) as u64;
+/// Float count per tree-pattern pack-building kit module vertex (`pos3 + normal3 + uv2`).
+pub const ENDURE_KIT_TILE_VERTEX_FLOATS: usize = 8;
+/// Byte stride per tree-pattern pack-building kit module vertex (32 bytes).
+pub const ENDURE_KIT_TILE_VERTEX_STRIDE: u64 = (ENDURE_KIT_TILE_VERTEX_FLOATS * 4) as u64;
+/// Float count per tree-pattern pack-building kit tile instance (`row0_4 + row1_4 + row2_4 + meta_4`).
+pub const ENDURE_KIT_TILE_INSTANCE_FLOATS: usize = 16;
+/// Byte stride per tree-pattern pack-building kit tile instance (64 bytes).
+pub const ENDURE_KIT_TILE_INSTANCE_STRIDE: u64 = (ENDURE_KIT_TILE_INSTANCE_FLOATS * 4) as u64;
+/// Dynamic-offset alignment for `EndureKitTile` uniform slots (256 bytes, matching `trees.rs`).
+pub const ENDURE_KIT_TILE_SLOT_BYTES: u64 = 256;
+/// Default LRU GPU memory cap for cached pack-building kit module meshes (48 MiB).
+pub const DEFAULT_KIT_MESH_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
 /// Float count per ground water vertex (`pos3 + normal3 + color3 + material_id1`).
 pub const ENDURE_WATER_VERTEX_FLOATS: usize = 10;
 /// Byte stride per ground water vertex.
@@ -332,4 +344,27 @@ pub struct EndurePickResult {
     pub lat: f64,
     pub elev_m: f32,
     pub distance_m: f32,
+}
+
+/// One contiguous module slice inside a per-tile pack-building kit instance buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitTileRange {
+    pub module_key: String,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+/// Separate-category resident GPU memory stats for `EndureWorldSubsystem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EndureGpuStats {
+    pub building_and_water_bytes: u64,
+    pub kit_palette_bytes: u64,
+    pub kit_palette_count: u32,
+    pub kit_module_bytes: u64,
+    pub kit_module_count: u32,
+    pub kit_tile_instance_bytes: u64,
+    pub kit_tile_count: u32,
+    pub kit_instance_count: u32,
+    pub props_and_other_bytes: u64,
+    pub total_bytes: u64,
 }

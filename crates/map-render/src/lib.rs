@@ -50,17 +50,19 @@ pub use map_frame::cluster::{
 };
 pub use map_style_file::{EndureStylePreset, endure_style_bytes};
 pub use endure::{
-    DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
-    ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
-    ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES,
+    DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_BUILDING_VERTEX_FLOATS,
+    ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_HIGHLIGHTED,
+    ENDURE_FLAG_LANDMARK, ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED,
+    ENDURE_INSTANCE_BYTES, ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE,
+    ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
     ENDURE_WATER_VERTEX_STRIDE, Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute,
-    EndureEnvironmentConfig, EndureInstanceInput, EndureLightningBolt, EndureMvtRouteHit,
-    EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
-    EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies,
-    EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit, EndureVector2DKind,
-    EndureWeatherConfig, EndureWorldSubsystem, MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity,
-    route_activity_color,
+    EndureEnvironmentConfig, EndureGpuStats, EndureInstanceInput, EndureLightningBolt,
+    EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind,
+    EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D,
+    EndurePrecipSpecies, EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit,
+    EndureVector2DKind, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange,
+    MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity, route_activity_color,
 };
 pub use shadows::{FrameShadow, SHADOW_MAP_SIZE, ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

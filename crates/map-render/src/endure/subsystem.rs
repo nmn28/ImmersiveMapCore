@@ -10,7 +10,7 @@
 //! - Terrain-draped 3D routes & extruded hazard/AQI volumes (`endure-overlays.wgsl`)
 //! - Exact screen-ray picking across props, buildings, water, and terrain heightfield
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use map_camera::SurfaceMode;
 use map_geo::FlatRenderState;
@@ -30,11 +30,14 @@ use super::geometry::{
     unproject_screen_ray,
 };
 use super::types::{
-    ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE, ENDURE_ENVIRONMENT_UNIFORM_BYTES,
-    ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED, ENDURE_INSTANCE_BYTES, ENDURE_KIT_VERTEX_FLOATS,
-    ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE,
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureInstanceInput, EndureOverlayVolume,
-    EndurePickKind, EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig,
+    DEFAULT_KIT_MESH_BUDGET_BYTES, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
+    ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED,
+    ENDURE_INSTANCE_BYTES, ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE,
+    ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
+    ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
+    ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
+    EndureInstanceInput, EndureOverlayVolume, EndurePickKind, EndurePickResult,
+    EndurePrecipSpecies, EndureWeatherConfig, KitTileRange,
 };
 
 const BUILDING_CAMERA_BYTES: u64 = 144;
@@ -379,6 +382,76 @@ struct InstancedBatch {
     byte_size: u64,
 }
 
+struct SharedKitPalette {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    byte_size: u64,
+}
+
+struct KitModuleMesh {
+    palette_id: String,
+    buffer: wgpu::Buffer,
+    index_buffer: Option<wgpu::Buffer>,
+    vertex_bytes_len: u64,
+    index_offset: u64,
+    std_index_start: u32,
+    std_index_count: u32,
+    night_index_start: u32,
+    night_index_count: u32,
+    byte_size: u64,
+    last_used_frame: u64,
+}
+
+impl KitModuleMesh {
+    fn vertex_slice(&self) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(0..self.vertex_bytes_len)
+    }
+
+    fn index_slice(&self) -> wgpu::BufferSlice<'_> {
+        let total_index_bytes = u64::from(self.std_index_count + self.night_index_count) * 4;
+        if let Some(ib) = &self.index_buffer {
+            ib.slice(0..total_index_bytes)
+        } else {
+            self.buffer.slice(self.index_offset..self.index_offset + total_index_bytes)
+        }
+    }
+}
+
+struct KitTileInstances {
+    tile_lat: f64,
+    tile_lng: f64,
+    instance_buffer: wgpu::Buffer,
+    instance_count: u32,
+    ranges: Vec<KitTileRange>,
+    byte_size: u64,
+}
+
+fn create_kit_tile_uniforms(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    slots: u64,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("endure kit tile uniforms"),
+        size: slots.max(1) * ENDURE_KIT_TILE_SLOT_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("endure kit tile uniforms"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(TILE_UNIFORM_BYTES),
+            }),
+        }],
+    });
+    (buffer, group)
+}
+
 struct DynamicMeshBuffer {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -442,6 +515,21 @@ pub struct EndureWorldSubsystem {
     instanced_meshes: HashMap<String, RegisteredInstancedMesh>,
     instanced_batches: BTreeMap<String, InstancedBatch>,
     instance_scratch: Vec<u8>,
+
+    // Tree-pattern pack-building kit tiles (`endure-kit-tiles.wgsl`)
+    kit_tile_uniform_layout: wgpu::BindGroupLayout,
+    kit_tile_uniforms_buf: wgpu::Buffer,
+    kit_tile_uniforms_group: wgpu::BindGroup,
+    kit_tile_slots_scratch: Vec<u8>,
+    kit_tile_uniform_slot_count: usize,
+    kit_tile_pipeline: wgpu::RenderPipeline,
+    kit_tile_night_pipeline: wgpu::RenderPipeline,
+    kit_tile_shadow_pipeline: wgpu::RenderPipeline,
+    kit_palettes: HashMap<String, SharedKitPalette>,
+    kit_modules: HashMap<String, KitModuleMesh>,
+    kit_mesh_budget_bytes: u64,
+    kit_module_clock: u64,
+    kit_tiles: BTreeMap<String, KitTileInstances>,
 
     // Ground water tiles
     water_tile_layout: wgpu::BindGroupLayout,
@@ -853,6 +941,153 @@ impl EndureWorldSubsystem {
             cache: None,
         });
 
+        // ---- 2b. Tree-Pattern Pack-Building Kit Tiles (`endure-kit-tiles.wgsl`) ----
+        let kit_tile_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure kit tile uniform"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: S::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(TILE_UNIFORM_BYTES),
+                },
+                count: None,
+            }],
+        });
+        let (kit_tile_uniforms_buf, kit_tile_uniforms_group) =
+            create_kit_tile_uniforms(device, &kit_tile_uniform_layout, 16);
+
+        let kit_tile_src = map_shaders::module("endure/endure-kit-tiles.wgsl")
+            .expect("map-shaders has endure/endure-kit-tiles.wgsl");
+        let kit_tile_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure kit tiles"),
+            source: wgpu::ShaderSource::Wgsl(kit_tile_src.into()),
+        });
+        let kit_tile_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure kit tiles"),
+            bind_group_layouts: &[
+                Some(&kit_camera_layout),
+                Some(&kit_tile_uniform_layout),
+                Some(&kit_texture_layout),
+            ],
+            immediate_size: 0,
+        });
+        let kit_tile_shadow_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure kit tiles shadow"),
+            bind_group_layouts: &[Some(&kit_camera_layout), Some(&kit_tile_uniform_layout)],
+            immediate_size: 0,
+        });
+        let kit_tile_vertex_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+        ];
+        let kit_tile_instance_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 3 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 4 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 5 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 6 },
+        ];
+        let make_kit_tile_pipeline = |label: &str, force_night: bool| {
+            let constants: &[(&str, f64)] = if force_night { &[("kForceNightLit", 1.0)] } else { &[] };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&kit_tile_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: &kit_tile_mod,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: ENDURE_KIT_TILE_VERTEX_STRIDE,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &kit_tile_vertex_attrs,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: ENDURE_KIT_TILE_INSTANCE_STRIDE,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &kit_tile_instance_attrs,
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: formats.world_depth_stencil,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState {
+                        front: surface_stencil,
+                        back: surface_stencil,
+                        read_mask: stencil::PRIORITY_MASK,
+                        write_mask: stencil::SURFACE_MASK_BIT,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &kit_tile_mod,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: formats.color,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let kit_tile_pipeline = make_kit_tile_pipeline("endure kit tiles std", false);
+        let kit_tile_night_pipeline = make_kit_tile_pipeline("endure kit tiles night", true);
+        let kit_tile_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure kit tiles shadow"),
+            layout: Some(&kit_tile_shadow_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &kit_tile_mod,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: ENDURE_KIT_TILE_VERTEX_STRIDE,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &kit_tile_vertex_attrs[..1],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: ENDURE_KIT_TILE_INSTANCE_STRIDE,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &kit_tile_instance_attrs[..3],
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
         // ---- 3. Ground Water ----
         let water_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("endure water camera"),
@@ -1238,6 +1473,19 @@ impl EndureWorldSubsystem {
             instanced_meshes: HashMap::new(),
             instanced_batches: BTreeMap::new(),
             instance_scratch: Vec::new(),
+            kit_tile_uniform_layout,
+            kit_tile_uniforms_buf,
+            kit_tile_uniforms_group,
+            kit_tile_slots_scratch: Vec::new(),
+            kit_tile_uniform_slot_count: 0,
+            kit_tile_pipeline,
+            kit_tile_night_pipeline,
+            kit_tile_shadow_pipeline,
+            kit_palettes: HashMap::new(),
+            kit_modules: HashMap::new(),
+            kit_mesh_budget_bytes: DEFAULT_KIT_MESH_BUDGET_BYTES,
+            kit_module_clock: 0,
+            kit_tiles: BTreeMap::new(),
             water_tile_layout,
             water_camera_buffer,
             water_camera_group,
@@ -1605,6 +1853,227 @@ impl EndureWorldSubsystem {
         self.instanced_batches.remove(batch_key).is_some()
     }
 
+    // ---- Tree-Pattern Pack-Building Kit Tiles ----
+
+    /// Uploads or replaces a shared sRGB pack palette texture (`Nearest` + `ClampToEdge`)
+    /// referenced by pack-building kit modules via `palette_id`.
+    pub fn set_kit_palette_rgba(&mut self, palette_id: String, rgba: &[u8], width: u32, height: u32) {
+        let (tex, view, byte_size) = create_srgb_texture_no_mips(
+            &self.device,
+            &self.queue,
+            "endure kit palette",
+            rgba,
+            width,
+            height,
+        );
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure kit palette"),
+            layout: &self.kit_texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.palette_sampler) },
+            ],
+        });
+        self.kit_palettes.insert(
+            palette_id,
+            SharedKitPalette {
+                _texture: tex,
+                bind_group,
+                byte_size,
+            },
+        );
+    }
+
+    /// Configures the LRU GPU memory cap for cached pack-building kit module meshes.
+    pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u64) {
+        self.kit_mesh_budget_bytes = budget_bytes;
+        self.evict_kit_modules_if_over_budget(None);
+    }
+
+    /// Registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
+    /// with contiguous `std_indices` + `night_indices` in a single GPU buffer on native/WebGPU
+    /// (or separate vertex/index buffers on WebGL2, matching `TreeModelMesh::new`).
+    pub fn register_kit_module(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertices: &[f32],
+        std_indices: &[u32],
+        night_indices: &[u32],
+    ) {
+        if vertices.len() < ENDURE_KIT_TILE_VERTEX_FLOATS
+            || (std_indices.is_empty() && night_indices.is_empty())
+        {
+            self.kit_modules.remove(&module_key);
+            return;
+        }
+        let v_bytes = f32_slice_as_bytes(vertices);
+        let vertex_bytes_len = v_bytes.len() as u64;
+        let mut i_bytes = Vec::with_capacity((std_indices.len() + night_indices.len()) * 4);
+        for &idx in std_indices {
+            i_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        for &idx in night_indices {
+            i_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let std_index_start = 0u32;
+        let std_index_count = std_indices.len() as u32;
+        let night_index_start = std_index_count;
+        let night_index_count = night_indices.len() as u32;
+
+        let (buffer, index_buffer, index_offset, byte_size) = if self.is_webgl2 {
+            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure kit module vertices"),
+                contents: &v_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure kit module indices"),
+                contents: &i_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let bytes = vertex_bytes_len + i_bytes.len() as u64;
+            (vb, Some(ib), 0u64, bytes)
+        } else {
+            let index_offset = vertex_bytes_len.div_ceil(16) * 16;
+            let mut combined = Vec::with_capacity(index_offset as usize + i_bytes.len());
+            combined.extend_from_slice(&v_bytes);
+            combined.resize(index_offset as usize, 0);
+            combined.extend_from_slice(&i_bytes);
+            let bytes = combined.len() as u64;
+            let shared = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure kit module"),
+                contents: &combined,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            });
+            (shared, None, index_offset, bytes)
+        };
+
+        self.kit_module_clock += 1;
+        let last_used_frame = self.kit_module_clock;
+        self.kit_modules.insert(
+            module_key.clone(),
+            KitModuleMesh {
+                palette_id,
+                buffer,
+                index_buffer,
+                vertex_bytes_len,
+                index_offset,
+                std_index_start,
+                std_index_count,
+                night_index_start,
+                night_index_count,
+                byte_size,
+                last_used_frame,
+            },
+        );
+        self.evict_kit_modules_if_over_budget(Some(&module_key));
+    }
+
+    /// Returns `true` if `module_key` is currently cached on the GPU.
+    pub fn has_kit_module(&self, module_key: &str) -> bool {
+        self.kit_modules.contains_key(module_key)
+    }
+
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+    /// grouped by `module_key` matching `ranges`.
+    pub fn upsert_kit_tile_instances(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+    ) {
+        let total_instances = (instances.len() / ENDURE_KIT_TILE_INSTANCE_FLOATS) as u32;
+        let valid_ranges: Vec<KitTileRange> = ranges
+            .into_iter()
+            .filter(|r| {
+                r.instance_count > 0
+                    && r.first_instance
+                        .checked_add(r.instance_count)
+                        .is_some_and(|end| end <= total_instances)
+            })
+            .collect();
+        if total_instances == 0 || valid_ranges.is_empty() {
+            self.kit_tiles.remove(&tile_key);
+            self.evict_kit_modules_if_over_budget(None);
+            return;
+        }
+        let trimmed = &instances[..(total_instances as usize * ENDURE_KIT_TILE_INSTANCE_FLOATS)];
+        let bytes = f32_slice_as_bytes(trimmed);
+        let byte_size = bytes.len() as u64;
+        let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit tile instances"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.kit_module_clock += 1;
+        for range in &valid_ranges {
+            if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
+                module.last_used_frame = self.kit_module_clock;
+            }
+        }
+        self.kit_tiles.insert(
+            tile_key,
+            KitTileInstances {
+                tile_lat,
+                tile_lng,
+                instance_buffer,
+                instance_count: total_instances,
+                ranges: valid_ranges,
+                byte_size,
+            },
+        );
+    }
+
+    /// Removes one tile's pack-building kit instance buffer and evicts newly-unreferenced
+    /// kit modules if over `kit_mesh_budget_bytes`.
+    pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
+        let removed = self.kit_tiles.remove(tile_key).is_some();
+        if removed {
+            self.evict_kit_modules_if_over_budget(None);
+        }
+        removed
+    }
+
+    /// Clears all per-tile pack-building kit instance buffers.
+    pub fn clear_kit_tile_instances(&mut self) {
+        self.kit_tiles.clear();
+        self.kit_tile_uniform_slot_count = 0;
+        self.evict_kit_modules_if_over_budget(None);
+    }
+
+    fn evict_kit_modules_if_over_budget(&mut self, protect_key: Option<&str>) {
+        if self.kit_mesh_budget_bytes == 0 {
+            return;
+        }
+        let mut total: u64 = self.kit_modules.values().map(|m| m.byte_size).sum();
+        if total <= self.kit_mesh_budget_bytes {
+            return;
+        }
+        let referenced: HashSet<String> = self
+            .kit_tiles
+            .values()
+            .flat_map(|t| t.ranges.iter().map(|r| r.module_key.clone()))
+            .collect();
+        while total > self.kit_mesh_budget_bytes {
+            let oldest = self
+                .kit_modules
+                .iter()
+                .filter(|(k, _)| {
+                    !referenced.contains(k.as_str())
+                        && protect_key.is_none_or(|p| p != k.as_str())
+                })
+                .min_by_key(|(_, m)| m.last_used_frame)
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = oldest else { break };
+            if let Some(removed) = self.kit_modules.remove(&evict_key) {
+                total = total.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+
     /// Updates volumetric precipitation, clouds, and lightning bolt state.
     pub fn set_weather_state(&mut self, weather: EndureWeatherConfig) {
         self.env.cloud_cover = weather.cloud_cover;
@@ -1723,15 +2192,51 @@ impl EndureWorldSubsystem {
         }
     }
 
-    /// Total resident GPU buffer & texture memory owned by the Endure world subsystem (bytes).
-    pub fn gpu_bytes(&self) -> u64 {
+    /// Separate-category resident GPU buffer & texture stats owned by `EndureWorldSubsystem`.
+    pub fn gpu_stats(&self) -> EndureGpuStats {
         let buildings: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
         let water: u64 = self.water_tiles.values().map(|t| t.byte_size).sum();
+        let building_and_water_bytes = self.building_textures_bytes + buildings + water;
+
+        let kit_palette_bytes: u64 = self.kit_palettes.values().map(|p| p.byte_size).sum();
+        let kit_palette_count = self.kit_palettes.len() as u32;
+
+        let kit_module_bytes: u64 = self.kit_modules.values().map(|m| m.byte_size).sum();
+        let kit_module_count = self.kit_modules.len() as u32;
+
+        let kit_tile_instance_bytes: u64 = self.kit_tiles.values().map(|t| t.byte_size).sum();
+        let kit_tile_count = self.kit_tiles.len() as u32;
+        let kit_instance_count: u32 = self.kit_tiles.values().map(|t| t.instance_count).sum();
+
         let meshes: u64 = self.instanced_meshes.values().map(|m| m.byte_size).sum();
         let batches: u64 = self.instanced_batches.values().map(|b| b.byte_size).sum();
         let routes = self.route_mesh.as_ref().map_or(0, |m| m.byte_size);
         let volumes = self.volume_mesh.as_ref().map_or(0, |m| m.byte_size);
-        self.building_textures_bytes + buildings + water + meshes + batches + routes + volumes
+        let props_and_other_bytes = meshes + batches + routes + volumes;
+
+        let total_bytes = building_and_water_bytes
+            + kit_palette_bytes
+            + kit_module_bytes
+            + kit_tile_instance_bytes
+            + props_and_other_bytes;
+
+        EndureGpuStats {
+            building_and_water_bytes,
+            kit_palette_bytes,
+            kit_palette_count,
+            kit_module_bytes,
+            kit_module_count,
+            kit_tile_instance_bytes,
+            kit_tile_count,
+            kit_instance_count,
+            props_and_other_bytes,
+            total_bytes,
+        }
+    }
+
+    /// Total resident GPU buffer & texture memory owned by the Endure world subsystem (bytes).
+    pub fn gpu_bytes(&self) -> u64 {
+        self.gpu_stats().total_bytes
     }
 
     /// Screen-ray pick across registered instanced props -> procedural buildings -> ground water -> terrain.
@@ -2099,6 +2604,43 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
         }
 
+        // 4b. Update dynamic-offset per-tile uniforms for tree-pattern pack-building kit tiles.
+        if self.kit_tiles.is_empty() {
+            self.kit_tile_uniform_slot_count = 0;
+        } else {
+            self.kit_module_clock += 1;
+            self.kit_tile_slots_scratch.clear();
+            let slots = self.kit_tiles.len() as u64;
+            self.kit_tile_slots_scratch
+                .reserve((slots * ENDURE_KIT_TILE_SLOT_BYTES) as usize);
+            for (slot_idx, tile) in self.kit_tiles.values().enumerate() {
+                for range in &tile.ranges {
+                    if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
+                        module.last_used_frame = self.kit_module_clock;
+                    }
+                }
+                let (model, origin, tile_u) =
+                    tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+                for &v in &model {
+                    self.kit_tile_slots_scratch.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                for v in [origin[0] as f32, origin[1] as f32, origin[2] as f32, tile_u as f32] {
+                    self.kit_tile_slots_scratch.extend_from_slice(&v.to_le_bytes());
+                }
+                self.kit_tile_slots_scratch
+                    .resize((slot_idx + 1) * ENDURE_KIT_TILE_SLOT_BYTES as usize, 0);
+            }
+            if slots * ENDURE_KIT_TILE_SLOT_BYTES > self.kit_tile_uniforms_buf.size() {
+                (self.kit_tile_uniforms_buf, self.kit_tile_uniforms_group) = create_kit_tile_uniforms(
+                    &self.device,
+                    &self.kit_tile_uniform_layout,
+                    slots.next_power_of_two(),
+                );
+            }
+            queue.write_buffer(&self.kit_tile_uniforms_buf, 0, &self.kit_tile_slots_scratch);
+            self.kit_tile_uniform_slot_count = slots as usize;
+        }
+
         // 5. Update ground water tiles.
         if !self.water_tiles.is_empty() {
             let mut wcam = [0u8; WATER_CAMERA_BYTES as usize];
@@ -2196,7 +2738,8 @@ impl RenderSubsystem for EndureWorldSubsystem {
         if !self.has_flat_frame {
             return;
         }
-        let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
+        let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0)
+            || !self.kit_tiles.is_empty();
         if has_kits {
             availability.scene_models_enabled = true;
         }
@@ -2254,6 +2797,43 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
                     }
                 }
+                if !self.kit_tiles.is_empty() && self.kit_tile_uniform_slot_count > 0 {
+                    pass.set_pipeline(&self.kit_tile_shadow_pipeline);
+                    pass.set_bind_group(
+                        0,
+                        if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
+                        &[],
+                    );
+                    for (slot_idx, tile) in self
+                        .kit_tiles
+                        .values()
+                        .enumerate()
+                        .take(self.kit_tile_uniform_slot_count)
+                    {
+                        pass.set_bind_group(
+                            1,
+                            &self.kit_tile_uniforms_group,
+                            &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                        );
+                        for range in &tile.ranges {
+                            if range.instance_count == 0 {
+                                continue;
+                            }
+                            let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                            let total_indices = module.std_index_count + module.night_index_count;
+                            if total_indices == 0 {
+                                continue;
+                            }
+                            let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                            let to = u64::from(range.first_instance + range.instance_count)
+                                * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                            pass.set_vertex_buffer(0, module.vertex_slice());
+                            pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
+                            pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..total_indices, 0, 0..range.instance_count);
+                        }
+                    }
+                }
             }
             RenderLayer::BuildingExtrusion => {
                 if self.building_tiles.is_empty() {
@@ -2290,23 +2870,127 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 }
             }
             RenderLayer::SceneModels => {
-                let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
-                if !has_kits {
-                    return;
-                }
-                pass.set_pipeline(&self.kit_pipeline);
-                pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
-                pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-                for batch in self.instanced_batches.values() {
-                    if batch.active_count == 0 {
-                        continue;
+                let has_prop_batches = self.instanced_batches.values().any(|b| b.active_count > 0);
+                if has_prop_batches {
+                    pass.set_pipeline(&self.kit_pipeline);
+                    pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
+                    pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+                    for batch in self.instanced_batches.values() {
+                        if batch.active_count == 0 {
+                            continue;
+                        }
+                        let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
+                        pass.set_bind_group(1, &batch.instance_group, &[]);
+                        pass.set_bind_group(2, &mesh.texture_group, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
                     }
-                    let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
-                    pass.set_bind_group(1, &batch.instance_group, &[]);
-                    pass.set_bind_group(2, &mesh.texture_group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
+                }
+                if !self.kit_tiles.is_empty() && self.kit_tile_uniform_slot_count > 0 {
+                    pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+                    let mut bound_std = false;
+                    let mut any_night = false;
+                    for (slot_idx, tile) in self
+                        .kit_tiles
+                        .values()
+                        .enumerate()
+                        .take(self.kit_tile_uniform_slot_count)
+                    {
+                        let mut tile_bound = false;
+                        for range in &tile.ranges {
+                            if range.instance_count == 0 {
+                                continue;
+                            }
+                            let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                            if module.night_index_count > 0 {
+                                any_night = true;
+                            }
+                            if module.std_index_count == 0 {
+                                continue;
+                            }
+                            if !bound_std {
+                                pass.set_pipeline(&self.kit_tile_pipeline);
+                                pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
+                                bound_std = true;
+                            }
+                            if !tile_bound {
+                                pass.set_bind_group(
+                                    1,
+                                    &self.kit_tile_uniforms_group,
+                                    &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                                );
+                                tile_bound = true;
+                            }
+                            let pal_group = self
+                                .kit_palettes
+                                .get(&module.palette_id)
+                                .or_else(|| self.kit_palettes.get("default"))
+                                .map(|p| &p.bind_group)
+                                .unwrap_or(&self.white_texture_group);
+                            pass.set_bind_group(2, pal_group, &[]);
+                            pass.set_vertex_buffer(0, module.vertex_slice());
+                            let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                            let to = u64::from(range.first_instance + range.instance_count)
+                                * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                            pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
+                            pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(
+                                module.std_index_start..module.std_index_start + module.std_index_count,
+                                0,
+                                0..range.instance_count,
+                            );
+                        }
+                    }
+                    if any_night {
+                        pass.set_pipeline(&self.kit_tile_night_pipeline);
+                        pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
+                        for (slot_idx, tile) in self
+                            .kit_tiles
+                            .values()
+                            .enumerate()
+                            .take(self.kit_tile_uniform_slot_count)
+                        {
+                            let mut tile_bound = false;
+                            for range in &tile.ranges {
+                                if range.instance_count == 0 {
+                                    continue;
+                                }
+                                let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                                if module.night_index_count == 0 {
+                                    continue;
+                                }
+                                if !tile_bound {
+                                    pass.set_bind_group(
+                                        1,
+                                        &self.kit_tile_uniforms_group,
+                                        &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                                    );
+                                    tile_bound = true;
+                                }
+                                let pal_group = self
+                                    .kit_palettes
+                                    .get(&module.palette_id)
+                                    .or_else(|| self.kit_palettes.get("default"))
+                                    .map(|p| &p.bind_group)
+                                    .unwrap_or(&self.white_texture_group);
+                                pass.set_bind_group(2, pal_group, &[]);
+                                pass.set_vertex_buffer(0, module.vertex_slice());
+                                let from =
+                                    u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                                let to = u64::from(range.first_instance + range.instance_count)
+                                    * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                                pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
+                                pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(
+                                    module.night_index_start
+                                        ..module.night_index_start + module.night_index_count,
+                                    0,
+                                    0..range.instance_count,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             RenderLayer::AppLayers => {

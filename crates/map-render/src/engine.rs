@@ -75,7 +75,9 @@ use crate::tiles::archive::{Archive, MemoryRanges};
 use crate::tiles::archive::{FileRanges, HttpRanges};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tiles::cache::DiskCache;
-use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
+use crate::tiles::loader::{ExternalTileJob, LabelSettings, ParseSettings, TileLoader};
+use crate::tiles::prepared_codec::WorkerParseConfig;
+use crate::tiles::relief::ExternalTerrainJob;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use crate::tiles::source::{TileAddresses, TileSource};
 use crate::tiles::subsystem::{FlatTilesSubsystem, TileStats};
@@ -262,6 +264,7 @@ impl TileSettings {
                 TileArchiveLocation::Url(url) => TileSource::RemoteArchive {
                     url: url.clone(),
                     index: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    reported_max_zoom: std::sync::atomic::AtomicU8::new(u8::MAX),
                 },
                 TileArchiveLocation::File(path) => TileSource::Addresses(TileAddresses::with_fetch(
                     path.display().to_string(),
@@ -761,6 +764,78 @@ impl MapEngine {
     /// Monotonically incremented whenever any new ground relief tile finishes loading.
     pub fn relief_revision(&self) -> u64 {
         self.flat_tiles.relief_revision()
+    }
+
+    // ---- External Web Worker Pool Pipeline ----
+
+    /// Enables or disables external-worker mode for vector tile parsing and terrain decoding.
+    pub fn set_external_workers(&mut self, enabled: bool) {
+        self.flat_tiles.set_external_workers(enabled);
+    }
+
+    /// Monotonic revision of the active worker parse configuration.
+    pub fn parse_config_revision(&self) -> u64 {
+        self.flat_tiles.parse_config_revision()
+    }
+
+    /// Exports the active parse configuration snapshot for Web Workers.
+    pub fn export_worker_parse_config(&self) -> WorkerParseConfig {
+        self.flat_tiles.export_worker_parse_config()
+    }
+
+    /// Records the remote PMTiles archive's max zoom reported by a worker.
+    pub fn set_remote_archive_max_zoom(&mut self, max_zoom: u8) {
+        self.flat_tiles.set_remote_archive_max_zoom(max_zoom);
+        self.settings.maximum_zoom_level = i32::from(max_zoom);
+    }
+
+    /// Drains up to `max_jobs` pending vector tile jobs for external workers.
+    pub fn drain_external_tile_jobs(&self, max_jobs: usize) -> Vec<ExternalTileJob> {
+        self.flat_tiles.drain_external_tile_jobs(max_jobs)
+    }
+
+    /// Submits a serialized prepared vector tile (`IMPT`) from an external worker.
+    pub fn submit_external_prepared_tile(
+        &self,
+        z: i32,
+        x: i32,
+        y: i32,
+        style_revision: u64,
+        prepared_bytes: &[u8],
+        seconds: f64,
+    ) -> Result<(), String> {
+        self.flat_tiles
+            .submit_external_prepared_tile(z, x, y, style_revision, prepared_bytes, seconds)
+    }
+
+    /// Submits a missing vector tile outcome from an external worker.
+    pub fn submit_external_missing_tile(&self, z: i32, x: i32, y: i32, style_revision: u64) {
+        self.flat_tiles.submit_external_missing_tile(z, x, y, style_revision);
+    }
+
+    /// Submits a failed vector tile outcome from an external worker.
+    pub fn submit_external_failed_tile(&self, z: i32, x: i32, y: i32, style_revision: u64, error: &str) {
+        self.flat_tiles.submit_external_failed_tile(z, x, y, style_revision, error);
+    }
+
+    /// Drains up to `max_jobs` pending terrain relief tile jobs for external workers.
+    pub fn drain_external_terrain_jobs(&self, max_jobs: usize) -> Vec<ExternalTerrainJob> {
+        self.flat_tiles.drain_external_terrain_jobs(max_jobs)
+    }
+
+    /// Submits a serialized decoded terrain tile (`IMTR`) from an external worker.
+    pub fn submit_external_decoded_terrain(&self, z: i32, x: i32, y: i32, terrain_bytes: &[u8]) -> Result<(), String> {
+        self.flat_tiles.submit_external_decoded_terrain(z, x, y, terrain_bytes)
+    }
+
+    /// Submits a missing terrain tile outcome from an external worker.
+    pub fn submit_external_missing_terrain(&self, z: i32, x: i32, y: i32) {
+        self.flat_tiles.submit_external_missing_terrain(z, x, y);
+    }
+
+    /// Submits a failed terrain tile outcome from an external worker.
+    pub fn submit_external_failed_terrain(&self, z: i32, x: i32, y: i32, error: &str) {
+        self.flat_tiles.submit_external_failed_terrain(z, x, y, error);
     }
 
     /// Registers or replaces a skinned GLB scene model anchored at `(lng, lat, altitude_m)`.

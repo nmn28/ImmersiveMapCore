@@ -36,6 +36,12 @@ impl ColorId {
     pub const fn index(self) -> u16 {
         self.0
     }
+
+    /// Reconstructs a `ColorId` from its raw palette index (for lossless
+    /// prepared-tile worker deserialization).
+    pub const fn from_index(index: u16) -> ColorId {
+        ColorId(index)
+    }
 }
 
 /// One colour of a palette: a curve of the camera zoom, the same at every

@@ -9,13 +9,18 @@ description = "Unified WebAssembly (WebGPU with automatic WebGL2 fallback) bindi
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ground-relief = { path = "../ground-relief" }
 map-frame = { path = "../map-frame" }
 map-render = { path = "../map-render" }
+map-style = { path = "../map-style" }
 map-style-file = { path = "../map-style-file" }
 mvt = { workspace = true }
+pmtiles = { path = "../pmtiles" }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+text-layout = { path = "../text-layout" }
+tile-parse = { path = "../tile-parse" }
 log = "0.4"
 
 [package.metadata.wasm-pack.profile.release]

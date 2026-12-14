@@ -388,6 +388,113 @@ impl MapWebEngine {
             .map_or(0, |e| (e.relief_revision() & u64::from(u32::MAX)) as u32)
     }
 
+    // ---- External Web Worker Pool Pipeline ----
+
+    pub fn set_external_workers(&mut self, enabled: bool) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_external_workers(enabled);
+        }
+    }
+
+    pub fn parse_config_revision(&self) -> f64 {
+        self.engine
+            .as_ref()
+            .map_or(0.0, |e| e.parse_config_revision() as f64)
+    }
+
+    pub fn export_parse_config_json(&self) -> Result<String, JsValue> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| js_err("MapWebEngine has been destroyed"))?;
+        let cfg = engine.export_worker_parse_config();
+        serde_json::to_string(&cfg).map_err(|e| js_err(format!("serialize WorkerParseConfig: {e}")))
+    }
+
+    pub fn set_remote_archive_max_zoom(&mut self, max_zoom: u8) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_remote_archive_max_zoom(max_zoom);
+        }
+    }
+
+    pub fn drain_pending_tile_jobs_json(&self, max_jobs: u32) -> String {
+        match self.engine.as_ref() {
+            Some(e) => {
+                let jobs = e.drain_external_tile_jobs(max_jobs.max(1) as usize);
+                serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".to_owned())
+            }
+            None => "[]".to_owned(),
+        }
+    }
+
+    pub fn submit_prepared_tile(
+        &self,
+        z: i32,
+        x: i32,
+        y: i32,
+        revision: f64,
+        prepared_bytes: &[u8],
+        seconds: f64,
+    ) -> Result<(), JsValue> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| js_err("MapWebEngine has been destroyed"))?;
+        engine
+            .submit_external_prepared_tile(z, x, y, revision.max(0.0) as u64, prepared_bytes, seconds)
+            .map_err(js_err)
+    }
+
+    pub fn submit_missing_tile(&self, z: i32, x: i32, y: i32, revision: f64) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.submit_external_missing_tile(z, x, y, revision.max(0.0) as u64);
+        }
+    }
+
+    pub fn submit_failed_tile(&self, z: i32, x: i32, y: i32, revision: f64, error: &str) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.submit_external_failed_tile(z, x, y, revision.max(0.0) as u64, error);
+        }
+    }
+
+    pub fn drain_pending_terrain_jobs_json(&self, max_jobs: u32) -> String {
+        match self.engine.as_ref() {
+            Some(e) => {
+                let jobs = e.drain_external_terrain_jobs(max_jobs.max(1) as usize);
+                serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".to_owned())
+            }
+            None => "[]".to_owned(),
+        }
+    }
+
+    pub fn submit_decoded_terrain(
+        &self,
+        z: i32,
+        x: i32,
+        y: i32,
+        terrain_bytes: &[u8],
+    ) -> Result<(), JsValue> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| js_err("MapWebEngine has been destroyed"))?;
+        engine
+            .submit_external_decoded_terrain(z, x, y, terrain_bytes)
+            .map_err(js_err)
+    }
+
+    pub fn submit_missing_terrain(&self, z: i32, x: i32, y: i32) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.submit_external_missing_terrain(z, x, y);
+        }
+    }
+
+    pub fn submit_failed_terrain(&self, z: i32, x: i32, y: i32, error: &str) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.submit_external_failed_terrain(z, x, y, error);
+        }
+    }
+
     // ---- Camera / Gestures ----
 
     pub fn camera_state(&self) -> Box<[f64]> {

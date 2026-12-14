@@ -33,8 +33,16 @@ import type {
 import {
   ensureWasmLoaded,
   parsePresetSentinel,
+  resolveWasmUrl,
   type WasmMapEngine,
 } from './wasmBridge.js';
+import type { ExternalTerrainJob, ExternalTileJob } from './worker/protocol.js';
+import {
+  TileWorkerPool,
+  defaultWorkerPoolSize,
+  type TerrainJobResult,
+  type TileJobResult,
+} from './worker/pool.js';
 
 export type { ImmersiveMapBackend } from './types.js';
 
@@ -165,6 +173,18 @@ interface ActivePointer {
   longPressTimer: ReturnType<typeof setTimeout> | null;
 }
 
+type PendingMaterialization =
+  | { readonly kind: 'tile'; readonly result: TileJobResult }
+  | { readonly kind: 'terrain'; readonly result: TerrainJobResult };
+
+/**
+ * Main-thread GPU materialization budget per rAF tick so burst worker completions
+ * never spike a single frame past 16 ms.
+ */
+const MATERIALIZE_BUDGET_MS = 6.0;
+const MAX_TILES_MATERIALIZED_PER_TICK = 3;
+const MAX_TERRAIN_MATERIALIZED_PER_TICK = 2;
+
 /**
  * Drop-in `ImmersiveMap` backed by `ImmersiveMapCore`'s unified Rust `map-render`
  * engine compiled to WebAssembly with automatic WebGPU -> WebGL2 fallback.
@@ -180,6 +200,11 @@ export class ImmersiveMap {
 
   private readonly container: HTMLElement;
   private engine: WasmMapEngine | null;
+  private workerPool: TileWorkerPool | null = null;
+  private lastSyncedConfigRevision = -1;
+  private loadedLabelJson: { readonly boldJson: string; readonly thinJson: string } | null = null;
+  private readonly pendingMaterializations: PendingMaterialization[] = [];
+  private inFlightWorkerJobs = 0;
   private currentSettings: ImmersiveMapSettings;
   private dpr: number;
   private cssWidth: number;
@@ -256,6 +281,7 @@ export class ImmersiveMap {
       forcedBackend,
     );
 
+    const wasmUrl = String(resolveWasmUrl(options.wasmUrl));
     const instance = new ImmersiveMap(
       options,
       canvas,
@@ -264,6 +290,7 @@ export class ImmersiveMap {
       cssW,
       cssH,
       dpr,
+      wasmUrl,
     );
 
     // Hot-load external tree model and label atlases asynchronously as they arrive.
@@ -293,6 +320,7 @@ export class ImmersiveMap {
     cssW: number,
     cssH: number,
     dpr: number,
+    wasmUrl: string,
   ) {
     this.container = options.container;
     this.canvas = canvas;
@@ -310,6 +338,7 @@ export class ImmersiveMap {
     this.endure = options.endure ?? new ImmersiveMapEndureController();
 
     this.applySettingsToEngine(settings, null);
+    this.initWorkerPool(options.workers, wasmUrl, settings.data.tiles.network.headers);
 
     if (options.camera) {
       const pos = cameraPositionFromOption(options.camera);
@@ -485,6 +514,10 @@ export class ImmersiveMap {
     this.sceneModelTapListeners.clear();
     this.longPressListeners.clear();
 
+    this.workerPool?.dispose();
+    this.workerPool = null;
+    this.pendingMaterializations.length = 0;
+
     this.engine?.destroy();
     this.engine = null;
     if (this.canvas.parentElement === this.container) {
@@ -577,12 +610,209 @@ export class ImmersiveMap {
     ) {
       engine.set_buildings_minimum_zoom(next.data.scene.extrusion.buildingsMinimumZoom);
     }
+
+    this.syncWorkerStyleIfNeeded();
+  }
+
+  // ── Internal: Web Worker Pool & Time-Sliced Materialization ───────────────
+
+  private initWorkerPool(
+    requestedWorkers: number | undefined,
+    wasmUrl: string,
+    requestHeaders?: Readonly<Record<string, string>>,
+  ): void {
+    if (!this.engine || typeof Worker === 'undefined') return;
+    const size = defaultWorkerPoolSize(requestedWorkers);
+    if (size <= 0) return;
+
+    try {
+      const configJson = this.engine.export_parse_config_json();
+      const pool = new TileWorkerPool({
+        size,
+        wasmUrl,
+        configJson,
+        boldJson: this.loadedLabelJson?.boldJson,
+        thinJson: this.loadedLabelJson?.thinJson,
+        requestHeaders,
+      });
+      pool.onArchiveDepth = (maxZoom) => {
+        if (this.destroyed || !this.engine) return;
+        this.engine.set_remote_archive_max_zoom(maxZoom);
+        this.syncWorkerStyleIfNeeded();
+      };
+      this.workerPool = pool;
+      this.lastSyncedConfigRevision = this.engine.parse_config_revision();
+      this.engine.set_external_workers(true);
+      void pool.ready.catch((err) => {
+        if (this.destroyed || this.workerPool !== pool) return;
+        console.warn('[map-web] TileWorkerPool failed to initialize; falling back to single-thread loader:', err);
+        pool.dispose();
+        this.workerPool = null;
+        this.pendingMaterializations.length = 0;
+        this.engine?.set_external_workers(false);
+        this.requestFrame();
+      });
+    } catch (err) {
+      console.warn('[map-web] Failed to start TileWorkerPool; falling back to single-thread loader:', err);
+      this.workerPool = null;
+      this.engine.set_external_workers(false);
+    }
+  }
+
+  private syncWorkerStyleIfNeeded(force = false): void {
+    if (!this.workerPool || !this.engine) return;
+    const rev = this.engine.parse_config_revision();
+    if (!force && rev === this.lastSyncedConfigRevision) return;
+    this.lastSyncedConfigRevision = rev;
+    try {
+      const configJson = this.engine.export_parse_config_json();
+      this.workerPool.updateStyle(
+        configJson,
+        force ? this.loadedLabelJson?.boldJson : undefined,
+        force ? this.loadedLabelJson?.thinJson : undefined,
+      );
+    } catch (err) {
+      console.warn('[map-web] syncWorkerStyleIfNeeded failed:', err);
+    }
+  }
+
+  private flushMaterializations(): void {
+    const engine = this.engine;
+    if (!engine || this.pendingMaterializations.length === 0) return;
+    const startMs = performance.now();
+    let tilesDone = 0;
+    let terrainDone = 0;
+    let processed = 0;
+
+    while (this.pendingMaterializations.length > 0) {
+      if (processed > 0 && performance.now() - startMs >= MATERIALIZE_BUDGET_MS) {
+        break;
+      }
+      const next = this.pendingMaterializations[0];
+      if (next.kind === 'tile' && tilesDone >= MAX_TILES_MATERIALIZED_PER_TICK) {
+        break;
+      }
+      if (next.kind === 'terrain' && terrainDone >= MAX_TERRAIN_MATERIALIZED_PER_TICK) {
+        break;
+      }
+      this.pendingMaterializations.shift();
+      processed += 1;
+
+      if (next.kind === 'tile') {
+        tilesDone += 1;
+        const { tile, styleRevision, outcome } = next.result;
+        try {
+          if (outcome.outcome === 'ready') {
+            engine.submit_prepared_tile(
+              tile.z,
+              tile.x,
+              tile.y,
+              styleRevision,
+              new Uint8Array(outcome.prepared),
+              outcome.parseMs / 1000,
+            );
+          } else if (outcome.outcome === 'missing') {
+            engine.submit_missing_tile(tile.z, tile.x, tile.y, styleRevision);
+          } else {
+            engine.submit_failed_tile(tile.z, tile.x, tile.y, styleRevision, outcome.message);
+          }
+        } catch (err) {
+          engine.submit_failed_tile(tile.z, tile.x, tile.y, styleRevision, String(err));
+        }
+      } else {
+        terrainDone += 1;
+        const { tile, outcome } = next.result;
+        try {
+          if (outcome.outcome === 'ready') {
+            engine.submit_decoded_terrain(tile.z, tile.x, tile.y, new Uint8Array(outcome.terrain));
+          } else if (outcome.outcome === 'missing') {
+            engine.submit_missing_terrain(tile.z, tile.x, tile.y);
+          } else {
+            engine.submit_failed_terrain(tile.z, tile.x, tile.y, outcome.message);
+          }
+        } catch (err) {
+          engine.submit_failed_terrain(tile.z, tile.x, tile.y, String(err));
+        }
+      }
+    }
+  }
+
+  private pumpWorkerJobs(): void {
+    const engine = this.engine;
+    const pool = this.workerPool;
+    if (!engine || !pool || this.destroyed) return;
+
+    this.syncWorkerStyleIfNeeded();
+
+    const maxTileBatch = Math.max(4, pool.workerCount * 4);
+    const tileJobsJson = engine.drain_pending_tile_jobs_json(maxTileBatch);
+    if (tileJobsJson !== '[]') {
+      const tileJobs = JSON.parse(tileJobsJson) as ExternalTileJob[];
+      for (const job of tileJobs) {
+        this.inFlightWorkerJobs += 1;
+        pool
+          .loadTile(job)
+          .then(
+            (result) => {
+              this.inFlightWorkerJobs = Math.max(0, this.inFlightWorkerJobs - 1);
+              if (this.destroyed || !this.engine) return;
+              this.pendingMaterializations.push({ kind: 'tile', result });
+              this.requestFrame();
+            },
+            (err: unknown) => {
+              this.inFlightWorkerJobs = Math.max(0, this.inFlightWorkerJobs - 1);
+              if (this.destroyed || !this.engine) return;
+              this.pendingMaterializations.push({
+                kind: 'tile',
+                result: {
+                  tile: { z: job.z, x: job.x, y: job.y },
+                  styleRevision: job.styleRevision,
+                  outcome: { outcome: 'failed', message: String(err) },
+                },
+              });
+              this.requestFrame();
+            },
+          );
+      }
+    }
+
+    const maxTerrainBatch = Math.max(4, pool.workerCount * 2);
+    const terrainJobsJson = engine.drain_pending_terrain_jobs_json(maxTerrainBatch);
+    if (terrainJobsJson !== '[]') {
+      const terrainJobs = JSON.parse(terrainJobsJson) as ExternalTerrainJob[];
+      for (const job of terrainJobs) {
+        this.inFlightWorkerJobs += 1;
+        pool
+          .loadTerrain(job)
+          .then(
+            (result) => {
+              this.inFlightWorkerJobs = Math.max(0, this.inFlightWorkerJobs - 1);
+              if (this.destroyed || !this.engine) return;
+              this.pendingMaterializations.push({ kind: 'terrain', result });
+              this.requestFrame();
+            },
+            (err: unknown) => {
+              this.inFlightWorkerJobs = Math.max(0, this.inFlightWorkerJobs - 1);
+              if (this.destroyed || !this.engine) return;
+              this.pendingMaterializations.push({
+                kind: 'terrain',
+                result: {
+                  tile: { z: job.z, x: job.x, y: job.y },
+                  outcome: { outcome: 'failed', message: String(err) },
+                },
+              });
+              this.requestFrame();
+            },
+          );
+      }
+    }
   }
 
   private applyTreeModelAsset(bytes: Uint8Array): void {
     if (this.destroyed || !this.engine) return;
     try {
       this.engine.set_tree_model(bytes);
+      this.syncWorkerStyleIfNeeded();
       this.requestFrame();
     } catch (err) {
       console.warn('[map-web] set_tree_model failed:', err);
@@ -599,6 +829,8 @@ export class ImmersiveMap {
         assets.boldJson,
         assets.thinJson,
       );
+      this.loadedLabelJson = { boldJson: assets.boldJson, thinJson: assets.thinJson };
+      this.syncWorkerStyleIfNeeded(true);
       this.requestFrame();
     } catch (err) {
       console.warn('[map-web] set_label_assets failed:', err);
@@ -712,6 +944,7 @@ export class ImmersiveMap {
       async (preset: EndureStylePreset) => {
         if (!this.engine) return;
         this.engine.set_endure_style_preset(preset);
+        this.syncWorkerStyleIfNeeded();
         this.requestFrame();
       },
     );
@@ -752,8 +985,12 @@ export class ImmersiveMap {
       this.resolveFlightCompletion(true);
     }
 
+    this.flushMaterializations();
+
     const stats = this.engine.render();
     this.frameNumber += 1;
+
+    this.pumpWorkerJobs();
 
     this.syncCameraSnapshot(stats.spherical);
 
@@ -788,6 +1025,7 @@ export class ImmersiveMap {
     if (
       this.dirty ||
       animating ||
+      this.pendingMaterializations.length > 0 ||
       stats.isLoading ||
       stats.isFading ||
       stats.needsContinuousRedraw ||

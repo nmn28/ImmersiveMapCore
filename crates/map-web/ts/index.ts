@@ -49,6 +49,26 @@ export {
 } from './controllers.js';
 
 export {
+  ArchiveDirectoryCache,
+  TileWorkerPool,
+  defaultWorkerPoolSize,
+} from './worker/pool.js';
+export type {
+  TerrainJobResult,
+  TileJobResult,
+  TileWorkerPoolOptions,
+} from './worker/pool.js';
+export type {
+  ExternalTerrainJob,
+  ExternalTileJob,
+  FromWorker,
+  TerrainWorkerOutcome,
+  TileCoord,
+  TileWorkerOutcome,
+  ToWorker,
+} from './worker/protocol.js';
+
+export {
   clusterPoints,
   clusterPointsFlat,
   computeRasterZoomOpacity,
@@ -59,6 +79,7 @@ export {
   parseImmKitV2Directory,
   parseImmKitV2Header,
   preloadMapWasm,
+  resolveWasmUrl,
   routeActivityColor,
 } from './wasmBridge.js';
 export type {

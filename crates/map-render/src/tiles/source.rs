@@ -95,6 +95,7 @@ pub enum TileSource {
     RemoteArchive {
         url: String,
         index: Arc<Mutex<Option<crate::wasm_fetch::WasmPmTilesIndex>>>,
+        reported_max_zoom: std::sync::atomic::AtomicU8,
     },
 }
 
@@ -126,7 +127,47 @@ impl TileSource {
             TileSource::Archive(archive) => archive.max_zoom(),
             TileSource::Addresses(addresses) => Some(addresses.max_zoom),
             #[cfg(target_arch = "wasm32")]
-            TileSource::RemoteArchive { index, .. } => index.lock().expect("not poisoned").as_ref().map(|i| i.max_zoom()),
+            TileSource::RemoteArchive { index, reported_max_zoom, .. } => {
+                if let Some(z) = index.lock().expect("not poisoned").as_ref().map(|i| i.max_zoom()) {
+                    return Some(z);
+                }
+                let reported = reported_max_zoom.load(std::sync::atomic::Ordering::Acquire);
+                (reported != u8::MAX).then_some(reported)
+            }
+        }
+    }
+
+    /// Records the archive's max zoom reported by an external Web Worker after reading the PMTiles header.
+    pub fn set_remote_max_zoom(&self, max_zoom: u8) {
+        #[cfg(target_arch = "wasm32")]
+        if let TileSource::RemoteArchive { reported_max_zoom, .. } = self {
+            reported_max_zoom.store(max_zoom, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = max_zoom;
+    }
+
+    /// Resolves an external worker fetch descriptor `(url, is_pmtiles, max_zoom)` for `(z, x, y)`.
+    /// Returns `None` if `z` exceeds a known `max_zoom` (meaning the tile is definitely missing).
+    pub fn external_job_target(&self, z: u8, x: u32, y: u32) -> Option<(String, bool, u8)> {
+        match self {
+            TileSource::Addresses(addresses) => {
+                if z > addresses.max_zoom {
+                    None
+                } else {
+                    Some((addresses.url(z, x, y), false, addresses.max_zoom))
+                }
+            }
+            TileSource::Archive(archive) => Some((archive.identity(), true, archive.max_zoom().unwrap_or(15))),
+            #[cfg(target_arch = "wasm32")]
+            TileSource::RemoteArchive { url, .. } => {
+                let mz = self.max_zoom().unwrap_or(15);
+                if self.max_zoom().is_some() && z > mz {
+                    None
+                } else {
+                    Some((url.clone(), true, mz))
+                }
+            }
         }
     }
 

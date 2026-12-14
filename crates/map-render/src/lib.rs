@@ -34,7 +34,11 @@ pub mod webgl2_data;
 
 pub use gpu::GpuCapabilities;
 
-pub use tiles::loader::LabelSettings;
+pub use tiles::loader::{ExternalTileJob, LabelSettings, ParseSettings, build_tile_parser};
+pub use tiles::prepared_codec::{
+    WorkerParseConfig, decode_decoded_relief, decode_prepared_tile, encode_decoded_relief, encode_prepared_tile,
+};
+pub use tiles::relief::{DecodedRelief, ExternalTerrainJob, decode_relief_bytes};
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
 pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, TileArchiveLocation, TileSettings, request_preferred_adapter};
 pub use ground_relief::Encoding as TerrainEncoding;

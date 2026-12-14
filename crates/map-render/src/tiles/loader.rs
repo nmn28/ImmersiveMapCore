@@ -30,7 +30,7 @@ use super::gpu::label_runs;
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,21 @@ use text_layout::TextLayout;
 use super::archive::{Archive, ArchiveError};
 #[cfg(not(target_arch = "wasm32"))]
 use super::cache::DiskCache;
+use super::prepared_codec::WorkerParseConfig;
 use super::source::TileSource;
+
+/// One pending vector-tile job drained for an external Web Worker pool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTileJob {
+    pub z: i32,
+    pub x: i32,
+    pub y: i32,
+    pub url: String,
+    pub is_pmtiles: bool,
+    pub max_zoom: u8,
+    pub style_revision: u64,
+}
 
 /// A tile as `HashSet`s key it.
 pub type TileKey = (i32, i32, i32);
@@ -170,15 +184,21 @@ struct Shared {
     /// Tiles sent and not taken by `landed` yet: counted before a worker
     /// lets go of its tile, so `is_busy` never misses one in between.
     unclaimed: AtomicUsize,
+    /// When true, `want()` queues tiles for an external JS Web Worker pool
+    /// instead of running `pump_wasm` on the browser main thread.
+    external_workers: AtomicBool,
+    /// Cached `TileMvtParser` for the single-thread `wasm32` fallback path (`workers: 0`),
+    /// keyed by `(style_revision, deepest_zoom)` so `MapStyleRuntime` is NEVER rebuilt per tile.
+    #[cfg(target_arch = "wasm32")]
+    cached_wasm_parser: Mutex<Option<(u64, i32, Arc<TileMvtParser>)>>,
 }
 
 pub struct TileLoader {
     shared: Arc<Shared>,
     landed: Receiver<Landed>,
+    sender: Sender<Landed>,
     #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
-    #[cfg(target_arch = "wasm32")]
-    sender: Sender<Landed>,
     #[cfg(target_arch = "wasm32")]
     max_concurrent: usize,
 }
@@ -186,13 +206,13 @@ pub struct TileLoader {
 /// The parser a worker parses with: the built-in style in the settings'
 /// palette, with the labels `labels` can set (the baked atlases' Latin and
 /// Cyrillic, or every script of the system's fonts) in the settings'
-/// language when there is a layout and the settings say, without the relief, which this port does not draw yet.
+/// language when there is a layout and the settings say.
 /// The buildings are extruded from `buildings::MINIMUM_SOURCE_ZOOM`, and a
 /// tile coarser than `deepest_zoom`, the tileset's deepest, keeps them by
 /// quarters, its merged buildings standing as groups (the web's
 /// `buildingDeepestSourceZoom`). The trees stand from the buildings' zoom,
 /// as many a tile as the settings say.
-fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
+pub fn build_tile_parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
     let text = text.filter(|_| settings.labels.is_enabled);
     let labels = text.is_some();
     let runtime = MapStyleRuntime::new(&AnyMapStyle::new(&settings.style));
@@ -213,6 +233,10 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
         ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)
     };
     TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::empty))
+}
+
+fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
+    build_tile_parser(settings, text, deepest_zoom)
 }
 
 /// The tileset's deepest zoom: the source's, an archive's once its header is
@@ -299,7 +323,7 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
                 }
             }
         }
-        TileSource::RemoteArchive { url, index } => {
+        TileSource::RemoteArchive { url, index, .. } => {
             match crate::wasm_fetch::fetch_pmtiles_tile(
                 url,
                 index,
@@ -324,9 +348,21 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
     };
     let mvt = lay_overview(shared, z, x, y, mvt);
     let deepest = deepest_zoom(shared);
-    let labels_layout = shared.labels.lock().expect("not poisoned").clone();
-    let parser = parser(&settings, labels_layout.as_ref(), deepest);
-    let outcome = match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
+    // Reuse the cached parser across tiles for the same (style_revision, deepest_zoom),
+    // avoiding per-tile MapStyleRuntime rebuilds even when workers are disabled (`workers: 0`).
+    let cached_parser = {
+        let mut slot = shared.cached_wasm_parser.lock().expect("not poisoned");
+        match slot.as_ref() {
+            Some((rev, dz, p)) if *rev == revision && *dz == deepest => p.clone(),
+            _ => {
+                let labels_layout = shared.labels.lock().expect("not poisoned").clone();
+                let p = Arc::new(parser(&settings, labels_layout.as_ref(), deepest));
+                *slot = Some((revision, deepest, p.clone()));
+                p
+            }
+        }
+    };
+    let outcome = match cached_parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
         Ok(prepared) => {
             let mut prepared = Prepared { arena: prepared.arena, meta: prepared.meta, glyphs: None, glyphs_drawn: 0, glyph_seconds: 0.0 };
             if let Some(atlas) = shared.glyphs.get()
@@ -347,6 +383,9 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
 
 #[cfg(target_arch = "wasm32")]
 fn pump_wasm(shared: &Arc<Shared>, sender: &Sender<Landed>, max_concurrent: usize) {
+    if shared.external_workers.load(Ordering::Acquire) {
+        return;
+    }
     loop {
         let tile = {
             let mut queue = shared.queue.lock().expect("not poisoned");
@@ -463,6 +502,7 @@ impl TileLoader {
             labels: Mutex::new(labels),
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
+            external_workers: AtomicBool::new(false),
         });
         let (sender, landed) = channel();
         let workers = (0..threads.max(1))
@@ -471,7 +511,7 @@ impl TileLoader {
                 std::thread::Builder::new().name(format!("tile loader {index}")).spawn(move || work(shared, sender)).expect("a thread")
             })
             .collect();
-        TileLoader { shared, landed, workers }
+        TileLoader { shared, landed, sender, workers }
     }
 
     /// Browser async tile loader (zero threads, zero disk cache).
@@ -486,9 +526,133 @@ impl TileLoader {
             labels: Mutex::new(labels),
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
+            external_workers: AtomicBool::new(false),
+            cached_wasm_parser: Mutex::new(None),
         });
         let (sender, landed) = channel();
         TileLoader { shared, landed, sender, max_concurrent: max_concurrent.clamp(1, 6) }
+    }
+
+    /// Enables or disables external-worker mode (used on `wasm32` when the JS
+    /// Web Worker pool owns fetch + inflate + `TileMvtParser::parse`, and in
+    /// offscreen parity tests).
+    pub fn set_external_workers(&self, enabled: bool) {
+        self.shared.external_workers.store(enabled, Ordering::Release);
+    }
+
+    /// Whether external-worker mode is currently active.
+    pub fn is_external_workers(&self) -> bool {
+        self.shared.external_workers.load(Ordering::Acquire)
+    }
+
+    /// Exports the active parse configuration snapshot for Web Workers.
+    pub fn export_worker_parse_config(&self) -> WorkerParseConfig {
+        let (style_revision, settings) = self.shared.settings.lock().expect("not poisoned").clone();
+        WorkerParseConfig {
+            style_revision,
+            theme: settings.style.theme,
+            labels_enabled: settings.labels.is_enabled,
+            language: settings.labels.language,
+            fallback_policy: settings.labels.fallback_policy,
+            trees_maximum_per_tile: settings.trees_maximum_per_tile,
+            ground_relief_from_zoom: settings.ground_relief_from_zoom,
+            deepest_zoom: deepest_zoom(&self.shared),
+        }
+    }
+
+    /// Monotonic revision capturing both `style_revision` and `deepest_zoom` changes.
+    pub fn parse_config_revision(&self) -> u64 {
+        let rev = self.style_revision();
+        let deepest = (deepest_zoom(&self.shared).max(0) as u64) & 0xff;
+        (rev << 8) | deepest
+    }
+
+    /// Updates the deepest zoom of a remote PMTiles archive once a worker reads its header.
+    pub fn set_remote_max_zoom(&self, max_zoom: u8) {
+        self.shared.source.set_remote_max_zoom(max_zoom);
+    }
+
+    /// Drains up to `max_jobs` pending tiles from the wanted queue for external
+    /// Web Workers, marking each tile as in-flight (`taken`).
+    pub fn drain_external_jobs(&self, max_jobs: usize) -> Vec<ExternalTileJob> {
+        let limit = max_jobs.max(1);
+        let style_revision = self.style_revision();
+        let mut jobs = Vec::new();
+        let mut immediate_missing = Vec::new();
+        {
+            let mut queue = self.shared.queue.lock().expect("not poisoned");
+            while jobs.len() < limit {
+                let Some(tile) = queue.wanted.pop_front() else {
+                    break;
+                };
+                let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
+                    immediate_missing.push(tile);
+                    continue;
+                };
+                match self.shared.source.external_job_target(z, x, y) {
+                    Some((url, is_pmtiles, max_zoom)) => {
+                        if queue.taken.insert(key(tile)) {
+                            jobs.push(ExternalTileJob {
+                                z: tile.z,
+                                x: tile.x,
+                                y: tile.y,
+                                url,
+                                is_pmtiles,
+                                max_zoom,
+                                style_revision,
+                            });
+                        }
+                    }
+                    None => immediate_missing.push(tile),
+                }
+            }
+        }
+        for tile in immediate_missing {
+            self.shared.unclaimed.fetch_add(1, Ordering::SeqCst);
+            let _ = self.sender.send(Landed {
+                tile,
+                outcome: Outcome::Missing,
+                style_revision,
+                seconds: 0.0,
+            });
+        }
+        jobs
+    }
+
+    /// Submits a prepared vector tile produced off-thread by a Web Worker.
+    pub fn submit_external_prepared(&self, tile: T, style_revision: u64, prepared: Prepared, seconds: f64) {
+        self.shared.unclaimed.fetch_add(1, Ordering::SeqCst);
+        let _ = self.sender.send(Landed {
+            tile,
+            outcome: Outcome::Ready(Box::new(prepared)),
+            style_revision,
+            seconds,
+        });
+        self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
+    }
+
+    /// Submits a missing-tile outcome (HTTP 204/404/410 or PMTiles miss) from a Web Worker.
+    pub fn submit_external_missing(&self, tile: T, style_revision: u64) {
+        self.shared.unclaimed.fetch_add(1, Ordering::SeqCst);
+        let _ = self.sender.send(Landed {
+            tile,
+            outcome: Outcome::Missing,
+            style_revision,
+            seconds: 0.0,
+        });
+        self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
+    }
+
+    /// Submits a failed-tile outcome from a Web Worker so retry backoff applies cleanly.
+    pub fn submit_external_failed(&self, tile: T, style_revision: u64, error: ArchiveError) {
+        self.shared.unclaimed.fetch_add(1, Ordering::SeqCst);
+        let _ = self.sender.send(Landed {
+            tile,
+            outcome: Outcome::Failed(error),
+            style_revision,
+            seconds: 0.0,
+        });
+        self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
     }
 
     /// Has the workers hold and draw each parsed tile's glyphs in the
@@ -519,7 +683,7 @@ impl TileLoader {
         queue.taken = taken;
         let has_wanted = !queue.wanted.is_empty();
         drop(queue);
-        if has_wanted {
+        if has_wanted && !self.shared.external_workers.load(Ordering::Acquire) {
             #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
             #[cfg(target_arch = "wasm32")]

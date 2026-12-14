@@ -55,6 +55,26 @@ export interface WasmMapEngine {
   elevation(lng: number, lat: number): number | undefined;
   relief_revision(): number;
 
+  set_external_workers(enabled: boolean): void;
+  parse_config_revision(): number;
+  export_parse_config_json(): string;
+  set_remote_archive_max_zoom(max_zoom: number): void;
+  drain_pending_tile_jobs_json(max_jobs: number): string;
+  submit_prepared_tile(
+    z: number,
+    x: number,
+    y: number,
+    revision: number,
+    prepared_bytes: Uint8Array,
+    seconds: number,
+  ): void;
+  submit_missing_tile(z: number, x: number, y: number, revision: number): void;
+  submit_failed_tile(z: number, x: number, y: number, revision: number, error: string): void;
+  drain_pending_terrain_jobs_json(max_jobs: number): string;
+  submit_decoded_terrain(z: number, x: number, y: number, terrain_bytes: Uint8Array): void;
+  submit_missing_terrain(z: number, x: number, y: number): void;
+  submit_failed_terrain(z: number, x: number, y: number, error: string): void;
+
   camera_state(): Float64Array;
   set_camera_position(
     lat: number,
@@ -293,7 +313,7 @@ function nowMs(): number {
     : Date.now();
 }
 
-function resolveWasmUrl(customWasmUrl?: string | URL): string | URL {
+export function resolveWasmUrl(customWasmUrl?: string | URL): string | URL {
   return customWasmUrl ?? new URL('./map_web_bg.wasm', import.meta.url);
 }
 

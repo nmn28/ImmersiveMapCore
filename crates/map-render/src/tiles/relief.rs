@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
@@ -48,12 +48,46 @@ const RELIEF_DISK_CACHE_BYTES: u64 = 128 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 type FetchFn = Box<dyn Fn(&str) -> Result<Answer, ArchiveError> + Send + Sync>;
 
-struct DecodedRelief {
-    size: usize,
-    halves: Vec<u16>,
-    occlusion: Vec<u8>,
-    min_metres: f32,
-    max_metres: f32,
+/// One decoded terrain relief tile ready for GPU `R16Float` + `R8Unorm` upload.
+pub struct DecodedRelief {
+    pub size: usize,
+    pub halves: Vec<u16>,
+    pub occlusion: Vec<u8>,
+    pub min_metres: f32,
+    pub max_metres: f32,
+}
+
+/// One pending terrain relief tile job drained for an external Web Worker pool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTerrainJob {
+    pub z: i32,
+    pub x: i32,
+    pub y: i32,
+    pub url: String,
+    pub encoding: String,
+}
+
+/// Decodes raw PNG/WebP Terrarium or Mapbox DEM bytes into `R16Float` halves,
+/// height bounds, and `R8Unorm` CPU sky occlusion. Shared identically between
+/// native threads, fallback wasm, and Web Workers (`WasmTileWorker`).
+pub fn decode_relief_bytes(z: u8, _x: u32, y: u32, encoding: Encoding, bytes: &[u8]) -> Result<DecodedRelief, String> {
+    let heights = ground_relief::decode(bytes, encoding).map_err(|e| e.to_string())?;
+    let (min_metres, max_metres) = ground_relief::height_range(&heights.metres);
+    let halves = ground_relief::halves(&heights.metres);
+    // Approximate ground metres per texel for this Web Mercator tile.
+    let lat_rad = map_geo::projection::latitude_from_normalized_world_y(
+        (f64::from(y) + 0.5) / f64::from(1u32 << z),
+    );
+    let tile_side_m = 40_075_016.686 * lat_rad.cos().abs().max(0.05) / f64::from(1u32 << z);
+    let mpp = (tile_side_m / (heights.size.max(1) as f64)) as f32;
+    let occlusion = ground_relief::compute_sky_occlusion_cpu(
+        &heights.metres,
+        heights.size as u32,
+        heights.size as u32,
+        mpp,
+    );
+    Ok(DecodedRelief { size: heights.size, halves, occlusion, min_metres, max_metres })
 }
 
 enum ReliefOutcome {
@@ -85,6 +119,7 @@ struct Shared {
     #[cfg(not(target_arch = "wasm32"))]
     cache: Option<DiskCache>,
     in_flight: AtomicUsize,
+    external_workers: AtomicBool,
 }
 
 impl Shared {
@@ -95,25 +130,16 @@ impl Shared {
             .replace("{y}", &tile.y.to_string())
     }
 
+    fn encoding_name(&self) -> &'static str {
+        match self.encoding {
+            Encoding::Terrarium => "terrarium",
+            Encoding::Mapbox => "mapbox",
+        }
+    }
+
     fn decode_bytes(&self, z: u8, x: u32, y: u32, bytes: &[u8]) -> ReliefOutcome {
-        match ground_relief::decode(bytes, self.encoding) {
-            Ok(heights) => {
-                let (min_metres, max_metres) = ground_relief::height_range(&heights.metres);
-                let halves = ground_relief::halves(&heights.metres);
-                // Approximate ground metres per texel for this Web Mercator tile.
-                let lat_rad = map_geo::projection::latitude_from_normalized_world_y(
-                    (f64::from(y) + 0.5) / f64::from(1u32 << z),
-                );
-                let tile_side_m = 40_075_016.686 * lat_rad.cos().abs().max(0.05) / f64::from(1u32 << z);
-                let mpp = (tile_side_m / (heights.size.max(1) as f64)) as f32;
-                let occlusion = ground_relief::compute_sky_occlusion_cpu(
-                    &heights.metres,
-                    heights.size as u32,
-                    heights.size as u32,
-                    mpp,
-                );
-                ReliefOutcome::Ready(DecodedRelief { size: heights.size, halves, occlusion, min_metres, max_metres })
-            }
+        match decode_relief_bytes(z, x, y, self.encoding, bytes) {
+            Ok(decoded) => ReliefOutcome::Ready(decoded),
             Err(error) => {
                 log::warn!("relief tile ({z}/{x}/{y}) decode failed: {error}");
                 ReliefOutcome::Missing
@@ -181,10 +207,9 @@ impl Shared {
 struct ReliefLoader {
     shared: Arc<Shared>,
     landed: Receiver<LandedRelief>,
+    tx: Sender<LandedRelief>,
     #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
-    #[cfg(target_arch = "wasm32")]
-    tx: Sender<LandedRelief>,
     #[cfg(target_arch = "wasm32")]
     max_concurrent: usize,
 }
@@ -231,6 +256,7 @@ impl ReliefLoader {
             fetch: Box::new(fetch),
             cache,
             in_flight: AtomicUsize::new(0),
+            external_workers: AtomicBool::new(false),
         });
         let (tx, rx) = channel();
         let workers = (0..threads.max(1))
@@ -243,7 +269,7 @@ impl ReliefLoader {
                     .expect("spawn relief loader thread")
             })
             .collect();
-        ReliefLoader { shared, landed: rx, workers }
+        ReliefLoader { shared, landed: rx, tx, workers }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -254,9 +280,54 @@ impl ReliefLoader {
             max_zoom,
             encoding,
             in_flight: AtomicUsize::new(0),
+            external_workers: AtomicBool::new(false),
         });
         let (tx, rx) = channel();
         ReliefLoader { shared, landed: rx, tx, max_concurrent: max_concurrent.clamp(1, 4) }
+    }
+
+    fn set_external_workers(&self, enabled: bool) {
+        self.shared.external_workers.store(enabled, Ordering::Release);
+    }
+
+    fn drain_external_jobs(&self, max_jobs: usize) -> Vec<ExternalTerrainJob> {
+        let limit = max_jobs.max(1);
+        let mut jobs = Vec::new();
+        let mut immediate_missing = Vec::new();
+        {
+            let mut queue = self.shared.queue.lock().expect("relief queue");
+            while jobs.len() < limit {
+                let Some(tile) = queue.wanted.pop_front() else {
+                    break;
+                };
+                if tile.z < 0 || tile.z > i32::from(self.shared.max_zoom) || tile.x < 0 || tile.y < 0 {
+                    immediate_missing.push(tile);
+                    continue;
+                }
+                if queue.taken.insert(key(tile)) {
+                    self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+                    jobs.push(ExternalTerrainJob {
+                        z: tile.z,
+                        x: tile.x,
+                        y: tile.y,
+                        url: self.shared.url(tile),
+                        encoding: self.shared.encoding_name().to_owned(),
+                    });
+                }
+            }
+        }
+        for tile in immediate_missing {
+            let _ = self.tx.send(LandedRelief { tile, outcome: ReliefOutcome::Missing });
+        }
+        jobs
+    }
+
+    fn submit_external(&self, tile: T, outcome: ReliefOutcome) {
+        let was_taken = self.shared.queue.lock().expect("relief queue").taken.remove(&key(tile));
+        if was_taken {
+            self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+        let _ = self.tx.send(LandedRelief { tile, outcome });
     }
 
     fn want(&self, tiles: Vec<T>) {
@@ -269,7 +340,7 @@ impl ReliefLoader {
         }
         let has_wanted = !queue.wanted.is_empty();
         drop(queue);
-        if has_wanted {
+        if has_wanted && !self.shared.external_workers.load(Ordering::Acquire) {
             #[cfg(not(target_arch = "wasm32"))]
             self.shared.wake.notify_all();
             #[cfg(target_arch = "wasm32")]
@@ -309,6 +380,9 @@ impl Drop for ReliefLoader {
 
 #[cfg(target_arch = "wasm32")]
 fn pump_relief_wasm(shared: &Arc<Shared>, tx: &Sender<LandedRelief>, max_concurrent: usize) {
+    if shared.external_workers.load(Ordering::Acquire) {
+        return;
+    }
     loop {
         let tile = {
             let mut queue = shared.queue.lock().expect("relief queue");
@@ -391,6 +465,7 @@ struct ResidentRelief {
 pub struct ReliefStore {
     settings: GroundReliefSettings,
     loader: Option<ReliefLoader>,
+    external_workers: bool,
     resident: HashMap<TileKey, ResidentRelief>,
     retry: TileRetryController<TileKey>,
     started: Instant,
@@ -401,10 +476,11 @@ pub struct ReliefStore {
 
 impl ReliefStore {
     pub fn new(settings: GroundReliefSettings, cache_dir: Option<&Path>) -> ReliefStore {
-        let loader = Self::make_loader(&settings, cache_dir);
+        let loader = Self::make_loader(&settings, cache_dir, false);
         ReliefStore {
             settings,
             loader,
+            external_workers: false,
             resident: HashMap::new(),
             retry: TileRetryController::default(),
             started: Instant::now(),
@@ -434,6 +510,7 @@ impl ReliefStore {
         ReliefStore {
             settings,
             loader,
+            external_workers: false,
             resident: HashMap::new(),
             retry: TileRetryController::default(),
             started: Instant::now(),
@@ -443,34 +520,70 @@ impl ReliefStore {
         }
     }
 
-    fn make_loader(settings: &GroundReliefSettings, cache_dir: Option<&Path>) -> Option<ReliefLoader> {
+    fn make_loader(settings: &GroundReliefSettings, cache_dir: Option<&Path>, external_workers: bool) -> Option<ReliefLoader> {
         if !settings.is_enabled || settings.terrain_url_template.is_empty() {
             return None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let loader = {
             let cache = cache_dir.and_then(|dir| {
                 DiskCache::open(dir, &format!("relief:{}", settings.terrain_url_template), RELIEF_DISK_CACHE_BYTES)
                     .map_err(|why| log::warn!("no relief cache in {}: {why}", dir.display()))
                     .ok()
             });
-            Some(ReliefLoader::new(
+            ReliefLoader::new(
                 settings.terrain_url_template.clone(),
                 settings.max_zoom,
                 settings.encoding,
                 cache,
                 settings.maximum_concurrent_loads.clamp(1, 4),
-            ))
-        }
+            )
+        };
         #[cfg(target_arch = "wasm32")]
-        {
+        let loader = {
             let _ = cache_dir;
-            Some(ReliefLoader::new_wasm(
+            ReliefLoader::new_wasm(
                 settings.terrain_url_template.clone(),
                 settings.max_zoom,
                 settings.encoding,
                 settings.maximum_concurrent_loads.clamp(1, 4),
-            ))
+            )
+        };
+        loader.set_external_workers(external_workers);
+        Some(loader)
+    }
+
+    /// Enables or disables external-worker mode for terrain decoding (preserved across `reconfigure`).
+    pub fn set_external_workers(&mut self, enabled: bool) {
+        self.external_workers = enabled;
+        if let Some(loader) = &self.loader {
+            loader.set_external_workers(enabled);
+        }
+    }
+
+    /// Drains up to `max_jobs` pending terrain tile jobs for an external Web Worker pool.
+    pub fn drain_external_jobs(&self, max_jobs: usize) -> Vec<ExternalTerrainJob> {
+        self.loader.as_ref().map_or_else(Vec::new, |l| l.drain_external_jobs(max_jobs))
+    }
+
+    /// Submits a decoded terrain tile produced off-thread by a Web Worker.
+    pub fn submit_external_decoded(&self, tile: T, decoded: DecodedRelief) {
+        if let Some(loader) = &self.loader {
+            loader.submit_external(tile, ReliefOutcome::Ready(decoded));
+        }
+    }
+
+    /// Submits a missing terrain tile outcome (HTTP 404 / undecodable) from a Web Worker.
+    pub fn submit_external_missing(&self, tile: T) {
+        if let Some(loader) = &self.loader {
+            loader.submit_external(tile, ReliefOutcome::Missing);
+        }
+    }
+
+    /// Submits a failed terrain tile outcome from a Web Worker.
+    pub fn submit_external_failed(&self, tile: T, error: ArchiveError) {
+        if let Some(loader) = &self.loader {
+            loader.submit_external(tile, ReliefOutcome::Failed(error));
         }
     }
 
@@ -482,7 +595,7 @@ impl ReliefStore {
             || self.settings.is_enabled != settings.is_enabled;
         self.settings = settings;
         if source_changed {
-            self.loader = Self::make_loader(&self.settings, cache_dir);
+            self.loader = Self::make_loader(&self.settings, cache_dir, self.external_workers);
             self.resident.clear();
             self.retry.reset();
             self.finest_loaded_zoom = -1;

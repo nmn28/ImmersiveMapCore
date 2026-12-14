@@ -50,7 +50,6 @@ use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, R
 use wgpu::util::DeviceExt;
 
 use super::buildings::{self, BuildingIndices, BuildingPipelines, BuildingSource, ExtrusionRise, HiddenBuildingIndexBuffers};
-use super::relief::{ReliefDemand, ReliefStore, camera_ring_tiles, write_relief_uniform};
 use super::trees::{self, TreeModelMesh, TreePipelines};
 use crate::model_tiles::SharedReplacedBuildings;
 use map_style::style::default::ProtomapsBasemapMapStyle;
@@ -62,7 +61,9 @@ use map_camera::SurfaceMode;
 use tile_parse::unification::RUN_SPHERE_VEILED;
 use super::gpu::{GpuGeometryLayer, GpuTile, ROAD_ROLES, ROAD_STRUCTURES, RoadLayerPass, create_gpu_tile, road_layer_pass, style_fade_progress};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
-use super::loader::{LabelSettings, Outcome, ParseSettings, TileKey, TileLoader, key};
+use super::loader::{ExternalTileJob, LabelSettings, Outcome, ParseSettings, Prepared, TileKey, TileLoader, key};
+use super::prepared_codec::{WorkerParseConfig, decode_decoded_relief, decode_prepared_tile};
+use super::relief::{DecodedRelief, ExternalTerrainJob, ReliefDemand, ReliefStore, camera_ring_tiles, write_relief_uniform};
 use super::pipelines::{self, FlatTileClass, FlatTilePipelines, stencil};
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
 use crate::labels::cache::label_sources;
@@ -363,6 +364,7 @@ pub struct FlatTilesSubsystem {
     /// The atlas of the system's glyphs, when the text is set with the host's fonts.
     pipelines: FlatTilePipelines,
     loader: TileLoader,
+    external_workers: bool,
     resident: HashMap<TileKey, Resident>,
     /// The tiles that could not be read, and when each is asked for again.
     retry: TileRetryController<TileKey>,
@@ -598,11 +600,103 @@ impl FlatTilesSubsystem {
 
     /// Replaces the vector tile loader (e.g., when switching tile URL template at runtime).
     pub fn set_loader(&mut self, loader: TileLoader) {
+        loader.set_external_workers(self.external_workers);
         self.loader = loader;
         self.resident.clear();
         self.hidden_buildings.clear();
         self.previous.clear();
         self.retry.reset();
+    }
+
+    /// Enables or disables external-worker mode for both vector tiles and terrain relief.
+    pub fn set_external_workers(&mut self, enabled: bool) {
+        self.external_workers = enabled;
+        self.loader.set_external_workers(enabled);
+        self.relief.set_external_workers(enabled);
+    }
+
+    /// Monotonic revision of the active worker parse configuration.
+    pub fn parse_config_revision(&self) -> u64 {
+        self.loader.parse_config_revision()
+    }
+
+    /// Exports the active parse configuration snapshot for Web Workers.
+    pub fn export_worker_parse_config(&self) -> WorkerParseConfig {
+        self.loader.export_worker_parse_config()
+    }
+
+    /// Records the remote PMTiles archive's max zoom discovered by a worker.
+    pub fn set_remote_archive_max_zoom(&self, max_zoom: u8) {
+        self.loader.set_remote_max_zoom(max_zoom);
+    }
+
+    /// Drains up to `max_jobs` pending vector tile jobs for external workers.
+    pub fn drain_external_tile_jobs(&self, max_jobs: usize) -> Vec<ExternalTileJob> {
+        self.loader.drain_external_jobs(max_jobs)
+    }
+
+    /// Submits a serialized prepared vector tile (`IMPT`) from an external worker.
+    pub fn submit_external_prepared_tile(
+        &self,
+        z: i32,
+        x: i32,
+        y: i32,
+        style_revision: u64,
+        prepared_bytes: &[u8],
+        seconds: f64,
+    ) -> Result<(), String> {
+        let (arena, meta) = decode_prepared_tile(prepared_bytes)?;
+        let prepared = Prepared {
+            arena,
+            meta,
+            glyphs: None,
+            glyphs_drawn: 0,
+            glyph_seconds: 0.0,
+        };
+        self.loader.submit_external_prepared(T { z, x, y }, style_revision, prepared, seconds);
+        Ok(())
+    }
+
+    /// Submits a missing vector tile outcome from an external worker.
+    pub fn submit_external_missing_tile(&self, z: i32, x: i32, y: i32, style_revision: u64) {
+        self.loader.submit_external_missing(T { z, x, y }, style_revision);
+    }
+
+    /// Submits a failed vector tile outcome from an external worker.
+    pub fn submit_external_failed_tile(&self, z: i32, x: i32, y: i32, style_revision: u64, error: &str) {
+        self.loader.submit_external_failed(
+            T { z, x, y },
+            style_revision,
+            super::archive::ArchiveError::Unreachable(error.to_owned()),
+        );
+    }
+
+    /// Drains up to `max_jobs` pending terrain relief tile jobs for external workers.
+    pub fn drain_external_terrain_jobs(&self, max_jobs: usize) -> Vec<ExternalTerrainJob> {
+        self.relief.drain_external_jobs(max_jobs)
+    }
+
+    /// Submits a serialized decoded terrain tile (`IMTR`) from an external worker.
+    pub fn submit_external_decoded_terrain(&self, z: i32, x: i32, y: i32, terrain_bytes: &[u8]) -> Result<(), String> {
+        let (size, min_metres, max_metres, halves, occlusion) = decode_decoded_relief(terrain_bytes)?;
+        self.relief.submit_external_decoded(
+            T { z, x, y },
+            DecodedRelief { size, halves, occlusion, min_metres, max_metres },
+        );
+        Ok(())
+    }
+
+    /// Submits a missing terrain tile outcome from an external worker.
+    pub fn submit_external_missing_terrain(&self, z: i32, x: i32, y: i32) {
+        self.relief.submit_external_missing(T { z, x, y });
+    }
+
+    /// Submits a failed terrain tile outcome from an external worker.
+    pub fn submit_external_failed_terrain(&self, z: i32, x: i32, y: i32, error: &str) {
+        self.relief.submit_external_failed(
+            T { z, x, y },
+            super::archive::ArchiveError::Unreachable(error.to_owned()),
+        );
     }
 
     /// Configures or replaces the terrain relief source.
@@ -857,6 +951,7 @@ impl FlatTilesSubsystem {
             building_rise: None,
             pipelines,
             loader,
+            external_workers: false,
             resident: HashMap::new(),
             retry: TileRetryController::default(),
             started: Instant::now(),

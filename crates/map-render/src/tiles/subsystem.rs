@@ -607,8 +607,11 @@ impl FlatTilesSubsystem {
 
     /// Configures or replaces the terrain relief source.
     pub fn set_terrain_source(&mut self, settings: GroundReliefSettings, cache_dir: Option<&std::path::Path>) {
+        let ground_relief_from_zoom = ground_relief_from_zoom(&settings);
         self.relief.reconfigure(settings, cache_dir);
         self.relief_bind_groups.clear();
+        let parse = ParseSettings { ground_relief_from_zoom, ..self.loader.parse_settings() };
+        self.set_parse_settings(parse);
     }
 
     /// Ingests newly decoded terrain tiles into GPU `R16Float` textures.
@@ -1265,12 +1268,23 @@ impl FlatTilesSubsystem {
             for placement in ordered {
                 let tile = placement.place_in.tile;
                 let instance = self.record(context, tile, placement.place_in.wrap, 0.0, 0.0, 1.0);
-                let cells = grid_cells(tile.z);
-                self.ensure_grid(cells);
+                // The z=0 horizon backdrop only fills uncovered ground past the rings.
+                // Mark its stencil without writing depth in Pass 1 so its flat z=0 plane
+                // can never depth-occlude real relief tiles sitting below the camera datum.
+                if placement.source == HORIZON_BACKDROP_TILE && placement.displacement.is_none() {
+                    self.placement_draws.push((instance, stencil::reference(placement.source.z)));
+                    continue;
+                }
                 let relief = match (placement.displacement, placement.terrain) {
                     (Some(disp), Some(shad)) => Some(self.push_relief_uniform(context, tile, disp, shad)),
                     _ => None,
                 };
+                let cells = if relief.is_some() {
+                    super::loader::relief_flattening_grid(tile.z).max(16) as u32
+                } else {
+                    grid_cells(tile.z)
+                };
+                self.ensure_grid(cells);
                 self.relief_placement_draws.push(ReliefPlacementDraw { instance, stencil: stencil::reference(placement.source.z), cells, relief });
             }
         } else {
@@ -1904,12 +1918,26 @@ impl FlatTilesSubsystem {
     }
 
     fn encode_relief_placement(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.relief_placement_draws.is_empty() {
+        if self.relief_placement_draws.is_empty() && self.placement_draws.is_empty() {
             return;
         }
         pass.set_bind_group(0, &self.frame_group, &[]);
         if !self.is_webgl2 {
             pass.set_bind_group(1, &self.draws_group, &[]);
+        }
+
+        // Pass 0: mark the z=0 horizon backdrop stencil unconditionally without writing depth,
+        // so real relief tiles always overwrite its stencil whether above or below datum.
+        if !self.placement_draws.is_empty() {
+            pass.set_pipeline(&self.pipelines.placement);
+            for &(instance, reference) in &self.placement_draws {
+                let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, instance);
+                pass.set_stencil_reference(reference);
+                pass.draw(0..6, instances);
+            }
+        }
+        if self.relief_placement_draws.is_empty() {
+            return;
         }
         pass.set_bind_group(2, &self.pipelines.placement_empty_group, &[]);
 
@@ -2046,6 +2074,15 @@ impl FlatTilesSubsystem {
                 pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, instances);
             }
         }
+    }
+}
+
+/// Coarsest tile zoom to flatten & line-subdivide for ground relief, or `None` when disabled.
+pub(crate) fn ground_relief_from_zoom(settings: &GroundReliefSettings) -> Option<i32> {
+    if settings.is_enabled && !settings.terrain_url_template.is_empty() && settings.exaggeration > 0.0 {
+        Some(settings.appear_zoom.floor() as i32)
+    } else {
+        None
     }
 }
 

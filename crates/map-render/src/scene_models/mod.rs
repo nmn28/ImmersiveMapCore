@@ -8,6 +8,7 @@
 
 pub mod anchor;
 pub mod glb;
+pub mod meshopt;
 pub mod subsystem;
 
 pub use glb::SceneModelError;

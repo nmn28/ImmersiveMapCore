@@ -229,7 +229,17 @@ impl TileSettings {
     /// The tiles' loader, reading and parsing as `settings` say, the labels
     /// set with `labels` when there is a layout.
     fn loader(&self, settings: &MapSettings, labels: Option<std::sync::Arc<text_layout::TextLayout>>) -> TileLoader {
-        self.loader_for(&settings.tile_source, settings.overview.is_enabled, ParseSettings { style: settings.style.clone(), labels: settings.labels.clone(), trees_maximum_per_tile: 0 }, labels)
+        self.loader_for(
+            &settings.tile_source,
+            settings.overview.is_enabled,
+            ParseSettings {
+                style: settings.style.clone(),
+                labels: settings.labels.clone(),
+                trees_maximum_per_tile: 0,
+                ground_relief_from_zoom: crate::tiles::subsystem::ground_relief_from_zoom(&settings.ground_relief),
+            },
+            labels,
+        )
     }
 
     fn loader_for(&self, tile_source: &TileArchiveLocation, overview_enabled: bool, parse: ParseSettings, labels: Option<std::sync::Arc<text_layout::TextLayout>>) -> TileLoader {
@@ -703,6 +713,7 @@ impl MapEngine {
             style: self.style.clone(),
             labels: self.flat_tiles.label_settings(),
             trees_maximum_per_tile: trees_max,
+            ground_relief_from_zoom: crate::tiles::subsystem::ground_relief_from_zoom(&self.ground_relief_settings),
         };
         let loader = self.tile_settings.loader_for(&source, self.overview_settings.is_enabled, parse, self.text_layout.clone());
         self.flat_tiles.set_loader(loader);

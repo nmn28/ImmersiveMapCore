@@ -28,6 +28,13 @@ pub const ENDURE_KIT_TILE_INSTANCE_STRIDE: u64 = (ENDURE_KIT_TILE_INSTANCE_FLOAT
 pub const ENDURE_KIT_TILE_SLOT_BYTES: u64 = 256;
 /// Default LRU GPU memory cap for cached pack-building kit module meshes (48 MiB).
 pub const DEFAULT_KIT_MESH_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
+/// Coarsest camera zoom at which pack-building kit tiles draw (`trees.rs` pattern;
+/// procedural buildings cover far zoom below this).
+pub const KIT_MINIMUM_ZOOM: f64 = 14.5;
+/// Camera zoom at which pack-building kit tiles reach 100% instance density.
+pub const KIT_FULL_DENSITY_ZOOM: f64 = 16.5;
+/// Maximum distance from the camera eye (in metres) for drawing pack-building kit tiles/instances.
+pub const KIT_MAX_DRAW_DISTANCE_METRES: f32 = 600.0;
 /// Float count per ground water vertex (`pos3 + normal3 + color3 + material_id1`).
 pub const ENDURE_WATER_VERTEX_FLOATS: usize = 10;
 /// Byte stride per ground water vertex.
@@ -365,6 +372,9 @@ pub struct EndureGpuStats {
     pub kit_tile_instance_bytes: u64,
     pub kit_tile_count: u32,
     pub kit_instance_count: u32,
+    /// Pack-building kit instances actually scheduled to draw in the last frame
+    /// (after zoom thinning and 600 m tile AABB distance culling).
+    pub kit_drawn_instances_last_frame: u32,
     pub props_and_other_bytes: u64,
     pub total_bytes: u64,
 }

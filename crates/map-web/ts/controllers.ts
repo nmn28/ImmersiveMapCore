@@ -1290,6 +1290,7 @@ export class ImmersiveMapEndureController {
       kitTileInstanceBytes: 0,
       kitTileCount: 0,
       kitInstanceCount: 0,
+      kitDrawnInstancesLastFrame: 0,
       propsAndOtherBytes: 0,
       totalBytes: 0,
     };
@@ -1305,6 +1306,7 @@ export class ImmersiveMapEndureController {
         kitTileInstanceBytes: parsed.kitTileInstanceBytes ?? 0,
         kitTileCount: parsed.kitTileCount ?? 0,
         kitInstanceCount: parsed.kitInstanceCount ?? 0,
+        kitDrawnInstancesLastFrame: parsed.kitDrawnInstancesLastFrame ?? 0,
         propsAndOtherBytes: parsed.propsAndOtherBytes ?? 0,
         totalBytes: parsed.totalBytes ?? 0,
       };

@@ -1085,6 +1085,7 @@ struct EndureGpuStatsWire {
     kit_tile_instance_bytes: u64,
     kit_tile_count: u32,
     kit_instance_count: u32,
+    kit_drawn_instances_last_frame: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
 }
@@ -1099,6 +1100,7 @@ pub fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_tile_instance_bytes: stats.kit_tile_instance_bytes,
         kit_tile_count: stats.kit_tile_count,
         kit_instance_count: stats.kit_instance_count,
+        kit_drawn_instances_last_frame: stats.kit_drawn_instances_last_frame,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
     };
@@ -1367,6 +1369,7 @@ mod tests {
             kit_tile_instance_bytes: 384,
             kit_tile_count: 2,
             kit_instance_count: 6,
+            kit_drawn_instances_last_frame: 4,
             props_and_other_bytes: 512,
             total_bytes: 4200,
         };
@@ -1380,6 +1383,7 @@ mod tests {
         assert_eq!(parsed["kitTileInstanceBytes"], 384);
         assert_eq!(parsed["kitTileCount"], 2);
         assert_eq!(parsed["kitInstanceCount"], 6);
+        assert_eq!(parsed["kitDrawnInstancesLastFrame"], 4);
         assert_eq!(parsed["propsAndOtherBytes"], 512);
         assert_eq!(parsed["totalBytes"], 4200);
     }

@@ -37,7 +37,8 @@ use super::types::{
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
     ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
     EndureInstanceInput, EndureOverlayVolume, EndurePickKind, EndurePickResult,
-    EndurePrecipSpecies, EndureWeatherConfig, KitTileRange,
+    EndurePrecipSpecies, EndureWeatherConfig, KIT_FULL_DENSITY_ZOOM, KIT_MAX_DRAW_DISTANCE_METRES,
+    KIT_MINIMUM_ZOOM, KitTileRange,
 };
 
 const BUILDING_CAMERA_BYTES: u64 = 144;
@@ -417,13 +418,48 @@ impl KitModuleMesh {
     }
 }
 
+/// Linearly ramps drawn kit instance share from `0.25` at `KIT_MINIMUM_ZOOM` (14.5)
+/// to `1.0` at `KIT_FULL_DENSITY_ZOOM` (16.5), returning `0.0` below `KIT_MINIMUM_ZOOM`.
+pub fn kit_density_share(zoom: f64) -> f32 {
+    if zoom < KIT_MINIMUM_ZOOM {
+        return 0.0;
+    }
+    let span = (KIT_FULL_DENSITY_ZOOM - KIT_MINIMUM_ZOOM).max(1e-6);
+    let t = ((zoom - KIT_MINIMUM_ZOOM) / span).clamp(0.0, 1.0);
+    (0.25 + 0.75 * t) as f32
+}
+
+/// Prefix-slices one non-empty `KitTileRange` using `trees::instance_ranges` semantics:
+/// `ceil(count * share).clamp(1, count)` when `share > 0`, or `0` below `KIT_MINIMUM_ZOOM`.
+pub fn kit_thinned_count(instance_count: u32, share: f32) -> u32 {
+    if instance_count == 0 || share <= 0.0 {
+        return 0;
+    }
+    ((instance_count as f32 * share).ceil() as u32).clamp(1, instance_count)
+}
+
+/// Conservative half-extent padding (metres) added around instance origins when forming
+/// a kit tile's local AABB for 600 m distance culling.
+const KIT_TILE_AABB_PAD_METRES: f32 = 40.0;
+
 struct KitTileInstances {
     tile_lat: f64,
     tile_lng: f64,
     instance_buffer: wgpu::Buffer,
     instance_count: u32,
     ranges: Vec<KitTileRange>,
+    /// Tile-local Z-up AABB in metres around all instance origins (padded for building extents).
+    aabb_min_m: [f32; 3],
+    aabb_max_m: [f32; 3],
     byte_size: u64,
+}
+
+/// Per-frame draw schedule for one visible pack-building kit tile (post zoom-thinning & 600 m AABB cull).
+struct KitTileDraw {
+    tile_key: String,
+    slot_idx: u32,
+    /// `(range_index_into_tile_ranges, drawn_instance_count)`
+    thinned_ranges: Vec<(usize, u32)>,
 }
 
 fn create_kit_tile_uniforms(
@@ -530,6 +566,8 @@ pub struct EndureWorldSubsystem {
     kit_mesh_budget_bytes: u64,
     kit_module_clock: u64,
     kit_tiles: BTreeMap<String, KitTileInstances>,
+    kit_tile_draws: Vec<KitTileDraw>,
+    kit_drawn_instances_last_frame: u32,
 
     // Ground water tiles
     water_tile_layout: wgpu::BindGroupLayout,
@@ -1486,6 +1524,8 @@ impl EndureWorldSubsystem {
             kit_mesh_budget_bytes: DEFAULT_KIT_MESH_BUDGET_BYTES,
             kit_module_clock: 0,
             kit_tiles: BTreeMap::new(),
+            kit_tile_draws: Vec::new(),
+            kit_drawn_instances_last_frame: 0,
             water_tile_layout,
             water_camera_buffer,
             water_camera_group,
@@ -2001,6 +2041,28 @@ impl EndureWorldSubsystem {
             return;
         }
         let trimmed = &instances[..(total_instances as usize * ENDURE_KIT_TILE_INSTANCE_FLOATS)];
+        let mut aabb_min_m = [f32::INFINITY; 3];
+        let mut aabb_max_m = [f32::NEG_INFINITY; 3];
+        for inst in trimmed.chunks_exact(ENDURE_KIT_TILE_INSTANCE_FLOATS) {
+            let (tx, ty, tz) = (inst[3], inst[7], inst[11]);
+            if tx.is_finite() && ty.is_finite() && tz.is_finite() {
+                aabb_min_m[0] = aabb_min_m[0].min(tx);
+                aabb_min_m[1] = aabb_min_m[1].min(ty);
+                aabb_min_m[2] = aabb_min_m[2].min(tz);
+                aabb_max_m[0] = aabb_max_m[0].max(tx);
+                aabb_max_m[1] = aabb_max_m[1].max(ty);
+                aabb_max_m[2] = aabb_max_m[2].max(tz);
+            }
+        }
+        if !aabb_min_m[0].is_finite() {
+            aabb_min_m = [0.0; 3];
+            aabb_max_m = [0.0; 3];
+        } else {
+            for axis in 0..3 {
+                aabb_min_m[axis] -= KIT_TILE_AABB_PAD_METRES;
+                aabb_max_m[axis] += KIT_TILE_AABB_PAD_METRES;
+            }
+        }
         let bytes = f32_slice_as_bytes(trimmed);
         let byte_size = bytes.len() as u64;
         let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2022,6 +2084,8 @@ impl EndureWorldSubsystem {
                 instance_buffer,
                 instance_count: total_instances,
                 ranges: valid_ranges,
+                aabb_min_m,
+                aabb_max_m,
                 byte_size,
             },
         );
@@ -2040,7 +2104,9 @@ impl EndureWorldSubsystem {
     /// Clears all per-tile pack-building kit instance buffers.
     pub fn clear_kit_tile_instances(&mut self) {
         self.kit_tiles.clear();
+        self.kit_tile_draws.clear();
         self.kit_tile_uniform_slot_count = 0;
+        self.kit_drawn_instances_last_frame = 0;
         self.evict_kit_modules_if_over_budget(None);
     }
 
@@ -2229,6 +2295,7 @@ impl EndureWorldSubsystem {
             kit_tile_instance_bytes,
             kit_tile_count,
             kit_instance_count,
+            kit_drawn_instances_last_frame: self.kit_drawn_instances_last_frame,
             props_and_other_bytes,
             total_bytes,
         }
@@ -2604,23 +2671,56 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
         }
 
-        // 4b. Update dynamic-offset per-tile uniforms for tree-pattern pack-building kit tiles.
-        if self.kit_tiles.is_empty() {
+        // 4b. Update dynamic-offset per-tile uniforms & thinned draw list for pack-building kit tiles.
+        // Mirrors `trees.rs`: no draws below `KIT_MINIMUM_ZOOM` (14.5), linear density ramp 0.25..1.0
+        // over 14.5..16.5, and 600 m tile AABB cull against the camera eye.
+        self.kit_tile_draws.clear();
+        self.kit_drawn_instances_last_frame = 0;
+        let kit_share = kit_density_share(context.planning_zoom);
+        if self.kit_tiles.is_empty() || kit_share <= 0.0 {
             self.kit_tile_uniform_slot_count = 0;
         } else {
             self.kit_module_clock += 1;
             self.kit_tile_slots_scratch.clear();
-            let slots = self.kit_tiles.len() as u64;
-            self.kit_tile_slots_scratch
-                .reserve((slots * ENDURE_KIT_TILE_SLOT_BYTES) as usize);
-            for (slot_idx, tile) in self.kit_tiles.values().enumerate() {
-                for range in &tile.ranges {
+            let mut slot_idx = 0u32;
+            for (tile_key, tile) in &self.kit_tiles {
+                let (model, origin, tile_u) =
+                    tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+                let z_scale = model[10];
+                let min_w = [
+                    origin[0] + f64::from(tile.aabb_min_m[0]) * tile_u,
+                    origin[1] + f64::from(tile.aabb_min_m[1]) * tile_u,
+                    origin[2] + f64::from(tile.aabb_min_m[2]) * z_scale,
+                ];
+                let max_w = [
+                    origin[0] + f64::from(tile.aabb_max_m[0]) * tile_u,
+                    origin[1] + f64::from(tile.aabb_max_m[1]) * tile_u,
+                    origin[2] + f64::from(tile.aabb_max_m[2]) * z_scale,
+                ];
+                let dx = (eye[0] - eye[0].clamp(min_w[0], max_w[0])) * f64::from(meters_per_unit);
+                let dy = (eye[1] - eye[1].clamp(min_w[1], max_w[1])) * f64::from(meters_per_unit);
+                let dz = (eye[2] - eye[2].clamp(min_w[2], max_w[2])) * f64::from(meters_per_unit);
+                let aabb_dist_m = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
+                if aabb_dist_m > KIT_MAX_DRAW_DISTANCE_METRES {
+                    continue;
+                }
+
+                let mut thinned_ranges = Vec::with_capacity(tile.ranges.len());
+                let mut tile_drawn = 0u32;
+                for (range_idx, range) in tile.ranges.iter().enumerate() {
                     if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
                         module.last_used_frame = self.kit_module_clock;
                     }
+                    let drawn = kit_thinned_count(range.instance_count, kit_share);
+                    if drawn > 0 {
+                        thinned_ranges.push((range_idx, drawn));
+                        tile_drawn = tile_drawn.saturating_add(drawn);
+                    }
                 }
-                let (model, origin, tile_u) =
-                    tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+                if thinned_ranges.is_empty() {
+                    continue;
+                }
+
                 for &v in &model {
                     self.kit_tile_slots_scratch.extend_from_slice(&(v as f32).to_le_bytes());
                 }
@@ -2628,17 +2728,28 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     self.kit_tile_slots_scratch.extend_from_slice(&v.to_le_bytes());
                 }
                 self.kit_tile_slots_scratch
-                    .resize((slot_idx + 1) * ENDURE_KIT_TILE_SLOT_BYTES as usize, 0);
+                    .resize((slot_idx as usize + 1) * ENDURE_KIT_TILE_SLOT_BYTES as usize, 0);
+                self.kit_tile_draws.push(KitTileDraw {
+                    tile_key: tile_key.clone(),
+                    slot_idx,
+                    thinned_ranges,
+                });
+                self.kit_drawn_instances_last_frame =
+                    self.kit_drawn_instances_last_frame.saturating_add(tile_drawn);
+                slot_idx += 1;
             }
-            if slots * ENDURE_KIT_TILE_SLOT_BYTES > self.kit_tile_uniforms_buf.size() {
-                (self.kit_tile_uniforms_buf, self.kit_tile_uniforms_group) = create_kit_tile_uniforms(
-                    &self.device,
-                    &self.kit_tile_uniform_layout,
-                    slots.next_power_of_two(),
-                );
+            let slots = u64::from(slot_idx);
+            if slots > 0 {
+                if slots * ENDURE_KIT_TILE_SLOT_BYTES > self.kit_tile_uniforms_buf.size() {
+                    (self.kit_tile_uniforms_buf, self.kit_tile_uniforms_group) = create_kit_tile_uniforms(
+                        &self.device,
+                        &self.kit_tile_uniform_layout,
+                        slots.next_power_of_two(),
+                    );
+                }
+                queue.write_buffer(&self.kit_tile_uniforms_buf, 0, &self.kit_tile_slots_scratch);
             }
-            queue.write_buffer(&self.kit_tile_uniforms_buf, 0, &self.kit_tile_slots_scratch);
-            self.kit_tile_uniform_slot_count = slots as usize;
+            self.kit_tile_uniform_slot_count = slot_idx as usize;
         }
 
         // 5. Update ground water tiles.
@@ -2739,7 +2850,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
             return;
         }
         let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0)
-            || !self.kit_tiles.is_empty();
+            || !self.kit_tile_draws.is_empty();
         if has_kits {
             availability.scene_models_enabled = true;
         }
@@ -2797,26 +2908,23 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
                     }
                 }
-                if !self.kit_tiles.is_empty() && self.kit_tile_uniform_slot_count > 0 {
+                if !self.kit_tile_draws.is_empty() && self.kit_tile_uniform_slot_count > 0 {
                     pass.set_pipeline(&self.kit_tile_shadow_pipeline);
                     pass.set_bind_group(
                         0,
                         if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
                         &[],
                     );
-                    for (slot_idx, tile) in self
-                        .kit_tiles
-                        .values()
-                        .enumerate()
-                        .take(self.kit_tile_uniform_slot_count)
-                    {
+                    for draw in &self.kit_tile_draws {
+                        let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
                         pass.set_bind_group(
                             1,
                             &self.kit_tile_uniforms_group,
-                            &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                            &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
                         );
-                        for range in &tile.ranges {
-                            if range.instance_count == 0 {
+                        for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                            let Some(range) = tile.ranges.get(range_idx) else { continue };
+                            if drawn_count == 0 {
                                 continue;
                             }
                             let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
@@ -2825,12 +2933,12 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                 continue;
                             }
                             let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
-                            let to = u64::from(range.first_instance + range.instance_count)
+                            let to = u64::from(range.first_instance + drawn_count)
                                 * ENDURE_KIT_TILE_INSTANCE_STRIDE;
                             pass.set_vertex_buffer(0, module.vertex_slice());
                             pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
                             pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..total_indices, 0, 0..range.instance_count);
+                            pass.draw_indexed(0..total_indices, 0, 0..drawn_count);
                         }
                     }
                 }
@@ -2887,19 +2995,16 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
                     }
                 }
-                if !self.kit_tiles.is_empty() && self.kit_tile_uniform_slot_count > 0 {
+                if !self.kit_tile_draws.is_empty() && self.kit_tile_uniform_slot_count > 0 {
                     pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
                     let mut bound_std = false;
                     let mut any_night = false;
-                    for (slot_idx, tile) in self
-                        .kit_tiles
-                        .values()
-                        .enumerate()
-                        .take(self.kit_tile_uniform_slot_count)
-                    {
+                    for draw in &self.kit_tile_draws {
+                        let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
                         let mut tile_bound = false;
-                        for range in &tile.ranges {
-                            if range.instance_count == 0 {
+                        for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                            let Some(range) = tile.ranges.get(range_idx) else { continue };
+                            if drawn_count == 0 {
                                 continue;
                             }
                             let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
@@ -2918,7 +3023,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                 pass.set_bind_group(
                                     1,
                                     &self.kit_tile_uniforms_group,
-                                    &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                                    &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
                                 );
                                 tile_bound = true;
                             }
@@ -2931,29 +3036,26 @@ impl RenderSubsystem for EndureWorldSubsystem {
                             pass.set_bind_group(2, pal_group, &[]);
                             pass.set_vertex_buffer(0, module.vertex_slice());
                             let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
-                            let to = u64::from(range.first_instance + range.instance_count)
+                            let to = u64::from(range.first_instance + drawn_count)
                                 * ENDURE_KIT_TILE_INSTANCE_STRIDE;
                             pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
                             pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
                             pass.draw_indexed(
                                 module.std_index_start..module.std_index_start + module.std_index_count,
                                 0,
-                                0..range.instance_count,
+                                0..drawn_count,
                             );
                         }
                     }
                     if any_night {
                         pass.set_pipeline(&self.kit_tile_night_pipeline);
                         pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
-                        for (slot_idx, tile) in self
-                            .kit_tiles
-                            .values()
-                            .enumerate()
-                            .take(self.kit_tile_uniform_slot_count)
-                        {
+                        for draw in &self.kit_tile_draws {
+                            let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
                             let mut tile_bound = false;
-                            for range in &tile.ranges {
-                                if range.instance_count == 0 {
+                            for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                                let Some(range) = tile.ranges.get(range_idx) else { continue };
+                                if drawn_count == 0 {
                                     continue;
                                 }
                                 let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
@@ -2964,7 +3066,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                     pass.set_bind_group(
                                         1,
                                         &self.kit_tile_uniforms_group,
-                                        &[(slot_idx as u32) * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                                        &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
                                     );
                                     tile_bound = true;
                                 }
@@ -2978,7 +3080,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                 pass.set_vertex_buffer(0, module.vertex_slice());
                                 let from =
                                     u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
-                                let to = u64::from(range.first_instance + range.instance_count)
+                                let to = u64::from(range.first_instance + drawn_count)
                                     * ENDURE_KIT_TILE_INSTANCE_STRIDE;
                                 pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
                                 pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
@@ -2986,7 +3088,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                     module.night_index_start
                                         ..module.night_index_start + module.night_index_count,
                                     0,
-                                    0..range.instance_count,
+                                    0..drawn_count,
                                 );
                             }
                         }

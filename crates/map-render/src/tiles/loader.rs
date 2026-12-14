@@ -103,6 +103,28 @@ pub struct ParseSettings {
     /// The most trees a tile stands, 0 for none: trees off, or no tree
     /// model to draw them with.
     pub trees_maximum_per_tile: i32,
+    /// Coarsest tile zoom flattened and line-subdivided for 3D ground relief,
+    /// or `None` when ground relief is disabled.
+    pub ground_relief_from_zoom: Option<i32>,
+}
+
+/// Flattening grid cells per tile side for ground relief (matching upstream
+/// `day.json` / `night.json` `tiles.groundFlattening`).
+pub fn relief_flattening_grid(tile_zoom: i32) -> i32 {
+    match tile_zoom {
+        0 | 1 => 64,
+        2 | 3 => 32,
+        9..=12 => 128,
+        13 => 64,
+        14 => 32,
+        _ => 16,
+    }
+}
+
+fn relief_flattening_grid_by_tile_zoom() -> std::collections::BTreeMap<i32, i32> {
+    [(0, 64), (1, 64), (2, 32), (3, 32), (9, 128), (10, 128), (11, 128), (12, 128), (13, 64), (14, 32)]
+        .into_iter()
+        .collect()
 }
 
 pub struct Landed {
@@ -178,6 +200,14 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
     let decisions = TileLabelDecisions::new(runtime.style.as_ref(), coverage, &settings.labels.language, settings.labels.fallback_policy);
     let options = TileParseOptions {
         building_deepest_source_zoom: Some(deepest_zoom),
+        ground_flattening_from_tile_zoom: settings.ground_relief_from_zoom,
+        ground_flattening_grid: 16,
+        ground_flattening_grid_by_tile_zoom: if settings.ground_relief_from_zoom.is_some() {
+            relief_flattening_grid_by_tile_zoom()
+        } else {
+            std::collections::BTreeMap::new()
+        },
+        ground_relief_enabled: settings.ground_relief_from_zoom.is_some(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(super::buildings::MINIMUM_SOURCE_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
         ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)

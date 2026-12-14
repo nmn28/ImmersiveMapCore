@@ -17,6 +17,8 @@
 
 override kForceNightLit: bool = false;
 
+const kKitMaxDrawDistanceMetres: f32 = 600.0;
+
 struct EndureBuildingCamera {
     projectionView: mat4x4f,
     // xyz = camera eye in render world units, w = metersPerWorldUnit.
@@ -103,13 +105,20 @@ fn vs_main(in: KitTileVertexIn) -> KitTileVertexOut {
     let localNormal = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-6);
 
     let worldPos4 = tile.model * vec4f(localPos, 1.0);
+    let instOriginWorld = tile.model * vec4f(in.instRow0.w, in.instRow1.w, in.instRow2.w, 1.0);
+    let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    let instDistMetres = length(instOriginWorld.xyz - camera.cameraPos.xyz) * metersPerUnit;
     var flags = u32(max(in.instMeta.x, 0.0) + 0.5);
     if (det < 0.0) {
         flags = flags | 0x80000000u;
     }
 
     var out: KitTileVertexOut;
-    out.clipPos = camera.projectionView * worldPos4;
+    if (instDistMetres > kKitMaxDrawDistanceMetres) {
+        out.clipPos = vec4f(0.0, 0.0, 2.0, 1.0);
+    } else {
+        out.clipPos = camera.projectionView * worldPos4;
+    }
     out.worldPos = worldPos4.xyz;
     out.worldNormal = localNormal;
     out.uv = in.uv;
@@ -212,6 +221,11 @@ fn vs_shadow(
         dot(instRow2.xyz, pos) + instRow2.w,
     );
     let worldPos = tile.model * vec4f(localPos, 1.0);
+    let instOriginWorld = tile.model * vec4f(instRow0.w, instRow1.w, instRow2.w, 1.0);
+    let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
+    if (length(instOriginWorld.xyz - camera.cameraPos.xyz) * metersPerUnit > kKitMaxDrawDistanceMetres) {
+        return vec4f(0.0, 0.0, 2.0, 1.0);
+    }
     let clip = camera.lightProjectionView * worldPos;
     return vec4f(clip.xy, clamp(clip.z, 0.0, clip.w), clip.w);
 }

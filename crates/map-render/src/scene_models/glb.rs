@@ -8,10 +8,13 @@
 //! skin joint counts, and embedded `baseColorTexture` images (PNG, JPEG, WebP)
 //! into canonical 56-byte interleaved skinned vertices.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Cursor;
 
 use serde::Deserialize;
+
+use super::meshopt;
 
 /// Stride of one interleaved skinned vertex (`SkinnedSceneModelVertexIn`):
 /// position (12B) + normal (12B) + uv (8B) + joints u16x4 (8B) + weights f32x4 (16B) = 56B.
@@ -103,6 +106,14 @@ struct GltfRoot {
     accessors: Vec<GltfAccessor>,
     #[serde(default)]
     buffer_views: Vec<GltfBufferView>,
+    #[serde(default)]
+    buffers: Vec<GltfBuffer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GltfBuffer {
+    uri: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +172,20 @@ struct GltfPbr {
 #[derive(Deserialize)]
 struct GltfTextureInfo {
     index: usize,
+    #[serde(default)]
+    extensions: Option<GltfTextureInfoExtensions>,
+}
+
+#[derive(Deserialize)]
+struct GltfTextureInfoExtensions {
+    #[serde(rename = "KHR_texture_transform")]
+    texture_transform: Option<GltfTextureTransform>,
+}
+
+#[derive(Deserialize)]
+struct GltfTextureTransform {
+    offset: Option<[f32; 2]>,
+    scale: Option<[f32; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -194,9 +219,34 @@ struct GltfAccessor {
 #[serde(rename_all = "camelCase")]
 struct GltfBufferView {
     #[serde(default)]
+    buffer: usize,
+    #[serde(default)]
     byte_offset: usize,
     byte_length: usize,
     byte_stride: Option<usize>,
+    #[serde(default)]
+    extensions: Option<GltfBufferViewExtensions>,
+}
+
+#[derive(Deserialize)]
+struct GltfBufferViewExtensions {
+    #[serde(rename = "EXT_meshopt_compression")]
+    meshopt_compression: Option<GltfMeshoptCompression>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GltfMeshoptCompression {
+    #[serde(default)]
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: usize,
+    count: usize,
+    mode: String,
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, SceneModelError> {
@@ -234,9 +284,94 @@ fn type_component_count(accessor_type: &str) -> Result<usize, SceneModelError> {
     }
 }
 
+fn resolve_buffers<'a>(root: &GltfRoot, bin: &'a [u8]) -> Result<Vec<Option<Cow<'a, [u8]>>>, SceneModelError> {
+    if root.buffers.is_empty() {
+        return Ok(vec![Some(Cow::Borrowed(bin))]);
+    }
+    let mut out = Vec::with_capacity(root.buffers.len());
+    for (idx, buf) in root.buffers.iter().enumerate() {
+        if let Some(uri) = &buf.uri {
+            if let Some((header, payload)) = uri.strip_prefix("data:").and_then(|r| r.split_once(','))
+                && header.ends_with(";base64")
+            {
+                let decoded = decode_base64(payload)?;
+                out.push(Some(Cow::Owned(decoded)));
+            } else {
+                out.push(None);
+            }
+        } else if idx == 0 && !bin.is_empty() {
+            out.push(Some(Cow::Borrowed(bin)));
+        } else {
+            // EXT_meshopt_compression fallback placeholder buffer (no URI, no BIN chunk).
+            out.push(None);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_buffer_views<'a>(
+    root: &GltfRoot,
+    buffers: &'a [Option<Cow<'a, [u8]>>],
+) -> Result<Vec<Option<Cow<'a, [u8]>>>, SceneModelError> {
+    let mut views = Vec::with_capacity(root.buffer_views.len());
+    for (bv_idx, bv) in root.buffer_views.iter().enumerate() {
+        if let Some(ext) = bv.extensions.as_ref().and_then(|e| e.meshopt_compression.as_ref()) {
+            let src_buf = buffers
+                .get(ext.buffer)
+                .and_then(|b| b.as_deref())
+                .ok_or_else(|| {
+                    SceneModelError::InvalidGlb(format!(
+                        "bufferView {bv_idx}: EXT_meshopt_compression references missing buffer {}",
+                        ext.buffer
+                    ))
+                })?;
+            let end = ext.byte_offset.checked_add(ext.byte_length).ok_or_else(|| {
+                SceneModelError::InvalidGlb(format!(
+                    "bufferView {bv_idx}: EXT_meshopt_compression offset overflow"
+                ))
+            })?;
+            let encoded = src_buf.get(ext.byte_offset..end).ok_or_else(|| {
+                SceneModelError::InvalidGlb(format!(
+                    "bufferView {bv_idx}: EXT_meshopt_compression slice {}..{end} exceeds buffer len {}",
+                    ext.byte_offset,
+                    src_buf.len()
+                ))
+            })?;
+            let decoded = meshopt::decode_gltf_buffer(
+                ext.count,
+                ext.byte_stride,
+                encoded,
+                &ext.mode,
+                ext.filter.as_deref(),
+            )
+            .map_err(|why| {
+                SceneModelError::InvalidGlb(format!(
+                    "bufferView {bv_idx}: EXT_meshopt_compression decode failed: {why}"
+                ))
+            })?;
+            views.push(Some(Cow::Owned(decoded)));
+        } else if let Some(src_buf) = buffers.get(bv.buffer).and_then(|b| b.as_deref()) {
+            let end = bv.byte_offset.checked_add(bv.byte_length).ok_or_else(|| {
+                SceneModelError::InvalidGlb(format!("bufferView {bv_idx}: offset overflow"))
+            })?;
+            let slice = src_buf.get(bv.byte_offset..end).ok_or_else(|| {
+                SceneModelError::InvalidGlb(format!(
+                    "bufferView {bv_idx}: buffer slice {}..{end} exceeds BIN len {}",
+                    bv.byte_offset,
+                    src_buf.len()
+                ))
+            })?;
+            views.push(Some(Cow::Borrowed(slice)));
+        } else {
+            views.push(None);
+        }
+    }
+    Ok(views)
+}
+
 fn accessor_slice<'a>(
     root: &'a GltfRoot,
-    bin: &'a [u8],
+    views: &'a [Option<Cow<'a, [u8]>>],
     accessor_index: usize,
 ) -> Result<(&'a GltfAccessor, &'a [u8], usize), SceneModelError> {
     let acc = root
@@ -250,6 +385,10 @@ fn accessor_slice<'a>(
         .buffer_views
         .get(bv_index)
         .ok_or_else(|| SceneModelError::InvalidJson(format!("missing bufferView {bv_index}")))?;
+    let view_bytes = views
+        .get(bv_index)
+        .and_then(|v| v.as_deref())
+        .ok_or_else(|| SceneModelError::InvalidGlb(format!("bufferView {bv_index} has no backing data")))?;
     let comp_size = component_byte_size(acc.component_type)?;
     let comp_count = type_component_count(&acc.accessor_type)?;
     let elem_size = comp_size * comp_count;
@@ -257,18 +396,20 @@ fn accessor_slice<'a>(
     if stride < elem_size {
         return Err(SceneModelError::InvalidJson("bufferView byteStride smaller than element size".to_owned()));
     }
-    let start = bv.byte_offset.checked_add(acc.byte_offset).ok_or_else(|| SceneModelError::InvalidGlb("offset overflow".to_owned()))?;
+    let start = acc.byte_offset;
     let needed = if acc.count == 0 {
         0
     } else {
         (acc.count - 1).checked_mul(stride).and_then(|v| v.checked_add(elem_size)).ok_or_else(|| SceneModelError::InvalidGlb("length overflow".to_owned()))?
     };
-    let bv_end = bv.byte_offset.checked_add(bv.byte_length).ok_or_else(|| SceneModelError::InvalidGlb("bufferView overflow".to_owned()))?;
     let end = start.checked_add(needed).ok_or_else(|| SceneModelError::InvalidGlb("accessor end overflow".to_owned()))?;
-    if end > bv_end || end > bin.len() {
-        return Err(SceneModelError::InvalidGlb(format!("accessor {accessor_index} out of BIN bounds")));
+    if end > view_bytes.len() {
+        return Err(SceneModelError::InvalidGlb(format!(
+            "accessor {accessor_index} ({start}..{end}) out of bufferView {bv_index} bounds (len {})",
+            view_bytes.len()
+        )));
     }
-    Ok((acc, &bin[start..end], stride))
+    Ok((acc, &view_bytes[start..end], stride))
 }
 
 fn read_component_as_f32(data: &[u8], offset: usize, component_type: u32, normalized: bool) -> f32 {
@@ -304,8 +445,8 @@ fn read_component_as_u32(data: &[u8], offset: usize, component_type: u32) -> u32
     }
 }
 
-fn read_vec3_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<Vec<[f32; 3]>, SceneModelError> {
-    let (acc, slice, stride) = accessor_slice(root, bin, accessor_index)?;
+fn read_vec3_f32(root: &GltfRoot, views: &[Option<Cow<'_, [u8]>>], accessor_index: usize) -> Result<Vec<[f32; 3]>, SceneModelError> {
+    let (acc, slice, stride) = accessor_slice(root, views, accessor_index)?;
     let comp_size = component_byte_size(acc.component_type)?;
     let mut out = Vec::with_capacity(acc.count);
     for i in 0..acc.count {
@@ -319,8 +460,8 @@ fn read_vec3_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<V
     Ok(out)
 }
 
-fn read_vec2_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<Vec<[f32; 2]>, SceneModelError> {
-    let (acc, slice, stride) = accessor_slice(root, bin, accessor_index)?;
+fn read_vec2_f32(root: &GltfRoot, views: &[Option<Cow<'_, [u8]>>], accessor_index: usize) -> Result<Vec<[f32; 2]>, SceneModelError> {
+    let (acc, slice, stride) = accessor_slice(root, views, accessor_index)?;
     let comp_size = component_byte_size(acc.component_type)?;
     let mut out = Vec::with_capacity(acc.count);
     for i in 0..acc.count {
@@ -333,8 +474,8 @@ fn read_vec2_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<V
     Ok(out)
 }
 
-fn read_joints_u16(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<Vec<[u16; 4]>, SceneModelError> {
-    let (acc, slice, stride) = accessor_slice(root, bin, accessor_index)?;
+fn read_joints_u16(root: &GltfRoot, views: &[Option<Cow<'_, [u8]>>], accessor_index: usize) -> Result<Vec<[u16; 4]>, SceneModelError> {
+    let (acc, slice, stride) = accessor_slice(root, views, accessor_index)?;
     let comp_size = component_byte_size(acc.component_type)?;
     let mut out = Vec::with_capacity(acc.count);
     for i in 0..acc.count {
@@ -349,8 +490,8 @@ fn read_joints_u16(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result
     Ok(out)
 }
 
-fn read_weights_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<Vec<[f32; 4]>, SceneModelError> {
-    let (acc, slice, stride) = accessor_slice(root, bin, accessor_index)?;
+fn read_weights_f32(root: &GltfRoot, views: &[Option<Cow<'_, [u8]>>], accessor_index: usize) -> Result<Vec<[f32; 4]>, SceneModelError> {
+    let (acc, slice, stride) = accessor_slice(root, views, accessor_index)?;
     let comp_size = component_byte_size(acc.component_type)?;
     let normalized = acc.normalized || acc.component_type == COMPONENT_U8 || acc.component_type == COMPONENT_U16;
     let mut out = Vec::with_capacity(acc.count);
@@ -366,8 +507,8 @@ fn read_weights_f32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Resul
     Ok(out)
 }
 
-fn read_indices_u32(root: &GltfRoot, bin: &[u8], accessor_index: usize) -> Result<Vec<u32>, SceneModelError> {
-    let (acc, slice, stride) = accessor_slice(root, bin, accessor_index)?;
+fn read_indices_u32(root: &GltfRoot, views: &[Option<Cow<'_, [u8]>>], accessor_index: usize) -> Result<Vec<u32>, SceneModelError> {
+    let (acc, slice, stride) = accessor_slice(root, views, accessor_index)?;
     let mut out = Vec::with_capacity(acc.count);
     for i in 0..acc.count {
         out.push(read_component_as_u32(slice, i * stride, acc.component_type));
@@ -547,19 +688,18 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
     let json_bytes = json_slice.ok_or_else(|| SceneModelError::InvalidGlb("missing JSON chunk".to_owned()))?;
     let root: GltfRoot = serde_json::from_slice(json_bytes).map_err(|e| SceneModelError::InvalidJson(e.to_string()))?;
 
+    // Resolve buffers and bufferViews (including EXT_meshopt_compression).
+    let buffers = resolve_buffers(&root, bin_slice)?;
+    let views = resolve_buffer_views(&root, &buffers)?;
+
     // Decode embedded images.
     let mut images = Vec::with_capacity(root.images.len());
     for img in &root.images {
         let decoded = if let Some(bv_idx) = img.buffer_view {
-            if let Some(bv) = root.buffer_views.get(bv_idx) {
-                let end = bv.byte_offset.saturating_add(bv.byte_length);
-                if end <= bin_slice.len() {
-                    decode_image_bytes(&bin_slice[bv.byte_offset..end], img.mime_type.as_deref())
-                        .map_err(|why| log::warn!("skipping scene model texture: {why}"))
-                        .ok()
-                } else {
-                    None
-                }
+            if let Some(raw) = views.get(bv_idx).and_then(|v| v.as_deref()) {
+                decode_image_bytes(raw, img.mime_type.as_deref())
+                    .map_err(|why| log::warn!("skipping scene model texture: {why}"))
+                    .ok()
             } else {
                 None
             }
@@ -645,30 +785,47 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
             let Some(&pos_acc) = prim.attributes.get("POSITION") else {
                 continue;
             };
-            let positions = read_vec3_f32(&root, bin_slice, pos_acc)?;
+            let positions = read_vec3_f32(&root, &views, pos_acc)?;
             if positions.is_empty() {
                 continue;
             }
             let count = positions.len();
             let normals = match prim.attributes.get("NORMAL") {
-                Some(&acc) => read_vec3_f32(&root, bin_slice, acc)?,
+                Some(&acc) => read_vec3_f32(&root, &views, acc)?,
                 None => vec![[0.0, 1.0, 0.0]; count],
             };
+            let mat = prim.material.and_then(|mi| root.materials.get(mi));
+            let uv_xform = mat
+                .and_then(|m| m.pbr_metallic_roughness.as_ref())
+                .and_then(|pbr| pbr.base_color_texture.as_ref())
+                .and_then(|info| info.extensions.as_ref())
+                .and_then(|ext| ext.texture_transform.as_ref());
             let uvs = match prim.attributes.get("TEXCOORD_0") {
-                Some(&acc) => read_vec2_f32(&root, bin_slice, acc)?,
+                Some(&acc) => {
+                    let mut raw_uvs = read_vec2_f32(&root, &views, acc)?;
+                    if let Some(tt) = uv_xform {
+                        let off = tt.offset.unwrap_or([0.0, 0.0]);
+                        let scl = tt.scale.unwrap_or([1.0, 1.0]);
+                        for uv in &mut raw_uvs {
+                            uv[0] = off[0] + uv[0] * scl[0];
+                            uv[1] = off[1] + uv[1] * scl[1];
+                        }
+                    }
+                    raw_uvs
+                }
                 None => vec![[0.0, 0.0]; count],
             };
             let has_joints = prim.attributes.contains_key("JOINTS_0") && prim.attributes.contains_key("WEIGHTS_0");
             let joints = match prim.attributes.get("JOINTS_0") {
-                Some(&acc) => read_joints_u16(&root, bin_slice, acc)?,
+                Some(&acc) => read_joints_u16(&root, &views, acc)?,
                 None => vec![[0u16; 4]; count],
             };
             let weights = match prim.attributes.get("WEIGHTS_0") {
-                Some(&acc) => read_weights_f32(&root, bin_slice, acc)?,
+                Some(&acc) => read_weights_f32(&root, &views, acc)?,
                 None => vec![[1.0, 0.0, 0.0, 0.0]; count],
             };
             let indices = match prim.indices {
-                Some(acc) => read_indices_u32(&root, bin_slice, acc)?,
+                Some(acc) => read_indices_u32(&root, &views, acc)?,
                 None => (0..count as u32).collect(),
             };
             if indices.is_empty() {
@@ -699,7 +856,6 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
                 }
             }
 
-            let mat = prim.material.and_then(|mi| root.materials.get(mi));
             let base_color = mat
                 .and_then(|m| m.pbr_metallic_roughness.as_ref())
                 .and_then(|pbr| pbr.base_color_factor)

@@ -451,6 +451,7 @@ export interface EndureGpuStats {
   readonly kitTileInstanceBytes: number;
   readonly kitTileCount: number;
   readonly kitInstanceCount: number;
+  readonly kitDrawnInstancesLastFrame: number;
   readonly propsAndOtherBytes: number;
   readonly totalBytes: number;
 }

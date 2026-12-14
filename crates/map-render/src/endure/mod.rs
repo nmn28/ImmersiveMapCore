@@ -930,4 +930,92 @@ mod tests {
         assert!(engine.remove_procedural_building_tile("b-tile-0"));
         assert!(engine.remove_ground_water_tile("w-tile-0"));
     }
+
+    #[test]
+    fn kit_tiles_thin_by_zoom_and_cull_beyond_600m() {
+        use super::subsystem::{kit_density_share, kit_thinned_count};
+        // Unit check on trees.rs-style linear density ramp [14.5..16.5] -> [0.25..1.0].
+        assert_eq!(kit_density_share(14.0), 0.0);
+        assert_eq!(kit_density_share(14.49), 0.0);
+        assert!((kit_density_share(14.5) - 0.25).abs() < 1e-6);
+        assert!((kit_density_share(15.0) - 0.4375).abs() < 1e-6);
+        assert!((kit_density_share(15.5) - 0.625).abs() < 1e-6);
+        assert!((kit_density_share(16.0) - 0.8125).abs() < 1e-6);
+        assert!((kit_density_share(16.5) - 1.0).abs() < 1e-6);
+        assert!((kit_density_share(17.0) - 1.0).abs() < 1e-6);
+        assert_eq!(kit_thinned_count(16, 0.0), 0);
+        assert_eq!(kit_thinned_count(16, 0.25), 4);
+        assert_eq!(kit_thinned_count(16, 0.4375), 7);
+        assert_eq!(kit_thinned_count(16, 0.8125), 13);
+        assert_eq!(kit_thinned_count(16, 1.0), 16);
+        assert_eq!(kit_thinned_count(1, 0.25), 1, "at least 1 instance kept per non-empty range");
+
+        let settings = crate::MapSettings::day("en");
+        let tiles = crate::TileSettings::new(None);
+        let mut engine = match pollster::block_on(crate::MapEngine::offscreen(256, 256, &tiles, &settings)) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let mod_verts: Vec<f32> = vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            6.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+            3.0, 6.0, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0,
+        ];
+        engine.register_kit_module("mod-a".to_owned(), "default".to_owned(), &mod_verts, &[0, 1, 2], &[]);
+
+        // Near tile right under the camera (16 instances).
+        let mut near_instances = Vec::with_capacity(16 * ENDURE_KIT_TILE_INSTANCE_FLOATS);
+        for i in 0..16 {
+            let x = (i % 4) as f32 * 8.0 - 12.0;
+            let y = (i / 4) as f32 * 8.0 - 12.0;
+            near_instances.extend_from_slice(&[
+                1.0, 0.0, 0.0, x,
+                0.0, 1.0, 0.0, y,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, (i + 1) as f32 * 0.01, 0.0, 0.0,
+            ]);
+        }
+        engine.upsert_kit_tile_instances(
+            "near".to_owned(),
+            37.4005,
+            -122.1102,
+            &near_instances,
+            vec![KitTileRange {
+                module_key: "mod-a".to_owned(),
+                first_instance: 0,
+                instance_count: 16,
+            }],
+        );
+        // Far tile ~2 km north (well beyond KIT_MAX_DRAW_DISTANCE_METRES = 600 m).
+        engine.upsert_kit_tile_instances(
+            "far".to_owned(),
+            37.4205,
+            -122.1102,
+            &near_instances,
+            vec![KitTileRange {
+                module_key: "mod-a".to_owned(),
+                first_instance: 0,
+                instance_count: 16,
+            }],
+        );
+
+        // Below minimum zoom (14.0 < 14.5): 0 drawn instances.
+        engine.set_camera_position(37.4005, -122.1102, 14.0, 0.0, 0.7).unwrap();
+        engine.render().unwrap();
+        assert_eq!(engine.endure_gpu_stats().kit_drawn_instances_last_frame, 0);
+
+        // z15.0: far tile culled (>600m); near tile thinned to ceil(16 * 0.4375) = 7?
+        // Wait: at z15.0 camera eye height can be >600m if pitch=0; with pitch=60° eye dist at z15 is ~550m?
+        // Check with pitch=60° at z15.5, z16.0, z17.0 so camera eye is within 600m of the near tile!
+        engine.set_camera_position(37.4005, -122.1102, 16.0, 0.0, 0.9).unwrap();
+        engine.render().unwrap();
+        let drawn_z16 = engine.endure_gpu_stats().kit_drawn_instances_last_frame;
+        assert_eq!(drawn_z16, 13, "z16 should draw ceil(16 * 0.8125) = 13 from near tile and 0 from 2km far tile");
+
+        engine.set_camera_position(37.4005, -122.1102, 17.0, 0.0, 0.9).unwrap();
+        engine.render().unwrap();
+        let drawn_z17 = engine.endure_gpu_stats().kit_drawn_instances_last_frame;
+        assert_eq!(drawn_z17, 16, "z17 (>= 16.5) should draw 100% (16) from near tile and 0 from 2km far tile");
+        assert!(drawn_z16 < drawn_z17);
+    }
 }

@@ -1602,4 +1602,347 @@ mod tests {
             assert!(engine.has_kit_module(&format!("pack-bay:{id}")), "re-registered PA module {id} must be resident");
         }
     }
+
+    fn run_kit_tower_night_window_case(is_webgl2: bool) {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = match pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+            160,
+            160,
+            &tiles,
+            &settings,
+            is_webgl2,
+        )) {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping tower night window test (webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(err) => panic!("failed to create offscreen engine (webgl2={is_webgl2}): {err}"),
+        };
+
+        // Pitched camera looking North toward a 24m x 64m vertical glass curtain-wall tower facade.
+        engine.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 1.05).expect("camera");
+        engine.set_frame_time(Some(1.0));
+        engine.set_shadows_enabled(false);
+
+        let night_10pm = EndureEnvironmentConfig {
+            night: 1.0,
+            sun_color: [0.0, 0.0, 0.0],
+            ambient_color: [0.10, 0.12, 0.18],
+            local_hour: 22.0,
+            ..Default::default()
+        };
+        engine.set_endure_environment(night_10pm);
+        engine.render().expect("baseline");
+        let baseline = engine.read_pixels().expect("baseline pixels");
+
+        // Dark curtain-wall glass palette swatch.
+        let palette_rgba: [u8; 16] = [
+            48, 60, 82, 255,  48, 60, 82, 255,
+            48, 60, 82, 255,  48, 60, 82, 255,
+        ];
+        engine.set_kit_palette_rgba("pack-city".to_owned(), &palette_rgba, 2, 2);
+
+        // Tall vertical glass curtain-wall facade in night_indices (`kForceNightLit = true`):
+        // x in [-12, 12] (9+ window columns at 2.5m), z in [0, 64] (20 floors at 3.2m), facing South (0, -1, 0).
+        let kv = |x: f32, y: f32, z: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, -1.0, 0.0, 0.5, 0.5]
+        };
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&kv(-12.0, 0.0, 0.0));
+        verts.extend_from_slice(&kv(12.0, 0.0, 0.0));
+        verts.extend_from_slice(&kv(12.0, 0.0, 64.0));
+        verts.extend_from_slice(&kv(-12.0, 0.0, 64.0));
+        let night_idx = [0u32, 1, 2, 0, 2, 3];
+        engine.register_kit_module(
+            "pack-city:glass-tower".to_owned(),
+            "pack-city".to_owned(),
+            &verts,
+            &[],
+            &night_idx,
+        );
+
+        #[rustfmt::skip]
+        let instances: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 1.5,
+            0.0, 1.0, 0.0, 12.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.42, 0.0, 0.0,
+        ];
+        engine.upsert_kit_tile_instances(
+            "15/17089/11641".to_owned(),
+            46.0207,
+            7.7491,
+            &instances,
+            vec![KitTileRange {
+                module_key: "pack-city:glass-tower".to_owned(),
+                first_instance: 0,
+                instance_count: 1,
+            }],
+        );
+
+        engine.set_endure_environment(night_10pm);
+        engine.render().expect("tower night 10pm");
+        let pixels_10pm = engine.read_pixels().expect("10pm pixels");
+
+        let classify = |pixels: &[u8]| -> (usize, usize, usize) {
+            let mut facade = 0usize;
+            let mut lit = 0usize;
+            let mut unlit = 0usize;
+            for (px, bg) in pixels.chunks_exact(4).zip(baseline.chunks_exact(4)) {
+                if px[0].abs_diff(bg[0]) > 2
+                    || px[1].abs_diff(bg[1]) > 2
+                    || px[2].abs_diff(bg[2]) > 2
+                {
+                    facade += 1;
+                    let max_c = px[0].max(px[1]).max(px[2]);
+                    if max_c >= 150 {
+                        lit += 1;
+                    } else if max_c <= 115 && px[2] >= px[0] {
+                        unlit += 1;
+                    }
+                }
+            }
+            (facade, lit, unlit)
+        };
+
+        let (facade_10pm, lit_10pm, unlit_10pm) = classify(&pixels_10pm);
+        let lit_share_10pm = (lit_10pm as f64) / (facade_10pm.max(1) as f64);
+
+        // Late-night thinning at 2:00 AM (`local_hour = 2.0` -> `h = 26.0`, litShare * 0.3).
+        let night_2am = EndureEnvironmentConfig { local_hour: 2.0, ..night_10pm };
+        engine.set_endure_environment(night_2am);
+        engine.render().expect("tower night 2am");
+        let pixels_2am = engine.read_pixels().expect("2am pixels");
+        let (facade_2am, lit_2am, unlit_2am) = classify(&pixels_2am);
+        let lit_share_2am = (lit_2am as f64) / (facade_2am.max(1) as f64);
+
+        let backend = if is_webgl2 { "WebGL2" } else { "WebGPU" };
+        eprintln!(
+            "[TOWER_NIGHT_AUDIT] {backend}: 22:00 facade={facade_10pm}px lit={lit_10pm}px ({:.1}%) unlit_glass={unlit_10pm}px | 02:00 lit={lit_2am}px ({:.1}%) unlit_glass={unlit_2am}px",
+            lit_share_10pm * 100.0,
+            lit_share_2am * 100.0,
+        );
+
+        assert!(facade_10pm >= 200, "{backend}: expected >= 200 tower facade pixels, got {facade_10pm}");
+        assert!(lit_10pm > 0, "{backend}: expected some lit window cells at 22:00");
+        assert!(unlit_10pm > lit_10pm, "{backend}: expected majority unlit dark glass (unlit={unlit_10pm}, lit={lit_10pm})");
+        assert!(
+            (0.05..=0.55).contains(&lit_share_10pm),
+            "{backend}: expected lit window share in 5%..55% (not solid yellow!), got {:.1}%",
+            lit_share_10pm * 100.0
+        );
+        assert!(
+            lit_2am < lit_10pm,
+            "{backend}: expected late-night thinning at 02:00 ({lit_2am}) < 22:00 ({lit_10pm})"
+        );
+    }
+
+    #[test]
+    fn offscreen_kit_tower_night_windows_not_solid_yellow_webgpu_and_webgl2() {
+        run_kit_tower_night_window_case(false);
+        run_kit_tower_night_window_case(true);
+    }
+
+    fn measure_instanced_asset_mean_rgb(is_webgl2: bool) -> Option<Vec<(String, [f64; 3], [f64; 3])>> {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = match pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+            128,
+            128,
+            &tiles,
+            &settings,
+            is_webgl2,
+        )) {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping instanced RGB test (webgl2={is_webgl2}): {why}");
+                return None;
+            }
+            Err(err) => panic!("failed to create offscreen engine (webgl2={is_webgl2}): {err}"),
+        };
+
+        engine.set_camera_position(46.0207, 7.7491, 17.5, 0.0, 0.0).expect("camera");
+        engine.set_frame_time(Some(1.0));
+        engine.set_shadows_enabled(false);
+
+        let night_env = EndureEnvironmentConfig {
+            night: 1.0,
+            sun_color: [0.0, 0.0, 0.0],
+            ambient_color: [0.10, 0.12, 0.18],
+            local_hour: 22.0,
+            fog_near_m: 600.0,
+            fog_far_m: 4200.0,
+            ..Default::default()
+        };
+        let day_env = EndureEnvironmentConfig {
+            night: 0.0,
+            sun_color: [1.0, 0.96, 0.90],
+            ambient_color: [0.38, 0.44, 0.54],
+            local_hour: 13.0,
+            fog_near_m: 600.0,
+            fog_far_m: 4200.0,
+            ..Default::default()
+        };
+
+        engine.set_endure_environment(night_env);
+        engine.render().expect("night baseline");
+        let night_bg = engine.read_pixels().expect("night bg");
+
+        engine.set_endure_environment(day_env);
+        engine.render().expect("day baseline");
+        let day_bg = engine.read_pixels().expect("day bg");
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v, 0.0]
+        };
+        let make_quad = |x0: f32, x1: f32, y0: f32, y1: f32, u: f32, v: f32| -> Vec<f32> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&kv(x0, y0, 2.0, u, v));
+            out.extend_from_slice(&kv(x1, y0, 2.0, u, v));
+            out.extend_from_slice(&kv(x1, y1, 2.0, u, v));
+            out.extend_from_slice(&kv(x0, y1, 2.0, u, v));
+            out
+        };
+
+        // 2x1 textures: texel 0 at u=0.25, texel 1 at u=0.75.
+        let tree_tex: [u8; 8] = [
+            88, 188, 85, 255,  // h4bf_flat_tree_park_medium_green canopy
+            140, 68, 63, 255,  // bark
+        ];
+        let bench_tex: [u8; 8] = [
+            139, 90, 43, 255,  // wood slats
+            75, 85, 95, 255,   // metal frame
+        ];
+
+        // Combined tree (75% canopy green + 25% bark) and combined bench (65% wood + 35% metal).
+        let mut tree_combined_verts = make_quad(-10.0, 5.0, -10.0, 10.0, 0.25, 0.5);
+        tree_combined_verts.extend(make_quad(5.0, 10.0, -10.0, 10.0, 0.75, 0.5));
+        let combined_idx = [0u32, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let quad_idx = [0u32, 1, 2, 0, 2, 3];
+
+        let mut bench_combined_verts = make_quad(-10.0, 3.0, -10.0, 10.0, 0.25, 0.5);
+        bench_combined_verts.extend(make_quad(3.0, 10.0, -10.0, 10.0, 0.75, 0.5));
+
+        let cases: Vec<(&str, Vec<f32>, &[u32], &[u8; 8])> = vec![
+            ("tree_canopy", make_quad(-10.0, 10.0, -10.0, 10.0, 0.25, 0.5), &quad_idx, &tree_tex),
+            ("tree_bark", make_quad(-10.0, 10.0, -10.0, 10.0, 0.75, 0.5), &quad_idx, &tree_tex),
+            ("tree_combined", tree_combined_verts, &combined_idx, &tree_tex),
+            ("bench_wood", make_quad(-10.0, 10.0, -10.0, 10.0, 0.25, 0.5), &quad_idx, &bench_tex),
+            ("bench_metal", make_quad(-10.0, 10.0, -10.0, 10.0, 0.75, 0.5), &quad_idx, &bench_tex),
+            ("bench_combined", bench_combined_verts, &combined_idx, &bench_tex),
+        ];
+
+        let mean_diff_rgb = |pixels: &[u8], bg: &[u8]| -> ([f64; 3], usize) {
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for (px, b) in pixels.chunks_exact(4).zip(bg.chunks_exact(4)) {
+                if px[0].abs_diff(b[0]) > 2
+                    || px[1].abs_diff(b[1]) > 2
+                    || px[2].abs_diff(b[2]) > 2
+                {
+                    sum[0] += f64::from(px[0]);
+                    sum[1] += f64::from(px[1]);
+                    sum[2] += f64::from(px[2]);
+                    n += 1;
+                }
+            }
+            assert!(n >= 100, "expected >= 100 rendered prop pixels, got {n}");
+            ([sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64], n)
+        };
+
+        let backend = if is_webgl2 { "WebGL2" } else { "WebGPU" };
+        let mut results = Vec::new();
+        for (name, verts, idx, tex) in cases {
+            engine.register_instanced_mesh(name.to_owned(), &verts, idx, Some((tex, 2, 1)));
+            engine.set_instanced_batch(
+                "probe".to_owned(),
+                name.to_owned(),
+                vec![EndureInstanceInput {
+                    lng: 7.7491,
+                    lat: 46.0207,
+                    elev_m: 0.0,
+                    scale_xyz: [1.0, 1.0, 1.0],
+                    tint_rgb: [1.0, 1.0, 1.0],
+                    flags: 0,
+                    pick_id: 1,
+                    ..Default::default()
+                }],
+            );
+
+            engine.set_endure_environment(night_env);
+            engine.render().expect("night render");
+            let night_px = engine.read_pixels().expect("night px");
+            let (night_rgb, night_n) = mean_diff_rgb(&night_px, &night_bg);
+
+            engine.set_endure_environment(day_env);
+            engine.render().expect("day render");
+            let day_px = engine.read_pixels().expect("day px");
+            let (day_rgb, day_n) = mean_diff_rgb(&day_px, &day_bg);
+
+            eprintln!(
+                "[PROP_RGB_AUDIT] {backend} | {name:<14} | NIGHT mean RGB=({:5.1}, {:5.1}, {:5.1}) ({night_n}px) | DAY mean RGB=({:5.1}, {:5.1}, {:5.1}) ({day_n}px)",
+                night_rgb[0], night_rgb[1], night_rgb[2],
+                day_rgb[0], day_rgb[1], day_rgb[2],
+            );
+            results.push((name.to_owned(), night_rgb, day_rgb));
+        }
+
+        // Verify night legibility & daylight fidelity.
+        let (_, night_canopy, day_canopy) = &results[0];
+        assert!(
+            night_canopy[1] > 75.0 && night_canopy[1] > night_canopy[0] + 25.0 && night_canopy[1] > night_canopy[2] + 15.0,
+            "{backend}: night tree canopy should be rich moonlit green, got RGB({:.1}, {:.1}, {:.1})",
+            night_canopy[0], night_canopy[1], night_canopy[2]
+        );
+        assert!(
+            day_canopy[1] > 150.0 && day_canopy[1] > day_canopy[0] + 60.0 && day_canopy[1] > day_canopy[2] + 60.0,
+            "{backend}: day tree canopy should be vibrant green, got RGB({:.1}, {:.1}, {:.1})",
+            day_canopy[0], day_canopy[1], day_canopy[2]
+        );
+
+        let (_, night_wood, _) = &results[3];
+        assert!(
+            night_wood[0] > 50.0 && night_wood[1] > 40.0 && night_wood[2] > 35.0,
+            "{backend}: night bench wood should be legible (not near-black), got RGB({:.1}, {:.1}, {:.1})",
+            night_wood[0], night_wood[1], night_wood[2]
+        );
+
+        let (_, night_metal, _) = &results[4];
+        assert!(
+            night_metal[2] > 50.0 && night_metal[2] > night_metal[0] + 10.0,
+            "{backend}: night bench metal should be cool moonlit slate, got RGB({:.1}, {:.1}, {:.1})",
+            night_metal[0], night_metal[1], night_metal[2]
+        );
+
+        Some(results)
+    }
+
+    #[test]
+    fn offscreen_instanced_tree_and_bench_night_day_rgb_webgpu_and_webgl2() {
+        let webgpu = measure_instanced_asset_mean_rgb(false);
+        let webgl2 = measure_instanced_asset_mean_rgb(true);
+        if let (Some(wg), Some(gl)) = (webgpu, webgl2) {
+            for ((name_w, n_w, d_w), (name_g, n_g, d_g)) in wg.iter().zip(gl.iter()) {
+                assert_eq!(name_w, name_g);
+                for ch in 0..3 {
+                    assert!(
+                        (n_w[ch] - n_g[ch]).abs() <= 1.5,
+                        "WebGPU vs WebGL2 night RGB mismatch for {name_w} ch {ch}: {:.2} vs {:.2}",
+                        n_w[ch], n_g[ch]
+                    );
+                    assert!(
+                        (d_w[ch] - d_g[ch]).abs() <= 1.5,
+                        "WebGPU vs WebGL2 day RGB mismatch for {name_w} ch {ch}: {:.2} vs {:.2}",
+                        d_w[ch], d_g[ch]
+                    );
+                }
+            }
+        }
+    }
 }

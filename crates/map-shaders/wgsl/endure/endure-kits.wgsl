@@ -94,6 +94,32 @@ fn vs_main(in: KitVertexIn, @builtin(instance_index) instanceIndex: u32) -> KitV
     return out;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return vec3f(
+        srgb_to_linear_channel(c.r),
+        srgb_to_linear_channel(c.g),
+        srgb_to_linear_channel(c.b),
+    );
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn linear_to_srgb(c: vec3f) -> vec3f {
+    return vec3f(
+        linear_to_srgb_channel(c.r),
+        linear_to_srgb_channel(c.g),
+        linear_to_srgb_channel(c.b),
+    );
+}
+
 @fragment
 fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
     // Sample albedo in uniform control flow before any discard.
@@ -130,7 +156,8 @@ fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @locat
 
     let ndotl = max(dot(normal, sunDir), 0.0);
     let direct = env.sunColorAndDusk.rgb * ndotl;
-    let ambient = env.ambientColorAndHour.rgb * (0.55 + 0.45 * normal.z);
+    let hemi = 0.55 + 0.45 * normal.z;
+    let ambient = env.ambientColorAndHour.rgb * hemi;
     let flash = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(normal.z, 0.0));
 
     var emissive = vec3f(0.0);
@@ -143,15 +170,28 @@ fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @locat
         emissive += albedo * vec3f(0.58, 0.50, 0.42) * uNight;
     }
 
-    var color = albedo * (direct + ambient + flash) + emissive;
+    let dayOut = albedo * (direct + ambient + flash);
+    // Apple-Maps-style cool-blue moonlit night floor so trees and props stay legible at night.
+    let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    let nightLight = max(direct + ambient, nightFill * 0.85) + flash;
+    let nightTint = mix(albedo * vec3f(0.42, 0.48, 0.58), vec3f(0.10, 0.14, 0.20), 0.18);
+    let nightOut = nightTint * nightLight;
+    var color = mix(dayOut, nightOut, uNight) + emissive;
 
     // Highlight multiply tint (bit 3).
     if ((in.flags & 8u) != 0u) {
         color *= vec3f(0.55, 0.80, 1.0);
     }
 
-    color = endureDistanceFog(color, distMetres, env);
-    return vec4f(color, tex.a);
+    // Distance haze in linear space matching sRGB fogColor, then encode linear -> sRGB.
+    let fogNear = env.fogColorAndNear.w;
+    let fogFar = env.fogParams.x;
+    if (fogFar > fogNear) {
+        let t = clamp((distMetres - fogNear) / (fogFar - fogNear), 0.0, 1.0);
+        let factor = t * t * (3.0 - 2.0 * t);
+        color = mix(color, srgb_to_linear(env.fogColorAndNear.rgb), factor);
+    }
+    return vec4f(linear_to_srgb(color), tex.a);
 }
 
 // Depth-only shadow caster pass.

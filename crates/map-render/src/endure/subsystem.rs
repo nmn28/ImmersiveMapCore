@@ -279,43 +279,6 @@ fn create_srgb_straight_alpha_mipmapped_texture(
     (tex, view, total_bytes)
 }
 
-fn create_rgba_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView, u64) {
-    let w = width.max(1);
-    let h = height.max(1);
-    let expected = (w as usize) * (h as usize) * 4;
-    let fallback;
-    let data = if rgba.len() >= expected {
-        &rgba[..expected]
-    } else {
-        fallback = vec![255u8; expected];
-        &fallback
-    };
-    let tex = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        data,
-    );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view, expected as u64)
-}
-
 fn f32_slice_as_bytes(slice: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(slice.len() * 4);
     for &v in slice {
@@ -960,7 +923,7 @@ impl EndureWorldSubsystem {
         let (kit_camera_far_buffer, kit_camera_far_group) = make_kcam("endure kit cam far");
 
         let (white_tex, white_view, _) =
-            create_rgba_texture(device, queue, "endure white fallback", &[255, 255, 255, 255], 1, 1);
+            create_srgb_texture_no_mips(device, queue, "endure white fallback", &[255, 255, 255, 255], 1, 1);
         let white_texture_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("endure white texture"),
             layout: &kit_texture_layout,
@@ -1903,7 +1866,7 @@ impl EndureWorldSubsystem {
         let (tex_opt, texture_group, tex_bytes) = match texture_rgba {
             Some((rgba, w, h)) if w > 0 && h > 0 => {
                 let (tex, view, bytes) =
-                    create_rgba_texture(&self.device, &self.queue, "endure kit albedo", rgba, w, h);
+                    create_srgb_texture_no_mips(&self.device, &self.queue, "endure kit albedo", rgba, w, h);
                 let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("endure kit texture"),
                     layout: &self.kit_texture_layout,

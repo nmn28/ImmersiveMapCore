@@ -56,6 +56,9 @@ struct KitTileVertexOut {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) flags: u32,
     @location(4) @interpolate(flat) seed: f32,
+    @location(5) localPos: vec3f,
+    @location(6) localNormal: vec3f,
+    @location(7) @interpolate(flat) instSeed: f32,
 }
 
 fn srgb_to_linear_channel(c: f32) -> f32 {
@@ -124,6 +127,9 @@ fn vs_main(in: KitTileVertexIn) -> KitTileVertexOut {
     out.uv = in.uv;
     out.flags = flags;
     out.seed = in.instMeta.y;
+    out.localPos = in.pos;
+    out.localNormal = in.normal;
+    out.instSeed = fract(sin(dot(vec2f(in.instRow0.w, in.instRow1.w), vec2f(12.9898, 78.233))) * 43758.5453);
     return out;
 }
 
@@ -184,10 +190,20 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
 
     var litColor = mix(dayOut, nightOut, uNight);
 
-    // Night-window glow matching STATUS.md `(1.0, 0.77, 0.42) * 0.8` when uNight > 0.5.
+    // Per-window night occupancy & late-night thinning (10PM-2AM), matching endure-buildings.wgsl.
     let isNightLit = kForceNightLit || ((in.flags & 1u) != 0u);
-    if (isNightLit && uNight > 0.5) {
-        litColor += vec3f(1.0, 0.77, 0.42) * 0.8;
+    if (isNightLit) {
+        let uHour = env.ambientColorAndHour.w;
+        let h = select(uHour, uHour + 24.0, uHour < 12.0);
+        let litShare = (0.10 + 0.40 * fract(in.instSeed * 7.13)) * mix(1.0, 0.3, smoothstep(22.0, 26.0, h));
+        let absLN = abs(in.localNormal);
+        let horiz = select(in.localPos.x, in.localPos.y, absLN.x > absLN.y);
+        let windowCell = vec2f(floor(horiz / 2.5), floor(max(in.localPos.z, 0.0) / 3.2));
+        let isWinLit = facadeHash21(windowCell + vec2f(in.instSeed * 100.0, 0.0)) < litShare;
+        let litWinColor = mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(in.instSeed * 3.7));
+        let unlitGlass = vec3f(0.15, 0.17, 0.22);
+        let nightWindow = select(unlitGlass * nightLight, litWinColor * 0.85, isWinLit);
+        litColor = mix(dayOut, nightWindow, uNight);
     }
 
     // Blue tap highlight when seed matches highlightSeed.

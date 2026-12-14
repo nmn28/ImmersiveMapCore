@@ -7,6 +7,7 @@
 //! and exact raycast picking.
 
 pub mod geometry;
+pub mod immkit;
 pub mod layers2d;
 pub mod mvt_routes;
 pub mod pins2d;
@@ -17,6 +18,7 @@ pub mod subsystem2d;
 pub mod types;
 pub mod types2d;
 
+pub use immkit::{ImmKitContents, ImmKitModuleEntry, ImmKitModuleInput, fnv1a_64, write_immkit};
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::EndureWorldSubsystem;
@@ -1017,5 +1019,214 @@ mod tests {
         let drawn_z17 = engine.endure_gpu_stats().kit_drawn_instances_last_frame;
         assert_eq!(drawn_z17, 16, "z17 (>= 16.5) should draw 100% (16) from near tile and 0 from 2km far tile");
         assert!(drawn_z16 < drawn_z17);
+    }
+
+    fn run_immkit_parity_case(is_webgl2: bool) {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+
+        let make_engine = || {
+            pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                160,
+                160,
+                &tiles,
+                &settings,
+                is_webgl2,
+            ))
+        };
+        let mut engine_ref = match make_engine() {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping immkit GPU parity test (webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(err) => panic!("failed to create ref offscreen engine (webgl2={is_webgl2}): {err}"),
+        };
+        let mut engine_immkit = make_engine().expect("immkit offscreen engine");
+
+        let validated_render = |eng: &mut crate::engine::MapEngine| {
+            let val_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            let int_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Internal);
+            eng.render().expect("render immkit parity frame");
+            if let Some(err) = pollster::block_on(int_scope.pop()) {
+                panic!("internal GPU error (webgl2={is_webgl2}): {err}");
+            }
+            if let Some(err) = pollster::block_on(val_scope.pop()) {
+                panic!("validation GPU error (webgl2={is_webgl2}): {err}");
+            }
+        };
+
+        let palette_rgba: [u8; 16] = [
+            215, 110, 80, 255,  215, 110, 80, 255,
+            215, 110, 80, 255,   50,  65, 90, 255,
+        ];
+        for eng in [&mut engine_ref, &mut engine_immkit] {
+            eng.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0).expect("camera");
+            eng.set_frame_time(Some(1.0));
+            eng.set_shadows_enabled(true);
+            eng.set_kit_palette_rgba("pack-alpine".to_owned(), &palette_rgba, 2, 2);
+        }
+
+        validated_render(&mut engine_ref);
+        let baseline = engine_ref.read_pixels().expect("baseline");
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut mod_a_verts = Vec::new();
+        mod_a_verts.extend_from_slice(&kv(-12.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(-12.0, 12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, 12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 21.0, 0.75, 0.75));
+        let std_idx = [0u32, 1, 2, 0, 2, 3];
+        let night_idx = [4u32, 5, 6, 4, 6, 7];
+
+        let mut mod_b_verts = Vec::new();
+        mod_b_verts.extend_from_slice(&kv(-8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, 8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(-8.0, 8.0, 18.0, 0.25, 0.25));
+
+        // Reference engine uses float/u32 `register_kit_module`.
+        engine_ref.register_kit_module(
+            "pack-alpine:chalet".to_owned(),
+            "pack-alpine".to_owned(),
+            &mod_a_verts,
+            &std_idx,
+            &night_idx,
+        );
+        engine_ref.register_kit_module(
+            "pack-alpine:shed".to_owned(),
+            "pack-alpine".to_owned(),
+            &mod_b_verts,
+            &std_idx,
+            &[],
+        );
+
+        // ImmKit engine loads binary pack (with an extra unused module), confirms 0 GPU modules
+        // uploaded eagerly, then registers only the two needed modules straight from raw bytes.
+        let pack_bytes = write_immkit(&[
+            ImmKitModuleInput::from_geometry("chalet", &mod_a_verts, &std_idx, &night_idx),
+            ImmKitModuleInput::from_geometry("shed", &mod_b_verts, &std_idx, &[]),
+            ImmKitModuleInput::from_geometry("unused_barn", &mod_b_verts, &std_idx, &[]),
+        ]);
+        let count = engine_immkit
+            .load_kit_pack_immkit("pack-alpine".to_owned(), pack_bytes)
+            .expect("load_kit_pack_immkit");
+        assert_eq!(count, 3);
+        assert!(engine_immkit.has_kit_pack_immkit("pack-alpine"));
+        assert_eq!(engine_immkit.endure_gpu_stats().kit_module_count, 0);
+        assert_eq!(engine_immkit.endure_gpu_stats().kit_module_bytes, 0);
+
+        assert!(engine_immkit.register_kit_module_from_immkit(
+            "pack-alpine",
+            "chalet",
+            "pack-alpine:chalet".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+        assert!(engine_immkit.register_kit_module_from_immkit(
+            "pack-alpine",
+            "shed",
+            "pack-alpine:shed".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+        assert!(!engine_immkit.register_kit_module_from_immkit(
+            "pack-alpine",
+            "does_not_exist",
+            "pack-alpine:missing".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+        assert_eq!(engine_immkit.endure_gpu_stats().kit_module_count, 2);
+        assert_eq!(
+            engine_immkit.endure_gpu_stats().kit_module_bytes,
+            engine_ref.endure_gpu_stats().kit_module_bytes
+        );
+
+        #[rustfmt::skip]
+        let instances: Vec<f32> = vec![
+             1.0, 0.0, 0.0, -18.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.11, 0.0,  0.0,
+            -1.0, 0.0, 0.0,  18.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.22, 0.0,  0.0,
+             1.0, 0.0, 0.0,   0.0,
+             0.0, 1.0, 0.0,  24.0,
+             0.0, 0.0, 1.0,   0.0,
+             1.0, 0.33, 0.0,  0.0,
+        ];
+        let ranges = vec![
+            KitTileRange {
+                module_key: "pack-alpine:chalet".to_owned(),
+                first_instance: 0,
+                instance_count: 2,
+            },
+            KitTileRange {
+                module_key: "pack-alpine:shed".to_owned(),
+                first_instance: 2,
+                instance_count: 1,
+            },
+        ];
+        for eng in [&mut engine_ref, &mut engine_immkit] {
+            eng.upsert_kit_tile_instances(
+                "15/17089/11641".to_owned(),
+                46.0207,
+                7.7491,
+                &instances,
+                ranges.clone(),
+            );
+        }
+
+        // Day parity check
+        for eng in [&mut engine_ref, &mut engine_immkit] {
+            eng.set_endure_environment(EndureEnvironmentConfig {
+                night: 0.0,
+                ..Default::default()
+            });
+            validated_render(eng);
+        }
+        let day_ref = engine_ref.read_pixels().expect("day ref");
+        let day_immkit = engine_immkit.read_pixels().expect("day immkit");
+        assert_ne!(baseline, day_immkit, "immkit day render must be visible (webgl2={is_webgl2})");
+        assert_eq!(day_ref, day_immkit, "immkit day pixels must match register_kit_module (webgl2={is_webgl2})");
+
+        // Unload pack CPU bytes and confirm already-registered GPU modules still match at night!
+        engine_immkit.unload_kit_pack_immkit("pack-alpine");
+        assert!(!engine_immkit.has_kit_pack_immkit("pack-alpine"));
+        assert!(!engine_immkit.register_kit_module_from_immkit(
+            "pack-alpine",
+            "unused_barn",
+            "pack-alpine:unused_barn".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+
+        let night_env = EndureEnvironmentConfig {
+            night: 1.0,
+            sun_color: [0.05, 0.06, 0.08],
+            ambient_color: [0.08, 0.10, 0.14],
+            ..Default::default()
+        };
+        for eng in [&mut engine_ref, &mut engine_immkit] {
+            eng.set_endure_environment(night_env.clone());
+            validated_render(eng);
+        }
+        let night_ref = engine_ref.read_pixels().expect("night ref");
+        let night_immkit = engine_immkit.read_pixels().expect("night immkit");
+        assert_ne!(day_immkit, night_immkit, "night render should differ from day (webgl2={is_webgl2})");
+        assert_eq!(night_ref, night_immkit, "immkit night pixels must match register_kit_module (webgl2={is_webgl2})");
+    }
+
+    #[test]
+    fn offscreen_immkit_renders_identically_to_register_kit_module_webgpu_and_webgl2() {
+        run_immkit_parity_case(false);
+        run_immkit_parity_case(true);
     }
 }

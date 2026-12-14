@@ -1035,6 +1035,52 @@ impl MapEngine {
             .register_kit_module(module_key, palette_id, vertices, std_indices, night_indices);
     }
 
+    /// Registers or replaces a pack-building kit module mesh from pre-baked little-endian
+    /// byte slices with zero per-vertex or per-index re-packing.
+    pub fn register_kit_module_raw_bytes(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_bytes: &[u8],
+        std_index_bytes: &[u8],
+        night_index_bytes: &[u8],
+    ) {
+        self.endure.register_kit_module_raw_bytes(
+            module_key,
+            palette_id,
+            vertex_bytes,
+            std_index_bytes,
+            night_index_bytes,
+        );
+    }
+
+    /// Validates and stores a raw `.immkit` binary pack without uploading unused modules to the GPU.
+    pub fn load_kit_pack_immkit(&mut self, pack_name: String, bytes: Vec<u8>) -> Result<u32, String> {
+        self.endure.load_kit_pack_immkit(pack_name, bytes)
+    }
+
+    /// Returns `true` if the `.immkit` pack `pack_name` is currently loaded.
+    pub fn has_kit_pack_immkit(&self, pack_name: &str) -> bool {
+        self.endure.has_kit_pack_immkit(pack_name)
+    }
+
+    /// Uploads one module from a loaded `.immkit` pack directly into GPU buffers (zero per-vertex loop).
+    pub fn register_kit_module_from_immkit(
+        &mut self,
+        pack_name: &str,
+        module_id: &str,
+        module_key: String,
+        palette_id: String,
+    ) -> bool {
+        self.endure
+            .register_kit_module_from_immkit(pack_name, module_id, module_key, palette_id)
+    }
+
+    /// Releases the retained `.immkit` pack bytes for `pack_name`.
+    pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
+        self.endure.unload_kit_pack_immkit(pack_name);
+    }
+
     /// Returns `true` if `module_key` is currently cached on the GPU.
     pub fn has_kit_module(&self, module_key: &str) -> bool {
         self.endure.has_kit_module(module_key)

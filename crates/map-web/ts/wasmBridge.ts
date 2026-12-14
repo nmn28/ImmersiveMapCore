@@ -170,6 +170,15 @@ export interface WasmMapEngine {
     std_indices: Uint32Array,
     night_indices: Uint32Array,
   ): void;
+  load_kit_pack_immkit(pack_name: string, bytes: Uint8Array): number;
+  has_kit_pack_immkit(pack_name: string): boolean;
+  register_kit_module_from_immkit(
+    pack_name: string,
+    module_id: string,
+    module_key: string,
+    palette_id: string,
+  ): boolean;
+  unload_kit_pack_immkit(pack_name: string): void;
   has_kit_module(module_key: string): boolean;
   upsert_kit_tile_instances(
     tile_key: string,

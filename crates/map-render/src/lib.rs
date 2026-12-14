@@ -61,8 +61,9 @@ pub use endure::{
     EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind,
     EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D,
     EndurePrecipSpecies, EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit,
-    EndureVector2DKind, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange,
-    MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity, route_activity_color,
+    EndureVector2DKind, EndureWeatherConfig, EndureWorldSubsystem, ImmKitContents,
+    ImmKitModuleEntry, ImmKitModuleInput, KitTileRange, MAX_RASTER_LRU_TILES,
+    compute_raster_zoom_opacity, fnv1a_64, route_activity_color, write_immkit,
 };
 pub use shadows::{FrameShadow, SHADOW_MAP_SIZE, ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

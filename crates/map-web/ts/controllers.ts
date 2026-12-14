@@ -64,6 +64,7 @@ interface ExtractedRgba {
 }
 
 function textureSourceToRgba(source: EndureTextureSource): ExtractedRgba | null {
+  if (!source || typeof source !== 'object') return null;
   if ('png' in source) {
     return null;
   }
@@ -1092,6 +1093,9 @@ export class ImmersiveMapEndureController {
       return false;
     }
     this.pendingBuildingTextures = null;
+    if (!palette || typeof palette !== 'object' || !facadeAtlas || typeof facadeAtlas !== 'object') {
+      return false;
+    }
     try {
       if ('png' in palette && 'png' in facadeAtlas) {
         this.engine.set_procedural_building_textures_png(palette.png, facadeAtlas.png);
@@ -1216,6 +1220,7 @@ export class ImmersiveMapEndureController {
       return false;
     }
     this.pendingKitPalettes.delete(paletteId);
+    if (!source || typeof source !== 'object') return false;
     try {
       if ('png' in source) {
         this.engine.set_kit_palette_png(paletteId, source.png);
@@ -1253,6 +1258,36 @@ export class ImmersiveMapEndureController {
     );
     this.requestFrameFn?.();
     return true;
+  }
+
+  loadKitPackImmKit(packName: string, bytes: Uint8Array): number {
+    if (!this.engine) return 0;
+    return this.engine.load_kit_pack_immkit(packName, bytes);
+  }
+
+  hasKitPackImmKit(packName: string): boolean {
+    return this.engine?.has_kit_pack_immkit(packName) ?? false;
+  }
+
+  registerKitModuleFromImmKit(
+    packName: string,
+    moduleId: string,
+    moduleKey: string,
+    paletteId: string = packName,
+  ): boolean {
+    if (!this.engine) return false;
+    const ok = this.engine.register_kit_module_from_immkit(
+      packName,
+      moduleId,
+      moduleKey,
+      paletteId,
+    );
+    if (ok) this.requestFrameFn?.();
+    return ok;
+  }
+
+  unloadKitPackImmKit(packName: string): void {
+    this.engine?.unload_kit_pack_immkit(packName);
   }
 
   hasKitModule(moduleKey: string): boolean {

@@ -29,6 +29,7 @@ use super::geometry::{
     raycast_building_tile_local, tile_local_model_matrix, transform_dir, transform_point,
     unproject_screen_ray,
 };
+use super::immkit::ImmKitContents;
 use super::types::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
     ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED,
@@ -389,6 +390,89 @@ struct SharedKitPalette {
     byte_size: u64,
 }
 
+struct LoadedImmKitPack {
+    contents: ImmKitContents,
+    bytes: Vec<u8>,
+}
+
+fn create_kit_module_mesh_from_raw_bytes(
+    device: &wgpu::Device,
+    is_webgl2: bool,
+    palette_id: String,
+    vertex_bytes: &[u8],
+    std_index_bytes: &[u8],
+    night_index_bytes: &[u8],
+    last_used_frame: u64,
+) -> Option<KitModuleMesh> {
+    let stride = ENDURE_KIT_TILE_VERTEX_STRIDE as usize;
+    if vertex_bytes.len() < stride
+        || !vertex_bytes.len().is_multiple_of(stride)
+        || (std_index_bytes.is_empty() && night_index_bytes.is_empty())
+        || !std_index_bytes.len().is_multiple_of(4)
+        || !night_index_bytes.len().is_multiple_of(4)
+    {
+        return None;
+    }
+    let vertex_bytes_len = vertex_bytes.len() as u64;
+    let std_index_start = 0u32;
+    let std_index_count = (std_index_bytes.len() / 4) as u32;
+    let night_index_start = std_index_count;
+    let night_index_count = (night_index_bytes.len() / 4) as u32;
+    let total_index_bytes = std_index_bytes.len() + night_index_bytes.len();
+
+    let (buffer, index_buffer, index_offset, byte_size) = if is_webgl2 {
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit module vertices"),
+            contents: vertex_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let combined_indices;
+        let index_slice = if night_index_bytes.is_empty() {
+            std_index_bytes
+        } else if std_index_bytes.is_empty() {
+            night_index_bytes
+        } else {
+            combined_indices = [std_index_bytes, night_index_bytes].concat();
+            &combined_indices
+        };
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit module indices"),
+            contents: index_slice,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let bytes = vertex_bytes_len + total_index_bytes as u64;
+        (vb, Some(ib), 0u64, bytes)
+    } else {
+        let index_offset = vertex_bytes_len.div_ceil(16) * 16;
+        let mut combined = Vec::with_capacity(index_offset as usize + total_index_bytes);
+        combined.extend_from_slice(vertex_bytes);
+        combined.resize(index_offset as usize, 0);
+        combined.extend_from_slice(std_index_bytes);
+        combined.extend_from_slice(night_index_bytes);
+        let bytes = combined.len() as u64;
+        let shared = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit module"),
+            contents: &combined,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+        });
+        (shared, None, index_offset, bytes)
+    };
+
+    Some(KitModuleMesh {
+        palette_id,
+        buffer,
+        index_buffer,
+        vertex_bytes_len,
+        index_offset,
+        std_index_start,
+        std_index_count,
+        night_index_start,
+        night_index_count,
+        byte_size,
+        last_used_frame,
+    })
+}
+
 struct KitModuleMesh {
     palette_id: String,
     buffer: wgpu::Buffer,
@@ -563,6 +647,7 @@ pub struct EndureWorldSubsystem {
     kit_tile_shadow_pipeline: wgpu::RenderPipeline,
     kit_palettes: HashMap<String, SharedKitPalette>,
     kit_modules: HashMap<String, KitModuleMesh>,
+    kit_immkit_packs: HashMap<String, LoadedImmKitPack>,
     kit_mesh_budget_bytes: u64,
     kit_module_clock: u64,
     kit_tiles: BTreeMap<String, KitTileInstances>,
@@ -1521,6 +1606,7 @@ impl EndureWorldSubsystem {
             kit_tile_shadow_pipeline,
             kit_palettes: HashMap::new(),
             kit_modules: HashMap::new(),
+            kit_immkit_packs: HashMap::new(),
             kit_mesh_budget_bytes: DEFAULT_KIT_MESH_BUDGET_BYTES,
             kit_module_clock: 0,
             kit_tiles: BTreeMap::new(),
@@ -1930,6 +2016,35 @@ impl EndureWorldSubsystem {
         self.evict_kit_modules_if_over_budget(None);
     }
 
+    /// Registers or replaces a pack-building kit module mesh from pre-baked little-endian
+    /// byte slices (`vertex_bytes`: stride 32, `std_index_bytes`/`night_index_bytes`: `u32` LE)
+    /// with zero per-vertex or per-index re-packing.
+    pub fn register_kit_module_raw_bytes(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_bytes: &[u8],
+        std_index_bytes: &[u8],
+        night_index_bytes: &[u8],
+    ) {
+        self.kit_module_clock += 1;
+        let last_used_frame = self.kit_module_clock;
+        let Some(mesh) = create_kit_module_mesh_from_raw_bytes(
+            &self.device,
+            self.is_webgl2,
+            palette_id,
+            vertex_bytes,
+            std_index_bytes,
+            night_index_bytes,
+            last_used_frame,
+        ) else {
+            self.kit_modules.remove(&module_key);
+            return;
+        };
+        self.kit_modules.insert(module_key.clone(), mesh);
+        self.evict_kit_modules_if_over_budget(Some(&module_key));
+    }
+
     /// Registers or replaces a pack-building kit module mesh (`pos3 + normal3 + uv2`)
     /// with contiguous `std_indices` + `night_indices` in a single GPU buffer on native/WebGPU
     /// (or separate vertex/index buffers on WebGL2, matching `TreeModelMesh::new`).
@@ -1948,66 +2063,71 @@ impl EndureWorldSubsystem {
             return;
         }
         let v_bytes = f32_slice_as_bytes(vertices);
-        let vertex_bytes_len = v_bytes.len() as u64;
-        let mut i_bytes = Vec::with_capacity((std_indices.len() + night_indices.len()) * 4);
-        for &idx in std_indices {
-            i_bytes.extend_from_slice(&idx.to_le_bytes());
-        }
-        for &idx in night_indices {
-            i_bytes.extend_from_slice(&idx.to_le_bytes());
-        }
-        let std_index_start = 0u32;
-        let std_index_count = std_indices.len() as u32;
-        let night_index_start = std_index_count;
-        let night_index_count = night_indices.len() as u32;
-
-        let (buffer, index_buffer, index_offset, byte_size) = if self.is_webgl2 {
-            let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("endure kit module vertices"),
-                contents: &v_bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("endure kit module indices"),
-                contents: &i_bytes,
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            let bytes = vertex_bytes_len + i_bytes.len() as u64;
-            (vb, Some(ib), 0u64, bytes)
-        } else {
-            let index_offset = vertex_bytes_len.div_ceil(16) * 16;
-            let mut combined = Vec::with_capacity(index_offset as usize + i_bytes.len());
-            combined.extend_from_slice(&v_bytes);
-            combined.resize(index_offset as usize, 0);
-            combined.extend_from_slice(&i_bytes);
-            let bytes = combined.len() as u64;
-            let shared = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("endure kit module"),
-                contents: &combined,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
-            });
-            (shared, None, index_offset, bytes)
-        };
-
-        self.kit_module_clock += 1;
-        let last_used_frame = self.kit_module_clock;
-        self.kit_modules.insert(
-            module_key.clone(),
-            KitModuleMesh {
-                palette_id,
-                buffer,
-                index_buffer,
-                vertex_bytes_len,
-                index_offset,
-                std_index_start,
-                std_index_count,
-                night_index_start,
-                night_index_count,
-                byte_size,
-                last_used_frame,
-            },
+        let std_bytes = u32_slice_as_bytes(std_indices);
+        let night_bytes = u32_slice_as_bytes(night_indices);
+        self.register_kit_module_raw_bytes(
+            module_key,
+            palette_id,
+            &v_bytes,
+            &std_bytes,
+            &night_bytes,
         );
+    }
+
+    /// Validates and retains a raw `.immkit` binary pack in CPU memory without uploading any
+    /// module geometry to the GPU until requested by [`Self::register_kit_module_from_immkit`].
+    pub fn load_kit_pack_immkit(&mut self, pack_name: String, bytes: Vec<u8>) -> Result<u32, String> {
+        let contents = ImmKitContents::read(&bytes)?;
+        let count = contents.modules.len() as u32;
+        self.kit_immkit_packs
+            .insert(pack_name, LoadedImmKitPack { contents, bytes });
+        Ok(count)
+    }
+
+    /// Returns `true` if the `.immkit` pack `pack_name` is currently loaded.
+    pub fn has_kit_pack_immkit(&self, pack_name: &str) -> bool {
+        self.kit_immkit_packs.contains_key(pack_name)
+    }
+
+    /// Uploads one module from a loaded `.immkit` pack directly from its pre-baked byte slices
+    /// into GPU buffers (O(1) FNV-1a lookup, zero per-vertex loop, respects `kit_mesh_budget_bytes`).
+    pub fn register_kit_module_from_immkit(
+        &mut self,
+        pack_name: &str,
+        module_id: &str,
+        module_key: String,
+        palette_id: String,
+    ) -> bool {
+        let Some(pack) = self.kit_immkit_packs.get(pack_name) else {
+            return false;
+        };
+        let Some(entry) = pack.contents.get(module_id) else {
+            return false;
+        };
+        let vertex_bytes = pack.contents.vertex_bytes(&pack.bytes, entry);
+        let std_index_bytes = pack.contents.std_index_bytes(&pack.bytes, entry);
+        let night_index_bytes = pack.contents.night_index_bytes(&pack.bytes, entry);
+        let last_used_frame = self.kit_module_clock + 1;
+        let Some(mesh) = create_kit_module_mesh_from_raw_bytes(
+            &self.device,
+            self.is_webgl2,
+            palette_id,
+            vertex_bytes,
+            std_index_bytes,
+            night_index_bytes,
+            last_used_frame,
+        ) else {
+            return false;
+        };
+        self.kit_module_clock = last_used_frame;
+        self.kit_modules.insert(module_key.clone(), mesh);
         self.evict_kit_modules_if_over_budget(Some(&module_key));
+        true
+    }
+
+    /// Releases the retained `.immkit` pack bytes from CPU memory.
+    pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
+        self.kit_immkit_packs.remove(pack_name);
     }
 
     /// Returns `true` if `module_key` is currently cached on the GPU.

@@ -777,6 +777,40 @@ impl MapWebEngine {
         }
     }
 
+    pub fn load_kit_pack_immkit(
+        &mut self,
+        pack_name: String,
+        bytes: &[u8],
+    ) -> Result<u32, JsValue> {
+        self.engine_mut()?
+            .load_kit_pack_immkit(pack_name, bytes.to_vec())
+            .map_err(js_err)
+    }
+
+    pub fn has_kit_pack_immkit(&self, pack_name: &str) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.has_kit_pack_immkit(pack_name))
+    }
+
+    pub fn register_kit_module_from_immkit(
+        &mut self,
+        pack_name: &str,
+        module_id: &str,
+        module_key: String,
+        palette_id: String,
+    ) -> bool {
+        self.engine.as_mut().is_some_and(|e| {
+            e.register_kit_module_from_immkit(pack_name, module_id, module_key, palette_id)
+        })
+    }
+
+    pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.unload_kit_pack_immkit(pack_name);
+        }
+    }
+
     pub fn has_kit_module(&self, module_key: String) -> bool {
         self.engine
             .as_ref()

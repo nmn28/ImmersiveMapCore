@@ -12,12 +12,13 @@ use web_time::Instant;
 use crate::wire::{
     RequestedBackend, cluster_points_flat_vec, decode_png_rgba_exact, endure_style_bytes_for_name,
     parse_circles_2d_json, parse_draped_routes_json, parse_endure_environment_json,
-    parse_endure_style_preset, parse_forced_backend, parse_instanced_batch_json,
-    parse_kit_tile_ranges_json, parse_mvt_route_overlay_json, parse_overlay_volumes_json,
-    parse_pins_2d_json, parse_polygons_2d_json, parse_polylines_2d_json,
-    parse_procedural_covered_tiles_json, parse_terrain_encoding, parse_weather_state_json,
-    resolve_style_bytes, serialize_endure_gpu_stats, serialize_mvt_route_hits,
-    serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
+    parse_endure_style_preset, parse_forced_backend, parse_immkit_v2_directory_json,
+    parse_immkit_v2_header_json, parse_instanced_batch_json, parse_kit_tile_ranges_json,
+    parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
+    parse_polygons_2d_json, parse_polylines_2d_json, parse_procedural_covered_tiles_json,
+    parse_terrain_encoding, parse_weather_state_json, resolve_style_bytes,
+    serialize_endure_gpu_stats, serialize_mvt_route_hits, serialize_pick_result, serialize_pin_2d,
+    serialize_vector_2d_hit,
 };
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -114,6 +115,19 @@ pub fn cluster_points_flat(
 #[wasm_bindgen]
 pub fn route_activity_color_rgba(activity_type: &str) -> Box<[f32]> {
     route_activity_color(activity_type).to_vec().into_boxed_slice()
+}
+
+/// Standalone IMKT v2 32-byte header parser (returns JSON metadata; retains zero bytes).
+#[wasm_bindgen]
+pub fn parse_immkit_v2_header(bytes: &[u8]) -> Result<String, JsValue> {
+    parse_immkit_v2_header_json(bytes).map_err(js_err)
+}
+
+/// Standalone IMKT v2 prefix directory parser (inflates RFC 1951 directory if compressed,
+/// returns lightweight JSON metadata, and drops the raw bytes immediately).
+#[wasm_bindgen]
+pub fn parse_immkit_v2_directory(bytes: &[u8]) -> Result<String, JsValue> {
+    parse_immkit_v2_directory_json(bytes).map_err(js_err)
 }
 
 /// Unified Rust `MapEngine` wrapper exposed to browsers via `wasm-bindgen`.
@@ -808,6 +822,44 @@ impl MapWebEngine {
     pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
         if let Some(engine) = self.engine.as_mut() {
             engine.unload_kit_pack_immkit(pack_name);
+        }
+    }
+
+    pub fn parse_immkit_v2_header(&self, bytes: &[u8]) -> Result<String, JsValue> {
+        parse_immkit_v2_header_json(bytes).map_err(js_err)
+    }
+
+    pub fn parse_immkit_v2_directory(&self, bytes: &[u8]) -> Result<String, JsValue> {
+        parse_immkit_v2_directory_json(bytes).map_err(js_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<bool, JsValue> {
+        self.engine_mut()?
+            .register_kit_module_immkit_v2_chunk(
+                module_key,
+                palette_id,
+                vertex_count,
+                std_index_count,
+                night_index_count,
+                codec,
+                chunk_bytes,
+            )
+            .map_err(js_err)
+    }
+
+    pub fn set_kit_mesh_budget_bytes(&mut self, budget_bytes: u32) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_kit_mesh_budget_bytes(u64::from(budget_bytes));
         }
     }
 

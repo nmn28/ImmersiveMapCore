@@ -1076,6 +1076,30 @@ impl MapEngine {
             .register_kit_module_from_immkit(pack_name, module_id, module_key, palette_id)
     }
 
+    /// Decodes a single IMKT v2 module chunk (raw or RFC 1951 deflate-raw), uploads its GPU
+    /// buffers, and immediately drops any temporary CPU buffer so zero whole-pack CPU memory is retained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<bool, String> {
+        self.endure.register_kit_module_immkit_v2_chunk(
+            module_key,
+            palette_id,
+            vertex_count,
+            std_index_count,
+            night_index_count,
+            codec,
+            chunk_bytes,
+        )
+    }
+
     /// Releases the retained `.immkit` pack bytes for `pack_name`.
     pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
         self.endure.unload_kit_pack_immkit(pack_name);

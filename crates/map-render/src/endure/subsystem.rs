@@ -29,7 +29,9 @@ use super::geometry::{
     raycast_building_tile_local, tile_local_model_matrix, transform_dir, transform_point,
     unproject_screen_ray,
 };
-use super::immkit::ImmKitContents;
+use super::immkit::{
+    IMMKIT_CODEC_RAW, ImmKitContents, decode_immkit_v2_chunk, validate_immkit_v2_raw_payload,
+};
 use super::types::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
     ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED,
@@ -647,6 +649,9 @@ pub struct EndureWorldSubsystem {
     kit_tile_shadow_pipeline: wgpu::RenderPipeline,
     kit_palettes: HashMap<String, SharedKitPalette>,
     kit_modules: HashMap<String, KitModuleMesh>,
+    kit_module_refcounts: HashMap<String, u32>,
+    kit_modules_drawn_this_frame: HashSet<String>,
+    kit_module_evictions_total: u64,
     kit_immkit_packs: HashMap<String, LoadedImmKitPack>,
     kit_mesh_budget_bytes: u64,
     kit_module_clock: u64,
@@ -1606,6 +1611,9 @@ impl EndureWorldSubsystem {
             kit_tile_shadow_pipeline,
             kit_palettes: HashMap::new(),
             kit_modules: HashMap::new(),
+            kit_module_refcounts: HashMap::new(),
+            kit_modules_drawn_this_frame: HashSet::new(),
+            kit_module_evictions_total: 0,
             kit_immkit_packs: HashMap::new(),
             kit_mesh_budget_bytes: DEFAULT_KIT_MESH_BUDGET_BYTES,
             kit_module_clock: 0,
@@ -2125,6 +2133,70 @@ impl EndureWorldSubsystem {
         true
     }
 
+    /// Decodes a single IMKT v2 module chunk (zero-copy when `codec == 0`, bounded RFC 1951
+    /// deflate-raw inflate when `codec == 1`), uploads its GPU buffers, and immediately drops
+    /// any temporary CPU buffer so zero whole-pack CPU memory is retained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_kit_module_immkit_v2_chunk(
+        &mut self,
+        module_key: String,
+        palette_id: String,
+        vertex_count: u32,
+        std_index_count: u32,
+        night_index_count: u32,
+        codec: u32,
+        chunk_bytes: &[u8],
+    ) -> Result<bool, String> {
+        let v_len = (vertex_count as usize)
+            .checked_mul(ENDURE_KIT_TILE_VERTEX_STRIDE as usize)
+            .ok_or_else(|| "immkit v2 vertex byte size overflows".to_owned())?;
+        let std_len = (std_index_count as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "immkit v2 std index byte size overflows".to_owned())?;
+        let night_len = (night_index_count as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "immkit v2 night index byte size overflows".to_owned())?;
+
+        if codec == IMMKIT_CODEC_RAW {
+            validate_immkit_v2_raw_payload(
+                vertex_count,
+                std_index_count,
+                night_index_count,
+                chunk_bytes,
+            )?;
+            let vertex_bytes = &chunk_bytes[..v_len];
+            let std_index_bytes = &chunk_bytes[v_len..v_len + std_len];
+            let night_index_bytes = &chunk_bytes[v_len + std_len..v_len + std_len + night_len];
+            self.register_kit_module_raw_bytes(
+                module_key.clone(),
+                palette_id,
+                vertex_bytes,
+                std_index_bytes,
+                night_index_bytes,
+            );
+        } else {
+            let raw = decode_immkit_v2_chunk(
+                vertex_count,
+                std_index_count,
+                night_index_count,
+                codec,
+                chunk_bytes,
+            )?;
+            let vertex_bytes = &raw[..v_len];
+            let std_index_bytes = &raw[v_len..v_len + std_len];
+            let night_index_bytes = &raw[v_len + std_len..v_len + std_len + night_len];
+            self.register_kit_module_raw_bytes(
+                module_key.clone(),
+                palette_id,
+                vertex_bytes,
+                std_index_bytes,
+                night_index_bytes,
+            );
+            drop(raw);
+        }
+        Ok(self.kit_modules.contains_key(&module_key))
+    }
+
     /// Releases the retained `.immkit` pack bytes from CPU memory.
     pub fn unload_kit_pack_immkit(&mut self, pack_name: &str) {
         self.kit_immkit_packs.remove(pack_name);
@@ -2133,6 +2205,32 @@ impl EndureWorldSubsystem {
     /// Returns `true` if `module_key` is currently cached on the GPU.
     pub fn has_kit_module(&self, module_key: &str) -> bool {
         self.kit_modules.contains_key(module_key)
+    }
+
+    fn decrement_tile_kit_refcounts(&mut self, tile: &KitTileInstances) {
+        let mut seen = HashSet::with_capacity(tile.ranges.len());
+        for range in &tile.ranges {
+            if seen.insert(range.module_key.as_str())
+                && let Some(count) = self.kit_module_refcounts.get_mut(&range.module_key)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.kit_module_refcounts.remove(&range.module_key);
+                }
+            }
+        }
+    }
+
+    fn increment_tile_kit_refcounts(&mut self, ranges: &[KitTileRange]) {
+        let mut seen = HashSet::with_capacity(ranges.len());
+        for range in ranges {
+            if seen.insert(range.module_key.as_str()) {
+                *self
+                    .kit_module_refcounts
+                    .entry(range.module_key.clone())
+                    .or_insert(0) += 1;
+            }
+        }
     }
 
     /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
@@ -2156,7 +2254,9 @@ impl EndureWorldSubsystem {
             })
             .collect();
         if total_instances == 0 || valid_ranges.is_empty() {
-            self.kit_tiles.remove(&tile_key);
+            if let Some(prev) = self.kit_tiles.remove(&tile_key) {
+                self.decrement_tile_kit_refcounts(&prev);
+            }
             self.evict_kit_modules_if_over_budget(None);
             return;
         }
@@ -2190,6 +2290,11 @@ impl EndureWorldSubsystem {
             contents: &bytes,
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let replaced = self.kit_tiles.remove(&tile_key);
+        if let Some(prev) = &replaced {
+            self.decrement_tile_kit_refcounts(prev);
+        }
+        self.increment_tile_kit_refcounts(&valid_ranges);
         self.kit_module_clock += 1;
         for range in &valid_ranges {
             if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
@@ -2209,21 +2314,27 @@ impl EndureWorldSubsystem {
                 byte_size,
             },
         );
+        if replaced.is_some() {
+            self.evict_kit_modules_if_over_budget(None);
+        }
     }
 
     /// Removes one tile's pack-building kit instance buffer and evicts newly-unreferenced
     /// kit modules if over `kit_mesh_budget_bytes`.
     pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
-        let removed = self.kit_tiles.remove(tile_key).is_some();
-        if removed {
+        if let Some(prev) = self.kit_tiles.remove(tile_key) {
+            self.decrement_tile_kit_refcounts(&prev);
             self.evict_kit_modules_if_over_budget(None);
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Clears all per-tile pack-building kit instance buffers.
     pub fn clear_kit_tile_instances(&mut self) {
         self.kit_tiles.clear();
+        self.kit_module_refcounts.clear();
         self.kit_tile_draws.clear();
         self.kit_tile_uniform_slot_count = 0;
         self.kit_drawn_instances_last_frame = 0;
@@ -2238,24 +2349,21 @@ impl EndureWorldSubsystem {
         if total <= self.kit_mesh_budget_bytes {
             return;
         }
-        let referenced: HashSet<String> = self
-            .kit_tiles
-            .values()
-            .flat_map(|t| t.ranges.iter().map(|r| r.module_key.clone()))
-            .collect();
         while total > self.kit_mesh_budget_bytes {
             let oldest = self
                 .kit_modules
                 .iter()
                 .filter(|(k, _)| {
-                    !referenced.contains(k.as_str())
+                    self.kit_module_refcounts.get(k.as_str()).copied().unwrap_or(0) == 0
+                        && !self.kit_modules_drawn_this_frame.contains(k.as_str())
                         && protect_key.is_none_or(|p| p != k.as_str())
                 })
-                .min_by_key(|(_, m)| m.last_used_frame)
+                .min_by_key(|(k, m)| (m.last_used_frame, k.as_str()))
                 .map(|(k, _)| k.clone());
             let Some(evict_key) = oldest else { break };
             if let Some(removed) = self.kit_modules.remove(&evict_key) {
                 total = total.saturating_sub(removed.byte_size);
+                self.kit_module_evictions_total += 1;
             }
         }
     }
@@ -2400,6 +2508,17 @@ impl EndureWorldSubsystem {
         let volumes = self.volume_mesh.as_ref().map_or(0, |m| m.byte_size);
         let props_and_other_bytes = meshes + batches + routes + volumes;
 
+        let kit_cpu_pack_bytes: u64 = self
+            .kit_immkit_packs
+            .values()
+            .map(|p| p.bytes.len() as u64)
+            .sum();
+        let kit_module_refcounted_count = self
+            .kit_module_refcounts
+            .values()
+            .filter(|&&c| c > 0)
+            .count() as u32;
+
         let total_bytes = building_and_water_bytes
             + kit_palette_bytes
             + kit_module_bytes
@@ -2416,6 +2535,9 @@ impl EndureWorldSubsystem {
             kit_tile_count,
             kit_instance_count,
             kit_drawn_instances_last_frame: self.kit_drawn_instances_last_frame,
+            kit_module_evictions_total: self.kit_module_evictions_total,
+            kit_cpu_pack_bytes,
+            kit_module_refcounted_count,
             props_and_other_bytes,
             total_bytes,
         }
@@ -2683,6 +2805,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
     fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
         self.has_flat_frame = context.view.presentation.surface_mode == SurfaceMode::Flat;
         if !self.has_flat_frame {
+            self.kit_modules_drawn_this_frame.clear();
             return;
         }
 
@@ -2795,6 +2918,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
         // Mirrors `trees.rs`: no draws below `KIT_MINIMUM_ZOOM` (14.5), linear density ramp 0.25..1.0
         // over 14.5..16.5, and 600 m tile AABB cull against the camera eye.
         self.kit_tile_draws.clear();
+        self.kit_modules_drawn_this_frame.clear();
         self.kit_drawn_instances_last_frame = 0;
         let kit_share = kit_density_share(context.planning_zoom);
         if self.kit_tiles.is_empty() || kit_share <= 0.0 {
@@ -2828,11 +2952,13 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 let mut thinned_ranges = Vec::with_capacity(tile.ranges.len());
                 let mut tile_drawn = 0u32;
                 for (range_idx, range) in tile.ranges.iter().enumerate() {
-                    if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
-                        module.last_used_frame = self.kit_module_clock;
-                    }
                     let drawn = kit_thinned_count(range.instance_count, kit_share);
                     if drawn > 0 {
+                        if let Some(module) = self.kit_modules.get_mut(&range.module_key) {
+                            module.last_used_frame = self.kit_module_clock;
+                        }
+                        self.kit_modules_drawn_this_frame
+                            .insert(range.module_key.clone());
                         thinned_ranges.push((range_idx, drawn));
                         tile_drawn = tile_drawn.saturating_add(drawn);
                     }

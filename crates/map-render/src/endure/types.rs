@@ -375,6 +375,12 @@ pub struct EndureGpuStats {
     /// Pack-building kit instances actually scheduled to draw in the last frame
     /// (after zoom thinning and 600 m tile AABB distance culling).
     pub kit_drawn_instances_last_frame: u32,
+    /// Cumulative count of cached kit module meshes evicted by GPU LRU budget enforcement.
+    pub kit_module_evictions_total: u64,
+    /// Retained CPU bytes for legacy v1 `.immkit` packs (`0` when streaming IMKT v2 chunks).
+    pub kit_cpu_pack_bytes: u64,
+    /// Number of kit module keys currently pinned by at least one loaded kit tile (`refcount > 0`).
+    pub kit_module_refcounted_count: u32,
     pub props_and_other_bytes: u64,
     pub total_bytes: u64,
 }

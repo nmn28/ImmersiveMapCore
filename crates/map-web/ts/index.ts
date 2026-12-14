@@ -56,6 +56,8 @@ export {
   ensureWasmLoaded,
   getLoadedWasm,
   getWasmLoadTimings,
+  parseImmKitV2Directory,
+  parseImmKitV2Header,
   preloadMapWasm,
   routeActivityColor,
 } from './wasmBridge.js';
@@ -114,6 +116,9 @@ export type {
   FrameEvent,
   GeoCoordinate,
   GroundReliefEncoding,
+  ImmKitV2DirEntry,
+  ImmKitV2Directory,
+  ImmKitV2Header,
   ImmersiveMapGeoJSONSource,
   ImmersiveMapLayerOptions,
   ImmersiveMapLayerTapEvent,

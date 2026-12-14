@@ -27,6 +27,8 @@ import {
   type EndureUserLocation,
   type EndureWeatherConfig,
   type GeoCoordinate,
+  type ImmKitV2Directory,
+  type ImmKitV2Header,
   type ImmersiveMapGeoJSONSource,
   type ImmersiveMapLayer as _ImmersiveMapLayer,
   type ImmersiveMapLayerOptions,
@@ -53,7 +55,7 @@ import {
   type SceneModelOrientation,
   type SceneModelPose,
 } from './types.js';
-import { clusterPoints, type WasmMapEngine } from './wasmBridge.js';
+import { clusterPoints, getLoadedWasm, type WasmMapEngine } from './wasmBridge.js';
 
 // ── Texture Extraction Helper ───────────────────────────────────────────────
 
@@ -1290,6 +1292,55 @@ export class ImmersiveMapEndureController {
     this.engine?.unload_kit_pack_immkit(packName);
   }
 
+  parseImmKitV2Header(bytes: Uint8Array): ImmKitV2Header {
+    if (this.engine) {
+      return JSON.parse(this.engine.parse_immkit_v2_header(bytes)) as ImmKitV2Header;
+    }
+    const wasm = getLoadedWasm();
+    if (wasm) {
+      return JSON.parse(wasm.parse_immkit_v2_header(bytes)) as ImmKitV2Header;
+    }
+    throw new Error('map-web engine/WASM is not initialized');
+  }
+
+  parseImmKitV2Directory(bytes: Uint8Array): ImmKitV2Directory {
+    if (this.engine) {
+      return JSON.parse(this.engine.parse_immkit_v2_directory(bytes)) as ImmKitV2Directory;
+    }
+    const wasm = getLoadedWasm();
+    if (wasm) {
+      return JSON.parse(wasm.parse_immkit_v2_directory(bytes)) as ImmKitV2Directory;
+    }
+    throw new Error('map-web engine/WASM is not initialized');
+  }
+
+  registerKitModuleImmKitV2Chunk(
+    moduleKey: string,
+    paletteId: string,
+    vertexCount: number,
+    stdIndexCount: number,
+    nightIndexCount: number,
+    codec: number,
+    chunkBytes: Uint8Array,
+  ): boolean {
+    if (!this.engine) return false;
+    const ok = this.engine.register_kit_module_immkit_v2_chunk(
+      moduleKey,
+      paletteId,
+      vertexCount,
+      stdIndexCount,
+      nightIndexCount,
+      codec,
+      chunkBytes,
+    );
+    if (ok) this.requestFrameFn?.();
+    return ok;
+  }
+
+  setKitMeshBudgetBytes(budgetBytes: number): void {
+    this.engine?.set_kit_mesh_budget_bytes(Math.max(0, Math.floor(budgetBytes)));
+  }
+
   hasKitModule(moduleKey: string): boolean {
     return this.engine?.has_kit_module(moduleKey) ?? false;
   }
@@ -1326,6 +1377,9 @@ export class ImmersiveMapEndureController {
       kitTileCount: 0,
       kitInstanceCount: 0,
       kitDrawnInstancesLastFrame: 0,
+      kitModuleEvictionsTotal: 0,
+      kitCpuPackBytes: 0,
+      kitModuleRefcountedCount: 0,
       propsAndOtherBytes: 0,
       totalBytes: 0,
     };
@@ -1342,6 +1396,9 @@ export class ImmersiveMapEndureController {
         kitTileCount: parsed.kitTileCount ?? 0,
         kitInstanceCount: parsed.kitInstanceCount ?? 0,
         kitDrawnInstancesLastFrame: parsed.kitDrawnInstancesLastFrame ?? 0,
+        kitModuleEvictionsTotal: parsed.kitModuleEvictionsTotal ?? 0,
+        kitCpuPackBytes: parsed.kitCpuPackBytes ?? 0,
+        kitModuleRefcountedCount: parsed.kitModuleRefcountedCount ?? 0,
         propsAndOtherBytes: parsed.propsAndOtherBytes ?? 0,
         totalBytes: parsed.totalBytes ?? 0,
       };

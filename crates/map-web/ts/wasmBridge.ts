@@ -8,6 +8,8 @@ import {
   type EndureClusterInputPoint,
   type EndureClusterItem,
   type EndureStylePreset,
+  type ImmKitV2Directory,
+  type ImmKitV2Header,
   type Rgba,
 } from './types.js';
 
@@ -179,6 +181,18 @@ export interface WasmMapEngine {
     palette_id: string,
   ): boolean;
   unload_kit_pack_immkit(pack_name: string): void;
+  parse_immkit_v2_header(bytes: Uint8Array): string;
+  parse_immkit_v2_directory(bytes: Uint8Array): string;
+  register_kit_module_immkit_v2_chunk(
+    module_key: string,
+    palette_id: string,
+    vertex_count: number,
+    std_index_count: number,
+    night_index_count: number,
+    codec: number,
+    chunk_bytes: Uint8Array,
+  ): boolean;
+  set_kit_mesh_budget_bytes(budget_bytes: number): void;
   has_kit_module(module_key: string): boolean;
   upsert_kit_tile_instances(
     tile_key: string,
@@ -251,6 +265,8 @@ export interface WasmMapWebModule {
     max_zoom: number,
   ): Float64Array;
   route_activity_color_rgba(activity_type: string): Float32Array;
+  parse_immkit_v2_header(bytes: Uint8Array): string;
+  parse_immkit_v2_directory(bytes: Uint8Array): string;
 }
 
 /** Exact fetch & compile timings for the `map-web` WebAssembly module. */
@@ -391,6 +407,28 @@ export async function ensureWasmLoaded(customWasmUrl?: string | URL): Promise<Wa
 /** Synchronous peek at the initialized WASM module (`null` before `ensureWasmLoaded()`). */
 export function getLoadedWasm(): WasmMapWebModule | null {
   return loadedWasm;
+}
+
+/**
+ * Parses the 32-byte IMKT v2 header via the loaded WASM module without retaining bytes.
+ * Requires `ensureWasmLoaded()` to have completed.
+ */
+export function parseImmKitV2Header(bytes: Uint8Array): ImmKitV2Header {
+  if (!loadedWasm) {
+    throw new Error('map-web WASM is not initialized yet; call ensureWasmLoaded() first');
+  }
+  return JSON.parse(loadedWasm.parse_immkit_v2_header(bytes)) as ImmKitV2Header;
+}
+
+/**
+ * Parses an IMKT v2 prefix directory (`[0 .. dirEndOffset]`) via the loaded WASM module,
+ * returning lightweight entry metadata and immediately dropping raw header bytes.
+ */
+export function parseImmKitV2Directory(bytes: Uint8Array): ImmKitV2Directory {
+  if (!loadedWasm) {
+    throw new Error('map-web WASM is not initialized yet; call ensureWasmLoaded() first');
+  }
+  return JSON.parse(loadedWasm.parse_immkit_v2_directory(bytes)) as ImmKitV2Directory;
 }
 
 const PRESET_SENTINEL_PREFIX = 'ENPR:';

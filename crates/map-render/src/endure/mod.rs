@@ -18,7 +18,12 @@ pub mod subsystem2d;
 pub mod types;
 pub mod types2d;
 
-pub use immkit::{ImmKitContents, ImmKitModuleEntry, ImmKitModuleInput, fnv1a_64, write_immkit};
+pub use immkit::{
+    IMMKIT_CODEC_DEFLATE_RAW, IMMKIT_CODEC_RAW, ImmKitContents, ImmKitModuleEntry,
+    ImmKitModuleInput, ImmKitV2DirEntry, ImmKitV2Directory, ImmKitV2Header, decode_immkit_v2_chunk,
+    fnv1a_64, validate_immkit_v2_raw_payload, write_immkit, write_immkit_v2,
+    write_immkit_v2_with_codec,
+};
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::EndureWorldSubsystem;
@@ -1228,5 +1233,373 @@ mod tests {
     fn offscreen_immkit_renders_identically_to_register_kit_module_webgpu_and_webgl2() {
         run_immkit_parity_case(false);
         run_immkit_parity_case(true);
+    }
+
+    fn run_immkit_v2_parity_case(is_webgl2: bool) {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+
+        let make_engine = || {
+            pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                160,
+                160,
+                &tiles,
+                &settings,
+                is_webgl2,
+            ))
+        };
+        let mut engine_v1 = match make_engine() {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping immkit v2 parity test (webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(err) => panic!("failed to create v1 offscreen engine (webgl2={is_webgl2}): {err}"),
+        };
+        let mut engine_v2 = make_engine().expect("v2 offscreen engine");
+
+        let validated_render = |eng: &mut crate::engine::MapEngine| {
+            let val_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            let int_scope = eng.device().push_error_scope(wgpu::ErrorFilter::Internal);
+            eng.render().expect("render immkit v2 parity frame");
+            if let Some(err) = pollster::block_on(int_scope.pop()) {
+                panic!("internal GPU error (webgl2={is_webgl2}): {err}");
+            }
+            if let Some(err) = pollster::block_on(val_scope.pop()) {
+                panic!("validation GPU error (webgl2={is_webgl2}): {err}");
+            }
+        };
+
+        let palette_rgba: [u8; 16] = [
+            215, 110, 80, 255,  215, 110, 80, 255,
+            215, 110, 80, 255,   50,  65, 90, 255,
+        ];
+        for eng in [&mut engine_v1, &mut engine_v2] {
+            eng.set_camera_position(46.0207, 7.7491, 16.5, 0.0, 0.0).expect("camera");
+            eng.set_frame_time(Some(1.0));
+            eng.set_shadows_enabled(true);
+            eng.set_kit_palette_rgba("pack-alpine".to_owned(), &palette_rgba, 2, 2);
+        }
+
+        validated_render(&mut engine_v1);
+        let baseline = engine_v1.read_pixels().expect("baseline");
+
+        let kv = |x: f32, y: f32, z: f32, u: f32, v: f32| -> [f32; ENDURE_KIT_TILE_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, u, v]
+        };
+        let mut mod_a_verts = Vec::new();
+        mod_a_verts.extend_from_slice(&kv(-12.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(-12.0, 12.0, 20.0, 0.25, 0.25));
+        mod_a_verts.extend_from_slice(&kv(0.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, -12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(12.0, 12.0, 21.0, 0.75, 0.75));
+        mod_a_verts.extend_from_slice(&kv(0.0, 12.0, 21.0, 0.75, 0.75));
+        let std_idx = [0u32, 1, 2, 0, 2, 3];
+        let night_idx = [4u32, 5, 6, 4, 6, 7];
+
+        let mut mod_b_verts = Vec::new();
+        mod_b_verts.extend_from_slice(&kv(-8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, -8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(8.0, 8.0, 18.0, 0.25, 0.25));
+        mod_b_verts.extend_from_slice(&kv(-8.0, 8.0, 18.0, 0.25, 0.25));
+
+        let inputs = [
+            ImmKitModuleInput::from_geometry("chalet", &mod_a_verts, &std_idx, &night_idx),
+            ImmKitModuleInput::from_geometry("shed", &mod_b_verts, &std_idx, &[]),
+            ImmKitModuleInput::from_geometry("unused_barn", &mod_b_verts, &std_idx, &[]),
+        ];
+
+        // v1 engine loads full pack into CPU memory (`kit_cpu_pack_bytes > 0`).
+        let v1_pack = write_immkit(&inputs);
+        let v1_len = v1_pack.len() as u64;
+        engine_v1
+            .load_kit_pack_immkit("pack-alpine".to_owned(), v1_pack)
+            .expect("v1 pack load");
+        assert_eq!(engine_v1.endure_gpu_stats().kit_cpu_pack_bytes, v1_len);
+        assert!(engine_v1.register_kit_module_from_immkit(
+            "pack-alpine",
+            "chalet",
+            "pack-alpine:chalet".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+        assert!(engine_v1.register_kit_module_from_immkit(
+            "pack-alpine",
+            "shed",
+            "pack-alpine:shed".to_owned(),
+            "pack-alpine".to_owned(),
+        ));
+
+        // v2 engine parses prefix directory only and streams single compressed chunks -> 0 CPU pack bytes!
+        let v2_pack = write_immkit_v2(&inputs);
+        let hdr = ImmKitV2Header::read(&v2_pack[..32]).expect("v2 header");
+        let dir = ImmKitV2Directory::read(&v2_pack[..hdr.dir_end_offset() as usize]).expect("v2 dir");
+        for id in ["chalet", "shed"] {
+            let entry = dir.get(id).expect("v2 entry");
+            let chunk = dir.chunk_bytes(&v2_pack, entry).expect("chunk slice");
+            let registered = engine_v2
+                .register_kit_module_immkit_v2_chunk(
+                    format!("pack-alpine:{id}"),
+                    "pack-alpine".to_owned(),
+                    entry.vertex_count,
+                    entry.std_index_count,
+                    entry.night_index_count,
+                    entry.module_codec,
+                    chunk,
+                )
+                .expect("register v2 chunk");
+            assert!(registered);
+        }
+
+        let v2_stats = engine_v2.endure_gpu_stats();
+        assert_eq!(v2_stats.kit_cpu_pack_bytes, 0, "v2 chunk registration must retain 0 CPU pack bytes");
+        assert_eq!(v2_stats.kit_module_count, 2);
+        assert_eq!(v2_stats.kit_module_bytes, engine_v1.endure_gpu_stats().kit_module_bytes);
+
+        #[rustfmt::skip]
+        let instances: Vec<f32> = vec![
+             1.0, 0.0, 0.0, -18.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.11, 0.0,  0.0,
+            -1.0, 0.0, 0.0,  18.0,
+             0.0, 1.0, 0.0,   0.0,
+             0.0, 0.0, 1.0,   0.0,
+             0.0, 0.22, 0.0,  0.0,
+             1.0, 0.0, 0.0,   0.0,
+             0.0, 1.0, 0.0,  24.0,
+             0.0, 0.0, 1.0,   0.0,
+             1.0, 0.33, 0.0,  0.0,
+        ];
+        let ranges = vec![
+            KitTileRange {
+                module_key: "pack-alpine:chalet".to_owned(),
+                first_instance: 0,
+                instance_count: 2,
+            },
+            KitTileRange {
+                module_key: "pack-alpine:shed".to_owned(),
+                first_instance: 2,
+                instance_count: 1,
+            },
+        ];
+        for eng in [&mut engine_v1, &mut engine_v2] {
+            eng.upsert_kit_tile_instances(
+                "15/17089/11641".to_owned(),
+                46.0207,
+                7.7491,
+                &instances,
+                ranges.clone(),
+            );
+        }
+        assert_eq!(engine_v2.endure_gpu_stats().kit_module_refcounted_count, 2);
+
+        // Day parity check
+        for eng in [&mut engine_v1, &mut engine_v2] {
+            eng.set_endure_environment(EndureEnvironmentConfig {
+                night: 0.0,
+                ..Default::default()
+            });
+            validated_render(eng);
+        }
+        let day_v1 = engine_v1.read_pixels().expect("day v1");
+        let day_v2 = engine_v2.read_pixels().expect("day v2");
+        assert_ne!(baseline, day_v2, "immkit v2 day render must be visible (webgl2={is_webgl2})");
+        assert_eq!(day_v1, day_v2, "immkit v2 day pixels must match v1 identically (webgl2={is_webgl2})");
+        assert_eq!(engine_v2.endure_gpu_stats().kit_cpu_pack_bytes, 0);
+
+        // Night parity check
+        let night_env = EndureEnvironmentConfig {
+            night: 1.0,
+            sun_color: [0.05, 0.06, 0.08],
+            ambient_color: [0.08, 0.10, 0.14],
+            ..Default::default()
+        };
+        for eng in [&mut engine_v1, &mut engine_v2] {
+            eng.set_endure_environment(night_env.clone());
+            validated_render(eng);
+        }
+        let night_v1 = engine_v1.read_pixels().expect("night v1");
+        let night_v2 = engine_v2.read_pixels().expect("night v2");
+        assert_ne!(day_v2, night_v2, "immkit v2 night render should differ from day (webgl2={is_webgl2})");
+        assert_eq!(night_v1, night_v2, "immkit v2 night pixels must match v1 identically (webgl2={is_webgl2})");
+        assert_eq!(engine_v2.endure_gpu_stats().kit_cpu_pack_bytes, 0);
+    }
+
+    #[test]
+    fn offscreen_immkit_v2_chunk_renders_identically_and_retains_zero_cpu_bytes() {
+        run_immkit_v2_parity_case(false);
+        run_immkit_v2_parity_case(true);
+    }
+
+    #[test]
+    fn kit_refcounted_lru_eviction_palo_alto_sf_roundtrip() {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let mut engine = match pollster::block_on(crate::engine::MapEngine::offscreen(128, 128, &tiles, &settings)) {
+            Ok(e) => e,
+            Err(crate::engine::EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter: skipping kit refcount LRU test: {why}");
+                return;
+            }
+            Err(err) => panic!("failed to create offscreen engine: {err}"),
+        };
+
+        let palette_rgba = [210u8, 180, 150, 255].repeat(4);
+        engine.set_kit_palette_rgba("pack-bay".to_owned(), &palette_rgba, 2, 2);
+
+        // Build 6 distinct modules (3 Palo Alto, 3 San Francisco) in an IMKT v2 pack.
+        let mod_verts: Vec<f32> = (0..16)
+            .flat_map(|i| [i as f32, 0.0, 2.0, 0.0, 0.0, 1.0, 0.5, 0.5])
+            .collect(); // 16 * 32 = 512 bytes
+        let mod_idx: Vec<u32> = vec![0, 1, 2, 0, 2, 3]; // 24 bytes -> 536 bytes per module on GPU
+        let ids = ["pa_house_a", "pa_house_b", "pa_house_c", "sf_vic_a", "sf_vic_b", "sf_vic_c"];
+        let inputs: Vec<ImmKitModuleInput<'_>> = ids
+            .iter()
+            .map(|id| ImmKitModuleInput::from_geometry(id, &mod_verts, &mod_idx, &[]))
+            .collect();
+        let pack_v2 = write_immkit_v2(&inputs);
+        let dir = ImmKitV2Directory::read(&pack_v2).expect("v2 dir");
+
+        let register_v2 = |eng: &mut crate::engine::MapEngine, id: &str| {
+            let entry = dir.get(id).expect("entry");
+            let chunk = dir.chunk_bytes(&pack_v2, entry).expect("chunk");
+            assert!(
+                eng.register_kit_module_immkit_v2_chunk(
+                    format!("pack-bay:{id}"),
+                    "pack-bay".to_owned(),
+                    entry.vertex_count,
+                    entry.std_index_count,
+                    entry.night_index_count,
+                    entry.module_codec,
+                    chunk,
+                )
+                .expect("register v2 chunk")
+            );
+        };
+
+        #[rustfmt::skip]
+        let three_inst: Vec<f32> = vec![
+            1.0, 0.0, 0.0, -10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.1, 0.0, 0.0,
+            1.0, 0.0, 0.0,   0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.2, 0.0, 0.0,
+            1.0, 0.0, 0.0,  10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.0, 0.0,
+        ];
+
+        // 1. Load Palo Alto modules + two Palo Alto tiles (sharing `pa_house_b` so refcount == 2!).
+        engine.set_camera_position(37.4419, -122.1430, 16.5, 0.0, 0.0).expect("PA camera");
+        for id in ["pa_house_a", "pa_house_b", "pa_house_c"] {
+            register_v2(&mut engine, id);
+        }
+        let one_module_bytes = engine.endure_gpu_stats().kit_module_bytes / 3;
+        assert!(one_module_bytes >= 512);
+
+        engine.upsert_kit_tile_instances(
+            "15/pa_west".to_owned(),
+            37.4419,
+            -122.1430,
+            &three_inst,
+            vec![
+                KitTileRange { module_key: "pack-bay:pa_house_a".to_owned(), first_instance: 0, instance_count: 1 },
+                KitTileRange { module_key: "pack-bay:pa_house_b".to_owned(), first_instance: 1, instance_count: 1 },
+                KitTileRange { module_key: "pack-bay:pa_house_c".to_owned(), first_instance: 2, instance_count: 1 },
+            ],
+        );
+        engine.upsert_kit_tile_instances(
+            "15/pa_east".to_owned(),
+            37.4419,
+            -122.1425,
+            &three_inst[..ENDURE_KIT_TILE_INSTANCE_FLOATS],
+            vec![KitTileRange {
+                module_key: "pack-bay:pa_house_b".to_owned(),
+                first_instance: 0,
+                instance_count: 1,
+            }],
+        );
+        engine.render().expect("render PA");
+
+        let stats_pa = engine.endure_gpu_stats();
+        assert_eq!(stats_pa.kit_cpu_pack_bytes, 0);
+        assert_eq!(stats_pa.kit_module_count, 3);
+        assert_eq!(stats_pa.kit_module_refcounted_count, 3);
+        assert_eq!(stats_pa.kit_module_evictions_total, 0);
+        assert!(stats_pa.kit_drawn_instances_last_frame >= 4);
+
+        // Tighten budget to room for only 3 modules (3 * one_module_bytes + 64).
+        let tight_budget = one_module_bytes * 3 + 64;
+        engine.set_kit_mesh_budget_bytes(tight_budget);
+
+        // Even if we shrink budget to 1 byte while PA tiles are loaded, refcounted modules NEVER evict!
+        engine.set_kit_mesh_budget_bytes(1);
+        assert_eq!(engine.endure_gpu_stats().kit_module_count, 3);
+        assert_eq!(engine.endure_gpu_stats().kit_module_evictions_total, 0);
+
+        // Remove `15/pa_west` mid-frame (before next render): `pa_house_a` and `pa_house_c` now have
+        // refcount == 0, while `pa_house_b` still has refcount == 1 (from `15/pa_east`),
+        // AND `pa_house_a`/`pa_house_c` were drawn this frame -> STILL protected from mid-frame eviction!
+        assert!(engine.remove_kit_tile_instances("15/pa_west"));
+        assert_eq!(engine.endure_gpu_stats().kit_module_refcounted_count, 1);
+        assert!(engine.has_kit_module("pack-bay:pa_house_a"), "drawn-this-frame module must not evict mid-frame");
+        assert!(engine.has_kit_module("pack-bay:pa_house_b"), "refcounted module must not evict");
+        assert!(engine.has_kit_module("pack-bay:pa_house_c"), "drawn-this-frame module must not evict mid-frame");
+        assert_eq!(engine.endure_gpu_stats().kit_module_evictions_total, 0);
+
+        // Restore tight 3-module budget, pan camera to San Francisco, unload remaining PA tile,
+        // and render a frame at SF so PA modules are no longer drawn this frame.
+        engine.set_kit_mesh_budget_bytes(tight_budget);
+        engine.set_camera_position(37.7749, -122.4194, 16.5, 0.0, 0.0).expect("SF camera");
+        assert!(engine.remove_kit_tile_instances("15/pa_east"));
+        assert_eq!(engine.endure_gpu_stats().kit_module_refcounted_count, 0);
+        engine.render().expect("render SF before SF tiles load");
+
+        // 2. Register SF modules over budget: oldest unreferenced PA modules must evict first!
+        for id in ["sf_vic_a", "sf_vic_b", "sf_vic_c"] {
+            register_v2(&mut engine, id);
+        }
+        engine.upsert_kit_tile_instances(
+            "15/sf_downtown".to_owned(),
+            37.7749,
+            -122.4194,
+            &three_inst,
+            vec![
+                KitTileRange { module_key: "pack-bay:sf_vic_a".to_owned(), first_instance: 0, instance_count: 1 },
+                KitTileRange { module_key: "pack-bay:sf_vic_b".to_owned(), first_instance: 1, instance_count: 1 },
+                KitTileRange { module_key: "pack-bay:sf_vic_c".to_owned(), first_instance: 2, instance_count: 1 },
+            ],
+        );
+        engine.render().expect("render SF");
+
+        let stats_sf = engine.endure_gpu_stats();
+        assert_eq!(stats_sf.kit_cpu_pack_bytes, 0);
+        assert!(stats_sf.kit_module_evictions_total >= 3, "expected >=3 PA evictions, got {}", stats_sf.kit_module_evictions_total);
+        assert!(stats_sf.kit_module_bytes <= tight_budget, "kit_module_bytes {} > budget {}", stats_sf.kit_module_bytes, tight_budget);
+        assert_eq!(stats_sf.kit_module_count, 3);
+        assert_eq!(stats_sf.kit_module_refcounted_count, 3);
+        for id in ["sf_vic_a", "sf_vic_b", "sf_vic_c"] {
+            assert!(engine.has_kit_module(&format!("pack-bay:{id}")), "SF module {id} must be resident");
+        }
+        for id in ["pa_house_a", "pa_house_b", "pa_house_c"] {
+            assert!(!engine.has_kit_module(&format!("pack-bay:{id}")), "PA module {id} should have evicted");
+        }
+
+        // 3. Roundtrip back to Palo Alto: unload SF tile, render empty transition frame, re-register PA modules.
+        assert!(engine.remove_kit_tile_instances("15/sf_downtown"));
+        engine.set_camera_position(37.4419, -122.1430, 16.5, 0.0, 0.0).expect("back to PA");
+        engine.render().expect("render PA transition");
+        for id in ["pa_house_a", "pa_house_b", "pa_house_c"] {
+            register_v2(&mut engine, id);
+        }
+        let stats_back = engine.endure_gpu_stats();
+        assert_eq!(stats_back.kit_cpu_pack_bytes, 0);
+        assert!(stats_back.kit_module_evictions_total >= 6);
+        assert!(stats_back.kit_module_bytes <= tight_budget);
+        assert_eq!(stats_back.kit_module_count, 3);
+        for id in ["pa_house_a", "pa_house_b", "pa_house_c"] {
+            assert!(engine.has_kit_module(&format!("pack-bay:{id}")), "re-registered PA module {id} must be resident");
+        }
     }
 }

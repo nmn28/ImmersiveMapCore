@@ -442,6 +442,33 @@ export interface EndureKitTileInstancesInput {
   readonly ranges: readonly EndureKitTileRange[];
 }
 
+export interface ImmKitV2Header {
+  readonly version: number;
+  readonly moduleCount: number;
+  readonly dirCodec: number;
+  readonly dirOffset: number;
+  readonly dirCompressedBytes: number;
+  readonly dirUncompressedBytes: number;
+  readonly dirEndOffset: number;
+}
+
+export interface ImmKitV2DirEntry {
+  readonly offset: number;
+  readonly compressedBytes: number;
+  readonly uncompressedBytes: number;
+  readonly vertexCount: number;
+  readonly stdIndexCount: number;
+  readonly nightIndexCount: number;
+  readonly codec: number;
+}
+
+export interface ImmKitV2Directory {
+  readonly version: number;
+  readonly moduleCount: number;
+  readonly dirEndOffset: number;
+  readonly entries: Readonly<Record<string, ImmKitV2DirEntry>>;
+}
+
 export interface EndureGpuStats {
   readonly buildingAndWaterBytes: number;
   readonly kitPaletteBytes: number;
@@ -452,6 +479,9 @@ export interface EndureGpuStats {
   readonly kitTileCount: number;
   readonly kitInstanceCount: number;
   readonly kitDrawnInstancesLastFrame: number;
+  readonly kitModuleEvictionsTotal: number;
+  readonly kitCpuPackBytes: number;
+  readonly kitModuleRefcountedCount: number;
   readonly propsAndOtherBytes: number;
   readonly totalBytes: number;
 }

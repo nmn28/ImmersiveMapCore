@@ -4,6 +4,8 @@
 //! Platform-independent wire codecs (JSON <-> `map-render` Endure types),
 //! preset parsers, terrain encoding parsers, and flat-buffer clustering wrappers.
 
+use std::collections::BTreeMap;
+
 use map_frame::cluster::cluster_points_flat as core_cluster_points_flat;
 use map_render::endure::string_id_to_u64;
 use map_render::{
@@ -13,7 +15,7 @@ use map_render::{
     EndureLightningBolt, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume,
     EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
     EndurePolyline2D, EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind,
-    EndureWeatherConfig, KitTileRange, TerrainEncoding,
+    EndureWeatherConfig, ImmKitV2Directory, ImmKitV2Header, KitTileRange, TerrainEncoding,
 };
 use map_style_file::{EndureStylePreset, endure_style_bytes as core_endure_style_bytes};
 use serde::{Deserialize, Serialize};
@@ -1086,6 +1088,9 @@ struct EndureGpuStatsWire {
     kit_tile_count: u32,
     kit_instance_count: u32,
     kit_drawn_instances_last_frame: u32,
+    kit_module_evictions_total: u64,
+    kit_cpu_pack_bytes: u64,
+    kit_module_refcounted_count: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
 }
@@ -1101,10 +1106,92 @@ pub fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_tile_count: stats.kit_tile_count,
         kit_instance_count: stats.kit_instance_count,
         kit_drawn_instances_last_frame: stats.kit_drawn_instances_last_frame,
+        kit_module_evictions_total: stats.kit_module_evictions_total,
+        kit_cpu_pack_bytes: stats.kit_cpu_pack_bytes,
+        kit_module_refcounted_count: stats.kit_module_refcounted_count,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
+}
+
+// ---- IMKT v2 Range-Friendly Header & Directory JSON ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2HeaderWire {
+    version: u32,
+    module_count: u32,
+    dir_codec: u32,
+    dir_offset: u32,
+    dir_compressed_bytes: u32,
+    dir_uncompressed_bytes: u32,
+    dir_end_offset: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2DirEntryWire {
+    offset: u64,
+    compressed_bytes: u32,
+    uncompressed_bytes: u32,
+    vertex_count: u32,
+    std_index_count: u32,
+    night_index_count: u32,
+    codec: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmKitV2DirectoryWire<'a> {
+    version: u32,
+    module_count: u32,
+    dir_end_offset: u64,
+    entries: BTreeMap<&'a str, ImmKitV2DirEntryWire>,
+}
+
+/// Parses the 32-byte IMKT v2 header and returns lightweight JSON metadata without retaining bytes.
+pub fn parse_immkit_v2_header_json(bytes: &[u8]) -> Result<String, String> {
+    let hdr = ImmKitV2Header::read(bytes)?;
+    let wire = ImmKitV2HeaderWire {
+        version: ImmKitV2Header::FORMAT_VERSION,
+        module_count: hdr.module_count,
+        dir_codec: hdr.dir_codec,
+        dir_offset: hdr.dir_offset,
+        dir_compressed_bytes: hdr.dir_compressed_bytes,
+        dir_uncompressed_bytes: hdr.dir_uncompressed_bytes,
+        dir_end_offset: hdr.dir_end_offset(),
+    };
+    serde_json::to_string(&wire).map_err(|e| format!("failed to serialize immkit v2 header: {e}"))
+}
+
+/// Parses the IMKT v2 directory block from a prefix slice and returns lightweight JSON metadata,
+/// immediately dropping all raw header/directory bytes.
+pub fn parse_immkit_v2_directory_json(bytes: &[u8]) -> Result<String, String> {
+    let dir = ImmKitV2Directory::read(bytes)?;
+    let mut entries = BTreeMap::new();
+    for m in &dir.modules {
+        entries.insert(
+            m.id.as_str(),
+            ImmKitV2DirEntryWire {
+                offset: m.payload_offset,
+                compressed_bytes: m.compressed_bytes,
+                uncompressed_bytes: m.uncompressed_bytes,
+                vertex_count: m.vertex_count,
+                std_index_count: m.std_index_count,
+                night_index_count: m.night_index_count,
+                codec: m.module_codec,
+            },
+        );
+    }
+    let wire = ImmKitV2DirectoryWire {
+        version: ImmKitV2Header::FORMAT_VERSION,
+        module_count: dir.header.module_count,
+        dir_end_offset: dir.header.dir_end_offset(),
+        entries,
+    };
+    serde_json::to_string(&wire)
+        .map_err(|e| format!("failed to serialize immkit v2 directory: {e}"))
 }
 
 #[cfg(test)]
@@ -1370,6 +1457,9 @@ mod tests {
             kit_tile_count: 2,
             kit_instance_count: 6,
             kit_drawn_instances_last_frame: 4,
+            kit_module_evictions_total: 7,
+            kit_cpu_pack_bytes: 0,
+            kit_module_refcounted_count: 2,
             props_and_other_bytes: 512,
             total_bytes: 4200,
         };
@@ -1384,7 +1474,47 @@ mod tests {
         assert_eq!(parsed["kitTileCount"], 2);
         assert_eq!(parsed["kitInstanceCount"], 6);
         assert_eq!(parsed["kitDrawnInstancesLastFrame"], 4);
+        assert_eq!(parsed["kitModuleEvictionsTotal"], 7);
+        assert_eq!(parsed["kitCpuPackBytes"], 0);
+        assert_eq!(parsed["kitModuleRefcountedCount"], 2);
         assert_eq!(parsed["propsAndOtherBytes"], 512);
         assert_eq!(parsed["totalBytes"], 4200);
+    }
+
+    #[test]
+    fn immkit_v2_header_and_directory_wire_json_roundtrip() {
+        use map_render::{ImmKitModuleInput, write_immkit_v2};
+        let verts = [
+            -1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25,
+             1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.25,
+             1.0,  1.0, 2.0, 0.0, 0.0, 1.0, 0.75, 0.75,
+        ];
+        let pack = write_immkit_v2(&[
+            ImmKitModuleInput::from_geometry("chalet", &verts, &[0, 1, 2], &[]),
+            ImmKitModuleInput::from_geometry("shed", &verts, &[0, 1, 2], &[0, 1, 2]),
+        ]);
+
+        let hdr_json = parse_immkit_v2_header_json(&pack[..32]).expect("header json");
+        let hdr: serde_json::Value = serde_json::from_str(&hdr_json).unwrap();
+        assert_eq!(hdr["version"], 2);
+        assert_eq!(hdr["moduleCount"], 2);
+        assert_eq!(hdr["dirCodec"], 1);
+        assert_eq!(hdr["dirOffset"], 32);
+        let dir_end = hdr["dirEndOffset"].as_u64().unwrap() as usize;
+        assert!(dir_end > 32 && dir_end <= pack.len());
+
+        let dir_json = parse_immkit_v2_directory_json(&pack[..dir_end]).expect("dir json");
+        let dir: serde_json::Value = serde_json::from_str(&dir_json).unwrap();
+        assert_eq!(dir["version"], 2);
+        assert_eq!(dir["moduleCount"], 2);
+        assert_eq!(dir["dirEndOffset"], dir_end);
+        let chalet = &dir["entries"]["chalet"];
+        assert_eq!(chalet["vertexCount"], 3);
+        assert_eq!(chalet["stdIndexCount"], 3);
+        assert_eq!(chalet["nightIndexCount"], 0);
+        assert_eq!(chalet["codec"], 1);
+        assert_eq!(chalet["offset"].as_u64().unwrap() % 256, 0);
+        let shed = &dir["entries"]["shed"];
+        assert_eq!(shed["nightIndexCount"], 3);
     }
 }

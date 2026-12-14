@@ -68,6 +68,7 @@ struct Fingerprint {
     camera_state: CameraState,
     draw_width: f64,
     draw_height: f64,
+    center_offset_ndc: [f64; 2],
     target_zoom: i32,
     flat: bool,
     globe_transition: f64,
@@ -108,6 +109,7 @@ impl FrameView {
             print.camera_state == input.camera_state
                 && print.draw_width == input.draw_width
                 && print.draw_height == input.draw_height
+                && print.center_offset_ndc == input.center_offset_ndc
                 && print.target_zoom == target_zoom
                 && print.flat == flat
                 && print.globe_transition == presentation.globe.transition
@@ -135,6 +137,7 @@ impl FrameView {
                 camera_state: input.camera_state,
                 draw_width: input.draw_width,
                 draw_height: input.draw_height,
+                center_offset_ndc: input.center_offset_ndc,
                 target_zoom,
                 flat,
                 globe_transition: presentation.globe.transition,
@@ -196,6 +199,10 @@ mod tests {
         let other = frame_view.resolve(&settings, &turned).expect("a view").content.clone();
         assert_ne!(other.targets, first.targets);
         assert_ne!(other.coverage_version, first.coverage_version);
+        // A camera padding alone moves what is in view: the coverage is planned again.
+        let padded = frame_view.resolve(&settings, &ViewInput { center_offset_ndc: [0.0, 0.9], ..turned }).expect("a view").content.clone();
+        assert_ne!(padded.targets, other.targets);
+        assert_ne!(padded.coverage_version, other.coverage_version);
         // The deepest zoom of the tileset caps the target zoom, and the rule set is still the camera zoom's.
         let deep = frame_view.resolve(&settings, &input(18.3, 30.0)).expect("a view");
         assert_eq!(deep.target_zoom, 15);

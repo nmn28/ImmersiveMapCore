@@ -2304,6 +2304,7 @@ impl MapEngine {
             transition_after: self.transition(),
             globe_radius_scale: self.settings.presentation.globe_radius_scale,
             anchor_factor: 1.0,
+            center_offset: [0.0, 0.0],
         });
         self.camera.set_center_world_mercator(center);
     }
@@ -2406,7 +2407,7 @@ impl MapEngine {
         let camera_state = self.camera.camera_state();
         let planning_zoom = self.camera.planning_zoom();
         let relief_heights = self.flat_tiles.relief_coverage_heights(&camera_state, &self.settings.presentation, planning_zoom);
-        let input = ViewInput { camera_state, planning_zoom, draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights };
+        let input = ViewInput { camera_state, planning_zoom, draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights, center_offset_ndc: [0.0, 0.0] };
         let Some(view) = self.view.resolve(&self.settings, &input) else {
             return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0, tile_stats: TileStats::default(), spherical: false, labels_shown: 0, road_names_shown: 0, surface_names_shown: 0, labels_on_roofs: 0 });
         };

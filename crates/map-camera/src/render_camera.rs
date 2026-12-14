@@ -96,16 +96,51 @@ pub struct CameraFrame {
     pub eye: [f64; 3],
     pub up: [f64; 3],
     pub frustum: Frustum,
+    /// Where the point the camera looks at is drawn from the middle of the
+    /// drawable, in normalized device coordinates, y up: zero without a
+    /// camera padding. The projection carries it already. What is drawn
+    /// with a projection of its own, as the stars are, shifts by it too.
+    pub center_offset_ndc: [f64; 2],
 }
 
 impl CameraFrame {
     /// The frame's camera for a drawable of `draw_width` by `draw_height`
     /// device pixels, `None` for an empty drawable.
     pub fn resolve(state: &CameraState, transition: f64, draw_width: f64, draw_height: f64) -> Option<CameraFrame> {
+        CameraFrame::resolve_off_center(state, transition, draw_width, draw_height, [0.0, 0.0])
+    }
+
+    /// The projection's shift that draws the middle of the view at
+    /// `center_offset_ndc` from it: a translation of the picture, after
+    /// the perspective.
+    pub fn center_shift(center_offset_ndc: [f64; 2]) -> Mat4 {
+        let mut shift = matrix::IDENTITY;
+        shift[12] = center_offset_ndc[0];
+        shift[13] = center_offset_ndc[1];
+        shift
+    }
+
+    /// Where a camera padding puts the point the camera looks at from
+    /// the middle of the drawable, in normalized device coordinates, y
+    /// up. `center_offset_points` is the padding's offset in points, x
+    /// right and y down: half of left less right, and of top less bottom.
+    pub fn center_offset_ndc(center_offset_points: [f64; 2], draw_width: f64, draw_height: f64, pixels_per_point: f64) -> [f64; 2] {
+        if !(draw_width > 0.0) || !(draw_height > 0.0) || !(pixels_per_point > 0.0) {
+            return [0.0, 0.0];
+        }
+        [2.0 * center_offset_points[0] * pixels_per_point / draw_width, -2.0 * center_offset_points[1] * pixels_per_point / draw_height]
+    }
+
+    /// `resolve` with the point the camera looks at drawn
+    /// `center_offset_ndc` from the middle of the drawable (a camera
+    /// padding). The whole drawable is still drawn: the frustum is the
+    /// shifted one, so what the shift brings into view is covered.
+    pub fn resolve_off_center(state: &CameraState, transition: f64, draw_width: f64, draw_height: f64, center_offset_ndc: [f64; 2]) -> Option<CameraFrame> {
         if !(draw_width > 0.0) || !(draw_height > 0.0) {
             return None;
         }
-        let projection = matrix::perspective(RenderCamera::VERTICAL_FOV_RADIANS, draw_width / draw_height, RenderCamera::NEAR_PLANE, RenderCamera::FAR_PLANE);
+        let perspective = matrix::perspective(RenderCamera::VERTICAL_FOV_RADIANS, draw_width / draw_height, RenderCamera::NEAR_PLANE, RenderCamera::FAR_PLANE);
+        let projection = if center_offset_ndc == [0.0, 0.0] { perspective } else { matrix::multiply(&CameraFrame::center_shift(center_offset_ndc), &perspective) };
         let (eye, up) = RenderCamera::pose(state, transition);
         let view = matrix::look_at(eye, [0.0, 0.0, 0.0], up);
         let projection_view = matrix::multiply(&projection, &view);
@@ -119,6 +154,7 @@ impl CameraFrame {
             eye,
             up,
             frustum: Frustum::new(&projection_view),
+            center_offset_ndc,
         })
     }
 }

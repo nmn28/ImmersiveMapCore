@@ -97,3 +97,23 @@ fn the_camera_moves_in_on_the_globe_toward_a_pole() {
     let planet = CameraState::new(high.center_world_mercator, 2.0, 0.0, 0.0);
     assert!(close(CameraFrame::resolve(&planet, 0.0, 4.0, 3.0).expect("a frame").eye[2], 1.0));
 }
+
+#[test]
+fn a_padded_camera_draws_its_centre_off_the_middle() {
+    let state = CameraState::new(world_mercator(40.7f64.to_radians(), (-74.0f64).to_radians()), 9.0, 0.4, 0.8);
+    let plain = CameraFrame::resolve(&state, 1.0, 1000.0, 500.0).expect("a frame");
+    assert_eq!(plain.center_offset_ndc, [0.0, 0.0]);
+    // A sheet 100 points tall over the bottom of a view 500 by 250 points, two pixels to a point:
+    // the centre rises 50 points, a fifth of the view's height, 0.4 of the way from the middle to the top.
+    let offset = CameraFrame::center_offset_ndc([0.0, -50.0], 1000.0, 500.0, 2.0);
+    assert!(close(offset[0], 0.0) && close(offset[1], 0.4), "{offset:?}");
+    assert_eq!(CameraFrame::center_offset_ndc([10.0, 10.0], 0.0, 500.0, 2.0), [0.0, 0.0]);
+    let padded = CameraFrame::resolve_off_center(&state, 1.0, 1000.0, 500.0, offset).expect("a frame");
+    // The point the camera looks at, the world's origin, is drawn there, and the eye stands where it stood.
+    let m = &padded.projection_view;
+    assert!(close(m[12] / m[15], 0.0) && close(m[13] / m[15], 0.4));
+    let plain_m = &plain.projection_view;
+    assert!(close(plain_m[12] / plain_m[15], 0.0) && close(plain_m[13] / plain_m[15], 0.0));
+    assert_eq!((padded.eye, padded.view), (plain.eye, plain.view));
+    assert_ne!(padded.frustum, plain.frustum, "what the shift brings into view is covered");
+}

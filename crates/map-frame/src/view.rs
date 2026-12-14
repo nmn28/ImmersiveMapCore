@@ -44,6 +44,10 @@ pub struct ViewInput {
     pub forced_surface: Option<SurfaceMode>,
     /// How far the ground relief falls and rises about the plane, in world units, `None` off the relief.
     pub relief_heights: Option<(f64, f64)>,
+    /// Where the point the camera looks at is drawn from the middle of the
+    /// drawable, in normalized device coordinates, y up
+    /// (`CameraFrame::center_offset_ndc`): zero without a camera padding.
+    pub center_offset_ndc: [f64; 2],
 }
 
 /// A frame's view. The coverage is the resolver's own, valid until its next frame.
@@ -92,7 +96,7 @@ impl FrameView {
     /// The frame's view, `None` for an empty drawable.
     pub fn resolve(&mut self, settings: &ViewSettings, input: &ViewInput) -> Option<View<'_>> {
         let presentation = Presentation::resolve(&input.camera_state, &settings.presentation, input.forced_surface);
-        let camera = CameraFrame::resolve(&input.camera_state, presentation.transition, input.draw_width, input.draw_height)?;
+        let camera = CameraFrame::resolve_off_center(&input.camera_state, presentation.transition, input.draw_width, input.draw_height, input.center_offset_ndc)?;
         let target_zoom = target_zoom(input.planning_zoom, settings.maximum_zoom_level);
         // The frame is drawn by the rules of the set its planning zoom falls
         // in. Not the target zoom: that stops at the tileset's deepest zoom,
@@ -155,7 +159,7 @@ mod tests {
 
     fn input(zoom: f64, pitch_degrees: f64) -> ViewInput {
         let center = world_mercator(40.7f64.to_radians(), (-74.0f64).to_radians());
-        ViewInput { camera_state: CameraState::new(center, zoom, 0.3, pitch_degrees.to_radians()), planning_zoom: zoom, draw_width: 1024.0, draw_height: 768.0, forced_surface: None, relief_heights: None }
+        ViewInput { camera_state: CameraState::new(center, zoom, 0.3, pitch_degrees.to_radians()), planning_zoom: zoom, draw_width: 1024.0, draw_height: 768.0, forced_surface: None, relief_heights: None, center_offset_ndc: [0.0, 0.0] }
     }
 
     #[test]

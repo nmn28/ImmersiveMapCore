@@ -137,6 +137,10 @@ pub struct ZoomAnchorInput {
     pub globe_radius_scale: f64,
     /// How much of the compensation is applied, 1 for all of it.
     pub anchor_factor: f64,
+    /// Where the point the camera looks at is drawn from the middle of
+    /// the viewport, in points, x right and y down: a camera padding's
+    /// offset, zero without one.
+    pub center_offset: [f64; 2],
 }
 
 fn normalized_world_units_per_point(zoom: f64, transition: f64, latitude: f64, viewport_height: f64, globe_radius_scale: f64) -> f64 {
@@ -152,8 +156,9 @@ pub fn zoom_anchor_center(input: &ZoomAnchorInput) -> [f64; 2] {
     if !(width > 0.0) || !(height > 0.0) || !(input.anchor_factor > 0.0) || input.zoom_before == input.zoom_after {
         return center;
     }
-    let anchor_x = input.anchor_point[0] - width * 0.5;
-    let anchor_y = height * 0.5 - input.anchor_point[1];
+    // From the point the camera looks at, the middle moved by the padding, y up.
+    let anchor_x = input.anchor_point[0] - width * 0.5 - input.center_offset[0];
+    let anchor_y = height * 0.5 + input.center_offset[1] - input.anchor_point[1];
     if anchor_x == 0.0 && anchor_y == 0.0 {
         return center;
     }
@@ -224,11 +229,15 @@ mod tests {
 
     #[test]
     fn a_zoom_about_a_point_keeps_the_point_and_one_about_the_centre_keeps_the_centre() {
-        let input = ZoomAnchorInput { anchor_point: [900.0, 300.0], viewport_size: [1200.0, 800.0], center_world_mercator: [0.5, 0.4], zoom_before: 12.0, zoom_after: 12.5, bearing: 0.0, transition_before: 1.0, transition_after: 1.0, globe_radius_scale: 0.14, anchor_factor: 1.0 };
+        let input = ZoomAnchorInput { anchor_point: [900.0, 300.0], viewport_size: [1200.0, 800.0], center_world_mercator: [0.5, 0.4], zoom_before: 12.0, zoom_after: 12.5, bearing: 0.0, transition_before: 1.0, transition_after: 1.0, globe_radius_scale: 0.14, anchor_factor: 1.0, center_offset: [0.0, 0.0] };
         let moved = zoom_anchor_center(&input);
         assert!(moved[0] > 0.5 && moved[1] < 0.4, "toward the anchor, east and north of the centre");
         assert_eq!(zoom_anchor_center(&ZoomAnchorInput { anchor_point: [600.0, 400.0], ..input }), input.center_world_mercator);
         assert_eq!(zoom_anchor_center(&ZoomAnchorInput { zoom_after: 12.0, ..input }), input.center_world_mercator);
+        // With a padding the still point is the padded centre, not the viewport's middle.
+        let padded = ZoomAnchorInput { anchor_point: [600.0, 300.0], center_offset: [0.0, -100.0], ..input };
+        assert_eq!(zoom_anchor_center(&padded), input.center_world_mercator);
+        assert_ne!(zoom_anchor_center(&ZoomAnchorInput { anchor_point: [600.0, 400.0], ..padded }), input.center_world_mercator);
         // The world point under the anchor is the same before and after.
         let latitude = latitude_from_normalized_world_y(0.4);
         let under = |center: [f64; 2], zoom: f64| center[0] + 300.0 * normalized_world_units_per_point(zoom, 1.0, latitude, 800.0, 0.14);

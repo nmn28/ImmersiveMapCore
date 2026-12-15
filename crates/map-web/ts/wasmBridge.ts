@@ -104,6 +104,7 @@ export interface WasmMapEngine {
     duration_sec: number,
   ): void;
   project(lng: number, lat: number): Float32Array | undefined;
+  project_at_altitude(lng: number, lat: number, altitude_meters: number): Float32Array | undefined;
   unproject(x: number, y: number): Float64Array | undefined;
   pan(dx: number, dy: number): void;
   end_pan_with_velocity(vx: number, vy: number): boolean;
@@ -140,6 +141,7 @@ export interface WasmMapEngine {
   ): boolean;
   set_scene_model_visible(id: number, visible: boolean): boolean;
   remove_scene_model(id: number): boolean;
+  scene_model_local_bounds(id: number): Float32Array | undefined;
 
   set_hidden_building_ids(ids: Float64Array): void;
   set_procedural_covered_tiles(tiles_json: string): void;

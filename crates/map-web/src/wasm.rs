@@ -564,8 +564,26 @@ impl MapWebEngine {
         }
     }
 
+    /// Projects `(lng, lat)` into screen **physical device pixels** `[x, y]`
+    /// (top-left origin, `+x` right, `+y` down; divide by `devicePixelRatio` for CSS logical px).
     pub fn project(&self, lng: f64, lat: f64) -> Option<Box<[f32]>> {
         let (x, y) = self.engine.as_ref()?.project_coordinate(lng, lat)?;
+        Some(vec![x, y].into_boxed_slice())
+    }
+
+    /// Projects `(lng, lat)` at `altitude_meters` above the local ground surface into
+    /// screen **physical device pixels** `[x, y]` (same coordinate units as `project(lng, lat)`;
+    /// divide by `devicePixelRatio` for CSS logical pixels).
+    pub fn project_at_altitude(
+        &self,
+        lng: f64,
+        lat: f64,
+        altitude_meters: f64,
+    ) -> Option<Box<[f32]>> {
+        let (x, y) = self
+            .engine
+            .as_ref()?
+            .project_coordinate_at_altitude(lng, lat, altitude_meters)?;
         Some(vec![x, y].into_boxed_slice())
     }
 
@@ -696,6 +714,14 @@ impl MapWebEngine {
         self.engine
             .as_mut()
             .is_some_and(|e| e.remove_scene_model(id))
+    }
+
+    /// Returns the local scene-space AABB `[minX, minY, minZ, maxX, maxY, maxZ]` in glTF metres
+    /// for a loaded scene model by numeric ID (`u32`, matching `set_scene_model_from_glb`),
+    /// or `undefined`/`None` before load or after removal.
+    pub fn scene_model_local_bounds(&self, id: u32) -> Option<Box<[f32]>> {
+        let (min, max) = self.engine.as_ref()?.scene_model_local_bounds(u64::from(id))?;
+        Some(vec![min[0], min[1], min[2], max[0], max[1], max[2]].into_boxed_slice())
     }
 
     // ---- Endure 3D World (T1-T6) ----

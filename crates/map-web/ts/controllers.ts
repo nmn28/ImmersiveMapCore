@@ -950,6 +950,18 @@ export class ImmersiveMapSceneModelsController {
   models(): ImmersiveMapSceneModel[] {
     return Array.from(this.modelsById.values());
   }
+
+  localBounds(id: number): {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  } | null {
+    const raw = this.engine?.scene_model_local_bounds(id);
+    if (!raw || raw.length < 6) return null;
+    return {
+      min: [raw[0], raw[1], raw[2]],
+      max: [raw[3], raw[4], raw[5]],
+    };
+  }
 }
 
 // ── Endure 3D World + Phase 3B Controller (`map.endure`) ────────────────────

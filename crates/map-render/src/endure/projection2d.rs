@@ -126,21 +126,34 @@ impl SurfaceProjection {
                     return None;
                 }
 
-                if elev_m.abs() > 1e-6 {
+                if elev_m.abs() > 1e-9 {
                     let u = self.world_units_per_meter_at(lat_deg);
                     let lift = elev_m * u;
-                    if t <= 1e-9 {
-                        // Radial outward normal on resting sphere (centered at (0, 0, -R)).
-                        let nx = world[0];
-                        let ny = world[1];
-                        let nz = world[2] + radius;
-                        let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
-                        world[0] += (nx / nlen) * lift;
-                        world[1] += (ny / nlen) * lift;
-                        world[2] += (nz / nlen) * lift;
+                    // Match `scene_models::anchor::resolve_anchor_oriented`: blend the
+                    // rotated radial outward normal with `+Z` across the unroll transition.
+                    let r = &self.globe_constants.rotation;
+                    let rotated_up = [
+                        r[0] * unit_dir[0] + r[1] * unit_dir[1] + r[2] * unit_dir[2],
+                        r[4] * unit_dir[0] + r[5] * unit_dir[1] + r[6] * unit_dir[2],
+                        r[8] * unit_dir[0] + r[9] * unit_dir[1] + r[10] * unit_dir[2],
+                    ];
+                    let tc = t.clamp(0.0, 1.0);
+                    let up_raw = [
+                        rotated_up[0] * (1.0 - tc),
+                        rotated_up[1] * (1.0 - tc),
+                        rotated_up[2] * (1.0 - tc) + tc,
+                    ];
+                    let ulen =
+                        (up_raw[0] * up_raw[0] + up_raw[1] * up_raw[1] + up_raw[2] * up_raw[2])
+                            .sqrt();
+                    let up = if ulen > 1e-12 {
+                        [up_raw[0] / ulen, up_raw[1] / ulen, up_raw[2] / ulen]
                     } else {
-                        world[2] += lift;
-                    }
+                        [0.0, 0.0, 1.0]
+                    };
+                    world[0] += up[0] * lift;
+                    world[1] += up[1] * lift;
+                    world[2] += up[2] * lift;
                 }
                 Some(world)
             }
@@ -203,10 +216,54 @@ impl SurfaceProjection {
         Some((sx, sy))
     }
 
+    /// Projects `(lng_deg, lat_deg)` at `altitude_meters` above an optional sampled
+    /// `ground_elevation_m` into screen device pixels `(screen_x, screen_y)`.
+    ///
+    /// Uses the exact same ground-relief datum elevation and local-up `world_units_per_meter`
+    /// vertical offset as `SceneModelSubsystem` in both Flat and Globe/Unroll modes so
+    /// `project_coordinate_above_ground(lng, lat, g, 1.0) - project_coordinate_above_ground(lng, lat, g, 0.0)`
+    /// measures the exact rendered screen device pixels per vertical metre of a scene model.
+    pub fn project_coordinate_above_ground(
+        &self,
+        lng_deg: f64,
+        lat_deg: f64,
+        ground_elevation_m: Option<f64>,
+        altitude_meters: f64,
+    ) -> Option<(f32, f32)> {
+        let world = match self.presentation.surface_mode {
+            SurfaceMode::Flat => {
+                let (mut pos, local_u) = geo_to_flat_world(
+                    lng_deg,
+                    lat_deg,
+                    ground_elevation_m.unwrap_or(self.relief.datum_metres),
+                    &self.presentation.flat,
+                    self.relief,
+                );
+                if !self.relief.is_active {
+                    pos[2] = 0.0;
+                }
+                pos[2] += altitude_meters * local_u;
+                pos
+            }
+            SurfaceMode::Spherical => self.geo_to_world(lng_deg, lat_deg, altitude_meters)?,
+        };
+        self.world_to_screen(world)
+    }
+
+    /// Projects `(lng_deg, lat_deg)` at `altitude_meters` above the local ground surface
+    /// into screen device pixels `(screen_x, screen_y)`.
+    pub fn project_coordinate_at_altitude(
+        &self,
+        lng_deg: f64,
+        lat_deg: f64,
+        altitude_meters: f64,
+    ) -> Option<(f32, f32)> {
+        self.project_coordinate_above_ground(lng_deg, lat_deg, None, altitude_meters)
+    }
+
     /// Projects `(lng_deg, lat_deg)` into screen device pixels `(screen_x, screen_y)`.
     pub fn project_coordinate(&self, lng_deg: f64, lat_deg: f64) -> Option<(f32, f32)> {
-        let world = self.geo_to_world(lng_deg, lat_deg, 0.0)?;
-        self.world_to_screen(world)
+        self.project_coordinate_at_altitude(lng_deg, lat_deg, 0.0)
     }
 
     /// Unprojects screen device pixels `(screen_x, screen_y)` back to `(lng_deg, lat_deg)`.
@@ -400,4 +457,146 @@ pub fn point_in_ring(lng: f64, lat: f64, ring: &[[f64; 2]]) -> bool {
         j = i;
     }
     inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene_models::anchor::resolve_anchor;
+    use map_camera::{CameraState, PresentationSettings};
+
+    fn make_projection(
+        lat_deg: f64,
+        lng_deg: f64,
+        zoom: f64,
+        bearing_deg: f64,
+        pitch_deg: f64,
+        width: u32,
+        height: u32,
+        relief: FrameRelief,
+    ) -> SurfaceProjection {
+        let center = world_mercator(lat_deg.to_radians(), lng_deg.to_radians());
+        let state = CameraState::new(center, zoom, bearing_deg.to_radians(), pitch_deg.to_radians());
+        let settings = PresentationSettings {
+            automatic_transition_start_zoom: 5.0,
+            automatic_transition_span: 2.0,
+            globe_radius_scale: 1.0,
+            is_globe_enabled: true,
+            air_handover_start: 0.0,
+            air_handover_end: 1.0,
+        };
+        let pres = Presentation::resolve(&state, &settings, None);
+        let cam = CameraFrame::resolve(&state, pres.transition, f64::from(width), f64::from(height))
+            .expect("valid camera frame");
+        SurfaceProjection::from_frame(pres, &cam, width, height, 1.0, relief)
+    }
+
+    #[test]
+    fn project_coordinate_at_altitude_matches_scene_model_anchor_in_flat_relief_and_globe() {
+        let lng = -122.0800;
+        let lat = 37.3900;
+
+        // 1. Flat mode (no relief)
+        let flat = make_projection(lat, lng, 16.0, 0.0, 55.0, 390, 844, FrameRelief::default());
+        assert_eq!(flat.presentation.surface_mode, SurfaceMode::Flat);
+        let p0 = flat.project_coordinate_at_altitude(lng, lat, 0.0).expect("p0");
+        let p1 = flat.project_coordinate_at_altitude(lng, lat, 1.0).expect("p1");
+        assert_eq!(flat.project_coordinate(lng, lat), Some(p0));
+        assert!(p1.1 < p0.1, "altitude +1m must be strictly above ground: p0={p0:?} p1={p1:?}");
+
+        let anchor = resolve_anchor(
+            lng,
+            lat,
+            0.0,
+            0.0,
+            1.0,
+            &flat.presentation,
+            flat.eye,
+            FrameRelief::default(),
+            None,
+        );
+        // glTF +Y = +1m transforms to column 1 + translation of `anchor.model_matrix`.
+        let anchor_top = [
+            anchor.model_matrix[4] + anchor.model_matrix[12],
+            anchor.model_matrix[5] + anchor.model_matrix[13],
+            anchor.model_matrix[6] + anchor.model_matrix[14],
+        ];
+        let anchor_top_screen = flat.world_to_screen(anchor_top).expect("anchor top");
+        assert!(
+            (p1.0 - anchor_top_screen.0).abs() < 1e-4 && (p1.1 - anchor_top_screen.1).abs() < 1e-4,
+            "flat p1={p1:?} vs anchor_top={anchor_top_screen:?}"
+        );
+
+        // 2. Flat mode with active relief (datum = 1600m, point at 1650m, exaggeration = 1.5)
+        let u_center = world_units_per_meter(
+            lat.to_radians(),
+            flat.presentation.flat.render_map_size,
+        );
+        let relief = FrameRelief {
+            is_active: true,
+            datum_metres: 1600.0,
+            strength: 1.5,
+            world_units_per_meter: u_center,
+        };
+        let flat_relief = make_projection(lat, lng, 16.0, 0.0, 55.0, 390, 844, relief);
+        let rp0 = flat_relief
+            .project_coordinate_above_ground(lng, lat, Some(1650.0), 0.0)
+            .expect("rp0");
+        let rp1 = flat_relief
+            .project_coordinate_above_ground(lng, lat, Some(1650.0), 1.0)
+            .expect("rp1");
+        assert!(rp1.1 < rp0.1, "relief +1m must be strictly above ground: rp0={rp0:?} rp1={rp1:?}");
+        let relief_anchor = resolve_anchor(
+            lng,
+            lat,
+            1650.0,
+            0.0,
+            1.0,
+            &flat_relief.presentation,
+            flat_relief.eye,
+            relief,
+            Some(1650.0),
+        );
+        let relief_top = [
+            relief_anchor.model_matrix[4] + relief_anchor.model_matrix[12],
+            relief_anchor.model_matrix[5] + relief_anchor.model_matrix[13],
+            relief_anchor.model_matrix[6] + relief_anchor.model_matrix[14],
+        ];
+        let relief_top_screen = flat_relief.world_to_screen(relief_top).expect("relief top");
+        assert!(
+            (rp1.0 - relief_top_screen.0).abs() < 1e-4 && (rp1.1 - relief_top_screen.1).abs() < 1e-4,
+            "relief rp1={rp1:?} vs relief_top={relief_top_screen:?}"
+        );
+
+        // 3. Globe & Unroll modes (zoom 2.0 resting sphere + zoom 6.0 mid-unroll)
+        for zoom in [2.0, 6.0] {
+            let globe = make_projection(lat, lng, zoom, 0.0, 40.0, 390, 844, FrameRelief::default());
+            assert_eq!(globe.presentation.surface_mode, SurfaceMode::Spherical);
+            let alt = 10_000.0;
+            let gp0 = globe.project_coordinate_at_altitude(lng, lat, 0.0).expect("gp0");
+            let gp1 = globe.project_coordinate_at_altitude(lng, lat, alt).expect("gp1");
+            assert!(gp1.1 < gp0.1, "zoom {zoom}: altitude +{alt}m must be strictly above ground");
+            let g_anchor = resolve_anchor(
+                lng,
+                lat,
+                alt as f32,
+                0.0,
+                1.0,
+                &globe.presentation,
+                globe.eye,
+                FrameRelief::default(),
+                None,
+            );
+            let g_origin = [
+                g_anchor.model_matrix[12],
+                g_anchor.model_matrix[13],
+                g_anchor.model_matrix[14],
+            ];
+            let g_screen = globe.world_to_screen(g_origin).expect("globe anchor");
+            assert!(
+                (gp1.0 - g_screen.0).abs() < 1e-3 && (gp1.1 - g_screen.1).abs() < 1e-3,
+                "zoom {zoom}: gp1={gp1:?} vs g_screen={g_screen:?}"
+            );
+        }
+    }
 }

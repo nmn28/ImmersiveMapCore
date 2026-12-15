@@ -755,16 +755,25 @@ impl FlatTilesSubsystem {
 
     /// Settles this frame's `FrameRelief` (active state, datum, strength, world scale).
     pub fn settle_relief(&self, view: &map_frame::view::View<'_>, planning_zoom: f64) -> FrameRelief {
+        self.settle_relief_for_presentation(&view.presentation, planning_zoom)
+    }
+
+    /// Settles `FrameRelief` for a resolved `Presentation` and `planning_zoom`.
+    pub fn settle_relief_for_presentation(
+        &self,
+        presentation: &map_camera::Presentation,
+        planning_zoom: f64,
+    ) -> FrameRelief {
         let settings = self.relief.settings();
-        let flat = view.presentation.surface_mode == SurfaceMode::Flat;
+        let flat = presentation.surface_mode == SurfaceMode::Flat;
         let is_active = self.relief.is_enabled()
             && flat
             && settings.exaggeration > 0.0
             && planning_zoom >= settings.appear_zoom
             && planning_zoom < settings.collapse_zoom;
-        let center = view.presentation.camera_state.center_world_mercator;
+        let center = presentation.camera_state.center_world_mercator;
         let lat = map_geo::projection::latitude_from_normalized_world_y(center[1]);
-        let world_units_per_meter = map_geo::projection::world_units_per_meter(lat, view.presentation.flat.render_map_size);
+        let world_units_per_meter = map_geo::projection::world_units_per_meter(lat, presentation.flat.render_map_size);
         let datum_metres = if is_active {
             f64::from(self.relief.elevation_mercator(center[0], center[1]).unwrap_or(0.0))
         } else {

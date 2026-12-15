@@ -45,6 +45,8 @@ struct GpuPrimitive {
 
 struct SkinnedModelInstance {
     primitives: Vec<GpuPrimitive>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
     lng: f64,
     lat: f64,
     altitude_m: f32,
@@ -558,6 +560,8 @@ impl SceneModelSubsystem {
             id.into(),
             SkinnedModelInstance {
                 primitives,
+                bounds_min: parsed.bounds_min,
+                bounds_max: parsed.bounds_max,
                 lng,
                 lat,
                 altitude_m,
@@ -624,6 +628,21 @@ impl SceneModelSubsystem {
     /// Removes a numeric-ID scene model. Returns `true` if one was removed.
     pub fn remove_scene_model(&mut self, id: u32) -> bool {
         self.models.remove(&Self::numeric_key(id)).is_some()
+    }
+
+    /// Returns the local scene-space AABB `(bounds_min, bounds_max)` in glTF metres
+    /// for a numeric-ID scene model once loaded, or `None` if not present.
+    pub fn scene_model_local_bounds(&self, id: u64) -> Option<([f32; 3], [f32; 3])> {
+        let key = format!("scene-model:{id}");
+        let model = self.models.get(&key)?;
+        Some((model.bounds_min, model.bounds_max))
+    }
+
+    /// Returns the local scene-space AABB `(bounds_min, bounds_max)` in glTF metres
+    /// for a string-ID skinned scene model once loaded, or `None` if not present.
+    pub fn skinned_model_local_bounds(&self, id: &str) -> Option<([f32; 3], [f32; 3])> {
+        let model = self.models.get(id)?;
+        Some((model.bounds_min, model.bounds_max))
     }
 
     /// Updates a registered skinned model's geographic placement and joint matrices

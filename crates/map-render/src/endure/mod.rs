@@ -1945,4 +1945,107 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn project_coordinate_at_altitude_zoom_18_16_15_proof_and_scene_model_local_bounds() {
+        let lat = 37.3900;
+        let lng = -122.0800;
+        let pitch_rad = 55.0_f64.to_radians();
+        let bearing_rad = 0.0_f64;
+        let measured_avatar_height = 1.9494_f64;
+
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+
+        for (w, h) in [(390u32, 844u32), (1280u32, 800u32)] {
+            let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(w, h, &tiles, &settings))
+                .expect("offscreen engine");
+            engine.set_pixels_per_point(1.0);
+            println!("=== Viewport {w}x{h} (dpr=1.0, Mountain View lat={lat:.4}, lng={lng:.4}, pitch=55 deg, bearing=0 deg) ===");
+            for zoom in [18.0_f64, 16.0, 15.0] {
+                engine
+                    .set_camera_position(lat, lng, zoom, bearing_rad, pitch_rad)
+                    .expect("set camera");
+                let p0 = engine
+                    .project_coordinate_at_altitude(lng, lat, 0.0)
+                    .expect("p0");
+                let p1 = engine
+                    .project_coordinate_at_altitude(lng, lat, 1.0)
+                    .expect("p1");
+                assert_eq!(
+                    engine.project_coordinate(lng, lat),
+                    Some(p0),
+                    "project_coordinate must match project_coordinate_at_altitude(..., 0.0)"
+                );
+                assert!(
+                    p1.1 < p0.1,
+                    "viewport {w}x{h} z{zoom}: p1.y ({}) must be strictly smaller than p0.y ({})",
+                    p1.1,
+                    p0.1
+                );
+
+                let px_per_metre = f64::from(p1.0 - p0.0).hypot(f64::from(p1.1 - p0.1));
+                let scale = f64::max(1.0, 56.0 / (measured_avatar_height * px_per_metre));
+                let rendered_height_pt = measured_avatar_height * scale * px_per_metre;
+                let cutout_radius_pt = 0.6 * rendered_height_pt;
+
+                println!(
+                    "z{zoom:.0}: p0=({:.4}, {:.4}) p1=({:.4}, {:.4}) pxPerMetre={:.6} scale={:.6} renderedHeightPt={:.4} cutoutRadiusPt={:.4}",
+                    p0.0, p0.1, p1.0, p1.1, px_per_metre, scale, rendered_height_pt, cutout_radius_pt
+                );
+                assert!(px_per_metre > 0.0 && px_per_metre.is_finite());
+                assert!(rendered_height_pt >= 56.0 - 1e-6);
+            }
+        }
+
+        // Verify scene_model_local_bounds lifecycle: None before load -> Some after load -> None after removal.
+        let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(390, 844, &tiles, &settings))
+            .expect("offscreen engine");
+        assert_eq!(engine.scene_model_local_bounds(42), None);
+
+        let quantized_glb = crate::scene_models::glb::test_helpers::quantized_skinned_glb();
+        engine
+            .set_scene_model_from_glb(42, &quantized_glb, lng, lat, 0.0, 0.0, 0.0, 0.0, 1.0, true)
+            .expect("load quantized skinned glb");
+        let (q_min, q_max) = engine
+            .scene_model_local_bounds(42)
+            .expect("bounds available after load");
+        let q_height = q_max[1] - q_min[1];
+        assert!(
+            (q_min[1] - (-0.95)).abs() < 1e-3 && (q_height - 1.95).abs() < 1e-3,
+            "unexpected quantized bounds: min={q_min:?} max={q_max:?} height={q_height}"
+        );
+        assert!(engine.remove_scene_model(42));
+        assert_eq!(engine.scene_model_local_bounds(42), None);
+
+        // Verify exact nick_default_avatar.glb bounds when present on disk.
+        let avatar_path = std::path::Path::new("/Volumes/EndureUE/tmp/nick_default_avatar.glb");
+        if avatar_path.is_file() {
+            let bytes = std::fs::read(avatar_path).expect("read nick_default_avatar.glb");
+            engine
+                .set_scene_model_from_glb(7, &bytes, lng, lat, 0.0, 0.0, 0.0, 0.0, 1.0, true)
+                .expect("load nick_default_avatar.glb");
+            let (min, max) = engine
+                .scene_model_local_bounds(7)
+                .expect("avatar bounds after load");
+            let height = max[1] - min[1];
+            println!(
+                "nick_default_avatar.glb bounds: min={min:?} max={max:?} height={height:.6} minY={:.6}",
+                min[1]
+            );
+            assert!(
+                (height - 1.9494).abs() < 0.01,
+                "expected nick_default_avatar.glb height ≈ 1.9494 m, got {height}"
+            );
+            assert!(
+                (min[1] - (-0.9505)).abs() < 0.01,
+                "expected nick_default_avatar.glb minY ≈ -0.9505 m, got {}",
+                min[1]
+            );
+            assert!(engine.remove_scene_model(7));
+            assert_eq!(engine.scene_model_local_bounds(7), None);
+        }
+    }
 }

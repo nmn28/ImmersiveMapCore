@@ -296,6 +296,13 @@ export interface CameraProjectionHost {
     readonly lng: number;
     readonly lat: number;
   }) => { readonly x: number; readonly y: number } | null;
+  readonly projectAtAltitude: (
+    coord: {
+      readonly lng: number;
+      readonly lat: number;
+    },
+    altitudeMeters: number,
+  ) => { readonly x: number; readonly y: number } | null;
   readonly unproject: (point: {
     readonly x: number;
     readonly y: number;
@@ -380,6 +387,16 @@ export class ImmersiveMapCameraController {
     readonly lat: number;
   }): { readonly x: number; readonly y: number } | null {
     return this.projectionHost?.project(coord) ?? null;
+  }
+
+  projectAtAltitude(
+    coord: {
+      readonly lng: number;
+      readonly lat: number;
+    },
+    altitudeMeters: number,
+  ): { readonly x: number; readonly y: number } | null {
+    return this.projectionHost?.projectAtAltitude(coord, altitudeMeters) ?? null;
   }
 
   unproject(point: {

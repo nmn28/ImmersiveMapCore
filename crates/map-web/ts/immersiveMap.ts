@@ -466,6 +466,19 @@ export class ImmersiveMap {
     return { x: pt[0] / this.dpr, y: pt[1] / this.dpr };
   }
 
+  projectCoordinateAtAltitude(
+    coord: {
+      readonly lng: number;
+      readonly lat: number;
+    },
+    altitudeMeters: number,
+  ): { readonly x: number; readonly y: number } | null {
+    if (!this.engine) return null;
+    const pt = this.engine.project_at_altitude(coord.lng, coord.lat, altitudeMeters);
+    if (!pt || pt.length < 2) return null;
+    return { x: pt[0] / this.dpr, y: pt[1] / this.dpr };
+  }
+
   unprojectPoint(point: {
     readonly x: number;
     readonly y: number;
@@ -925,6 +938,8 @@ export class ImmersiveMap {
       },
       {
         project: (coord) => this.projectCoordinate(coord),
+        projectAtAltitude: (coord, altitudeMeters) =>
+          this.projectCoordinateAtAltitude(coord, altitudeMeters),
         unproject: (pt) => this.unprojectPoint(pt),
       },
     );

@@ -943,6 +943,12 @@ impl MapEngine {
         self.scene_models.remove_scene_model(id)
     }
 
+    /// Returns the local scene-space AABB `(bounds_min, bounds_max)` in glTF metres
+    /// for a loaded scene model by numeric ID, or `None` before load or after removal.
+    pub fn scene_model_local_bounds(&self, id: u64) -> Option<([f32; 3], [f32; 3])> {
+        self.scene_models.scene_model_local_bounds(id)
+    }
+
     /// Suppresses plain extruded buildings for the given OSM IDs (raw 44-bit or Protomaps feature IDs).
     pub fn set_hidden_building_ids(&mut self, ids: Vec<u64>) {
         self.model_tiles
@@ -1552,21 +1558,47 @@ impl MapEngine {
             f64::from(self.width),
             f64::from(self.height),
         )?;
+        let relief = self
+            .flat_tiles
+            .settle_relief_for_presentation(&pres, self.camera.planning_zoom());
         Some(SurfaceProjection::from_frame(
             pres,
             &camera,
             self.width,
             self.height,
             self.pixels_per_point,
-            crate::frame::FrameRelief::default(),
+            relief,
         ))
+    }
+
+    /// Projects geographic `(lng_deg, lat_deg)` at `altitude_meters` above the local ground
+    /// surface to screen device pixels `(screen_x, screen_y)` (top-left origin, `+x` right,
+    /// `+y` down; works identically in Flat 2D, tilted 3D with or without ground relief, and
+    /// Globe/Unroll modes).
+    ///
+    /// Uses the exact same ground-relief elevation and `world_units_per_meter` local-up
+    /// vertical offset as `SceneModelSubsystem`, so
+    /// `project_coordinate_at_altitude(lng, lat, 1.0) - project_coordinate_at_altitude(lng, lat, 0.0)`
+    /// measures the exact rendered screen device pixels per vertical metre.
+    pub fn project_coordinate_at_altitude(
+        &self,
+        lng: f64,
+        lat: f64,
+        altitude_meters: f64,
+    ) -> Option<(f32, f32)> {
+        let proj = self.current_surface_projection()?;
+        let ground_m = if proj.relief.is_active {
+            self.flat_tiles.elevation(lng, lat).map(f64::from)
+        } else {
+            None
+        };
+        proj.project_coordinate_above_ground(lng, lat, ground_m, altitude_meters)
     }
 
     /// Projects geographic `(lng_deg, lat_deg)` to device screen pixels `(screen_x, screen_y)`
     /// (works identically in Flat 2D, tilted 3D, and Globe/Unroll modes).
     pub fn project_coordinate(&self, lng: f64, lat: f64) -> Option<(f32, f32)> {
-        self.current_surface_projection()?
-            .project_coordinate(lng, lat)
+        self.project_coordinate_at_altitude(lng, lat, 0.0)
     }
 
     /// Unprojects device screen pixels `(screen_x, screen_y)` back to geographic `(lng_deg, lat_deg)`

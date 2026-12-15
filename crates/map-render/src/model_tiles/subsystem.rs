@@ -14,6 +14,8 @@ use map_frame::planner::T;
 use map_geo::matrix;
 use model_tile::ModelTileContents;
 
+use crate::endure::geometry::ray_aabb_intersect;
+use crate::endure::{EndurePickKind, EndurePickResult};
 use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::buildings::ExtrusionRise;
@@ -32,6 +34,19 @@ struct ModelTileDrawItem {
     instance: u32,
     is_rising: bool,
     is_landmark: bool,
+}
+
+/// Exact placement of one model tile actually drawn in the most recent frame,
+/// retained for CPU ray picking against lifted world-space model AABBs.
+struct DrawnModelTilePlacement {
+    tile_key: String,
+    mesh: Arc<GpuModelTile>,
+    ox: f64,
+    oy: f64,
+    scale: f64,
+    lift_world_z: f64,
+    depth: f64,
+    landmarks_only: bool,
 }
 
 enum ModelDrawsStore {
@@ -98,6 +113,7 @@ pub struct ModelTileSubsystem {
     draws_group: wgpu::BindGroup,
     draw_records: Vec<u8>,
     draw_items: Vec<ModelTileDrawItem>,
+    last_drawn_tiles: Vec<DrawnModelTilePlacement>,
     store: Option<ModelTileStore>,
     horizon_store: Option<ModelTileStore>,
     settings: ModelArchiveSettings,
@@ -140,6 +156,7 @@ impl ModelTileSubsystem {
             draws_group,
             draw_records: Vec::new(),
             draw_items: Vec::new(),
+            last_drawn_tiles: Vec::new(),
             store: None,
             horizon_store: None,
             settings: ModelArchiveSettings::default(),
@@ -174,6 +191,7 @@ impl ModelTileSubsystem {
     pub fn set_archive_location(&mut self, location: Option<ModelArchiveLocation>) {
         self.draw_items.clear();
         self.draw_records.clear();
+        self.last_drawn_tiles.clear();
         self.shown_tiles.clear();
         self.pending_tiles.clear();
         self.detail = None;
@@ -211,6 +229,7 @@ impl ModelTileSubsystem {
     pub fn set_landmark_archive_location(&mut self, location: Option<ModelArchiveLocation>) {
         self.draw_items.clear();
         self.draw_records.clear();
+        self.last_drawn_tiles.clear();
         self.horizon_store = location.map(|loc| {
             let source = ModelTileSource::new_with_cache_subdir(
                 &loc,
@@ -262,6 +281,61 @@ impl ModelTileSubsystem {
     /// Number of model tiles drawn in the most recent frame.
     pub fn drawn_count(&self) -> usize {
         self.draw_items.len()
+    }
+
+    /// Ray-picks currently drawn archive/landmark models at their exact lifted world placement,
+    /// returning the nearest positive hit `(t_world, EndurePickResult)`.
+    pub fn pick_models(
+        &self,
+        ray_origin: [f64; 3],
+        ray_dir: [f64; 3],
+        meters_per_unit: f64,
+    ) -> Option<(f64, EndurePickResult)> {
+        let mut best: Option<(f64, EndurePickResult)> = None;
+        for drawn in &self.last_drawn_tiles {
+            for model in &drawn.mesh.models {
+                if drawn.landmarks_only && !model.is_landmark {
+                    continue;
+                }
+                let w0 = [
+                    drawn.ox + f64::from(model.bounds_min[0]) * drawn.scale,
+                    drawn.oy + f64::from(model.bounds_min[1]) * drawn.scale,
+                    f64::from(model.bounds_min[2]) * drawn.scale + drawn.lift_world_z - drawn.depth,
+                ];
+                let w1 = [
+                    drawn.ox + f64::from(model.bounds_max[0]) * drawn.scale,
+                    drawn.oy + f64::from(model.bounds_max[1]) * drawn.scale,
+                    f64::from(model.bounds_max[2]) * drawn.scale + drawn.lift_world_z - drawn.depth,
+                ];
+                let aabb_min = [w0[0].min(w1[0]), w0[1].min(w1[1]), w0[2].min(w1[2])];
+                let aabb_max = [w0[0].max(w1[0]), w0[1].max(w1[1]), w0[2].max(w1[2])];
+                let Some(t_world) = ray_aabb_intersect(ray_origin, ray_dir, aabb_min, aabb_max) else {
+                    continue;
+                };
+                if t_world > 0.0 && best.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
+                    best = Some((
+                        t_world,
+                        EndurePickResult {
+                            kind: EndurePickKind::ProceduralBuilding,
+                            id: model.primary_osm_id.unwrap_or(0),
+                            seed: 0.0,
+                            tile_key: drawn.tile_key.clone(),
+                            lng: model.longitude,
+                            lat: model.latitude,
+                            elev_m: model.altitude_meters,
+                            distance_m: (t_world * meters_per_unit) as f32,
+                            model_id: model.id.clone(),
+                            landmark_slug: if model.is_landmark {
+                                model.id.clone()
+                            } else {
+                                String::new()
+                            },
+                        },
+                    ));
+                }
+            }
+        }
+        best
     }
 
     /// Whether the most recently drawn tiles were uploaded as native ASTC (`Some(true)`)
@@ -340,6 +414,7 @@ impl ModelTileSubsystem {
     ) {
         self.draw_items.clear();
         self.draw_records.clear();
+        self.last_drawn_tiles.clear();
         self.pending_tiles.clear();
         let mut replaced_by_zoom: HashMap<u32, HashSet<u64>> = HashMap::new();
 
@@ -654,6 +729,17 @@ impl ModelTileSubsystem {
             if !frustum.is_sphere_visible(center, radius) {
                 continue;
             }
+
+            self.last_drawn_tiles.push(DrawnModelTilePlacement {
+                tile_key: format!("{}/{}/{}", mesh.tile.z, mesh.tile.x, mesh.tile.y),
+                mesh: mesh.clone(),
+                ox,
+                oy,
+                scale,
+                lift_world_z,
+                depth,
+                landmarks_only,
+            });
 
             #[rustfmt::skip]
             let placement = [

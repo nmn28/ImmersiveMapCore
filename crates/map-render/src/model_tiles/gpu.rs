@@ -266,6 +266,19 @@ pub struct DecodedModelTile {
     pub landmark_replaced_buildings: HashMap<u32, HashSet<u64>>,
 }
 
+/// Lightweight metadata retained per baked model on `GpuModelTile` for ray picking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickableArchiveModel {
+    pub id: String,
+    pub is_landmark: bool,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude_meters: f32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub primary_osm_id: Option<u64>,
+}
+
 /// One model tile resident on the GPU.
 pub struct GpuModelTile {
     pub tile: ModelTileId,
@@ -274,6 +287,7 @@ pub struct GpuModelTile {
     pub index_count: u32,
     pub regular_index_ranges: Vec<Range<u32>>,
     pub landmark_index_ranges: Vec<Range<u32>>,
+    pub models: Vec<PickableArchiveModel>,
     pub texture_group: wgpu::BindGroup,
     pub _texture: wgpu::Texture,
     pub bounds_minimum: [f32; 3],
@@ -397,6 +411,21 @@ impl GpuModelTile {
 
         let position_matrix = decoded.contents.position_matrix().map(f64::from);
         let cost_bytes = vertex_bytes.len() + index_bytes.len() + decoded.texture_bytes.len();
+        let models: Vec<PickableArchiveModel> = decoded
+            .contents
+            .models
+            .iter()
+            .map(|m| PickableArchiveModel {
+                is_landmark: is_landmark_model_id(&m.id),
+                primary_osm_id: m.primary_osm_id(),
+                id: m.id.clone(),
+                latitude: m.latitude,
+                longitude: m.longitude,
+                altitude_meters: m.altitude_meters,
+                bounds_min: m.bounds_minimum,
+                bounds_max: m.bounds_maximum,
+            })
+            .collect();
 
         Ok(Self {
             tile: decoded.tile,
@@ -405,6 +434,7 @@ impl GpuModelTile {
             index_count: decoded.contents.index_count as u32,
             regular_index_ranges: decoded.regular_index_ranges,
             landmark_index_ranges: decoded.landmark_index_ranges,
+            models,
             texture_group,
             _texture: texture,
             bounds_minimum: decoded.contents.bounds_minimum,

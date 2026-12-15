@@ -12,7 +12,7 @@ use map_render::{
     DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
     ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, EndureCircle2D,
     EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport,
-    EndureInstanceInput,
+    EndureInstanceInput, EndureKitBuildingPickSpan,
     EndureLightningBolt, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume,
     EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
     EndurePolyline2D, EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind,
@@ -692,6 +692,10 @@ struct PickResultWire<'a> {
     lat: f64,
     elev_m: f32,
     distance_m: f32,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    model_id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    landmark_slug: &'a str,
 }
 
 pub fn serialize_pick_result(hit: &EndurePickResult) -> String {
@@ -712,6 +716,8 @@ pub fn serialize_pick_result(hit: &EndurePickResult) -> String {
         lat: hit.lat,
         elev_m: hit.elev_m,
         distance_m: hit.distance_m,
+        model_id: &hit.model_id,
+        landmark_slug: &hit.landmark_slug,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "null".to_owned())
 }
@@ -1133,6 +1139,44 @@ pub fn parse_kit_tile_ranges_json(json: &str) -> Result<Vec<KitTileRange>, Strin
             module_key: item.module_key,
             first_instance: item.first_instance,
             instance_count: item.instance_count,
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct KitBuildingSpanWire {
+    #[serde(alias = "osmId", alias = "osm_id", default)]
+    osm_id: Option<IdWire>,
+    #[serde(default)]
+    seed: f32,
+    #[serde(alias = "minX", alias = "min_x")]
+    min_x: f32,
+    #[serde(alias = "minY", alias = "min_y")]
+    min_y: f32,
+    #[serde(alias = "minZ", alias = "min_z", default)]
+    min_z: f32,
+    #[serde(alias = "maxX", alias = "max_x")]
+    max_x: f32,
+    #[serde(alias = "maxY", alias = "max_y")]
+    max_y: f32,
+    #[serde(alias = "maxZ", alias = "max_z")]
+    max_z: f32,
+}
+
+pub fn parse_kit_building_spans_json(json: &str) -> Result<Vec<EndureKitBuildingPickSpan>, String> {
+    let items: Vec<KitBuildingSpanWire> =
+        serde_json::from_str(json).map_err(|e| format!("invalid kit building spans JSON: {e}"))?;
+    Ok(items
+        .into_iter()
+        .map(|item| EndureKitBuildingPickSpan {
+            osm_id: item.osm_id.map_or(0, |id| id.to_u64()),
+            seed: item.seed,
+            min_x: item.min_x,
+            min_y: item.min_y,
+            min_z: item.min_z,
+            max_x: item.max_x,
+            max_y: item.max_y,
+            max_z: item.max_z,
         })
         .collect())
 }
@@ -1610,5 +1654,58 @@ mod tests {
         assert_eq!(parsed["buildingCount"], 20);
         assert_eq!(parsed["propCount"], 10);
         assert_eq!(parsed["maxErrorM"], 0.0);
+    }
+
+    #[test]
+    fn kit_building_spans_and_pick_result_wire_roundtrip() {
+        let spans = parse_kit_building_spans_json(
+            r#"[
+                {"osmId": 1001, "seed": 0.25, "minX": 10.0, "minY": 20.0, "minZ": 0.0, "maxX": 30.0, "maxY": 40.0, "maxZ": 18.5},
+                {"osm_id": 2002, "seed": 0.75, "min_x": 50.0, "min_y": 60.0, "max_x": 70.0, "max_y": 80.0, "max_z": 12.0}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].osm_id, 1001);
+        assert!((spans[0].seed - 0.25).abs() < 1e-6);
+        assert!((spans[0].max_z - 18.5).abs() < 1e-6);
+        assert_eq!(spans[1].osm_id, 2002);
+        assert_eq!(spans[1].min_z, 0.0);
+
+        let kit_hit = EndurePickResult {
+            kind: EndurePickKind::ProceduralBuilding,
+            id: 1001,
+            seed: 0.25,
+            tile_key: "15/5268/12708".to_owned(),
+            lng: -122.11,
+            lat: 37.40,
+            elev_m: 32.0,
+            distance_m: 120.0,
+            model_id: String::new(),
+            landmark_slug: String::new(),
+        };
+        let kit_json: serde_json::Value =
+            serde_json::from_str(&serialize_pick_result(&kit_hit)).unwrap();
+        assert_eq!(kit_json["kind"], "proceduralBuilding");
+        assert_eq!(kit_json["id"], 1001.0);
+        assert!(kit_json.get("modelId").is_none());
+        assert!(kit_json.get("landmarkSlug").is_none());
+
+        let lmk_hit = EndurePickResult {
+            kind: EndurePickKind::ProceduralBuilding,
+            id: 836_474_103,
+            seed: 0.0,
+            tile_key: "14/2634/6354".to_owned(),
+            lng: -122.11,
+            lat: 37.40,
+            elev_m: 0.0,
+            distance_m: 240.0,
+            model_id: "lmk_polygonia_gherkin_tower".to_owned(),
+            landmark_slug: "lmk_polygonia_gherkin_tower".to_owned(),
+        };
+        let lmk_json: serde_json::Value =
+            serde_json::from_str(&serialize_pick_result(&lmk_hit)).unwrap();
+        assert_eq!(lmk_json["modelId"], "lmk_polygonia_gherkin_tower");
+        assert_eq!(lmk_json["landmarkSlug"], "lmk_polygonia_gherkin_tower");
     }
 }

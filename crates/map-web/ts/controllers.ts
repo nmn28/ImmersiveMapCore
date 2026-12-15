@@ -976,6 +976,8 @@ interface RawPickJson {
   lat: number;
   elevM: number;
   distanceM: number;
+  modelId?: string;
+  landmarkSlug?: string;
 }
 
 interface StoredBatchMeta {
@@ -995,6 +997,7 @@ export class ImmersiveMapEndureController {
   private readonly replacedListeners = new Set<(ids: readonly number[]) => void>();
   private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
   private readonly buildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
+  private readonly kitBuildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
   private readonly waterBodyTypesByTile = new Map<string, readonly string[]>();
   private readonly instancedBatchMeta = new Map<string, StoredBatchMeta>();
   private readonly pendingKitPalettes = new Map<string, EndureTextureSource>();
@@ -1360,22 +1363,31 @@ export class ImmersiveMapEndureController {
   }
 
   upsertKitTileInstances(tile: EndureKitTileInstancesInput): void {
+    const hasSpans = Boolean(tile.buildingSpans && tile.buildingSpans.length > 0);
+    if (hasSpans && tile.buildingSpans) {
+      this.kitBuildingSpansByTile.set(tile.tileKey, tile.buildingSpans);
+    } else {
+      this.kitBuildingSpansByTile.delete(tile.tileKey);
+    }
     this.engine?.upsert_kit_tile_instances(
       tile.tileKey,
       tile.tileLat,
       tile.tileLng,
       tile.instances,
       JSON.stringify(tile.ranges),
+      hasSpans ? JSON.stringify(tile.buildingSpans) : undefined,
     );
     this.requestFrameFn?.();
   }
 
   removeKitTileInstances(tileKey: string): void {
+    this.kitBuildingSpansByTile.delete(tileKey);
     this.engine?.remove_kit_tile_instances(tileKey);
     this.requestFrameFn?.();
   }
 
   clearKitTileInstances(): void {
+    this.kitBuildingSpansByTile.clear();
     this.engine?.clear_kit_tile_instances();
     this.requestFrameFn?.();
   }
@@ -1579,15 +1591,35 @@ export class ImmersiveMapEndureController {
         };
       }
       case 'proceduralBuilding': {
-        const spans = this.buildingSpansByTile.get(raw.tileKey);
-        const span = spans?.find((s) => Math.abs(s.seed - raw.seed) < 0.001);
+        const isArchiveModel = typeof raw.modelId === 'string' && raw.modelId.length > 0;
+        let span: EndureBuildingPickSpan | undefined;
+        if (!isArchiveModel) {
+          const kitSpans = this.kitBuildingSpansByTile.get(raw.tileKey);
+          const procSpans = this.buildingSpansByTile.get(raw.tileKey);
+          if (raw.id > 0) {
+            span =
+              kitSpans?.find((s) => s.osmId === raw.id) ??
+              procSpans?.find((s) => s.osmId === raw.id);
+          }
+          if (!span && raw.seed > 0) {
+            span =
+              procSpans?.find((s) => Math.abs(s.seed - raw.seed) < 0.001) ??
+              kitSpans?.find((s) => Math.abs(s.seed - raw.seed) < 0.001);
+          }
+        }
+        const osmId = raw.id > 0 ? raw.id : span?.osmId;
+        const modelId = raw.modelId && raw.modelId.length > 0 ? raw.modelId : undefined;
+        const landmarkSlug =
+          raw.landmarkSlug && raw.landmarkSlug.length > 0 ? raw.landmarkSlug : undefined;
         return {
           kind: 'building',
           tileKey: raw.tileKey,
           seed: raw.seed,
-          osmId: span?.osmId,
-          name: span?.name,
-          buildingKind: span?.kind,
+          ...(osmId !== undefined ? { osmId } : {}),
+          ...(span?.name !== undefined ? { name: span.name } : {}),
+          ...(span?.kind !== undefined ? { buildingKind: span.kind } : {}),
+          ...(modelId !== undefined ? { modelId } : {}),
+          ...(landmarkSlug !== undefined ? { landmarkSlug } : {}),
           lng: raw.lng,
           lat: raw.lat,
           elevation: raw.elevM,
@@ -1638,6 +1670,7 @@ export class ImmersiveMapEndureController {
     this.beforeFrameListeners.clear();
     this.replacedListeners.clear();
     this.buildingSpansByTile.clear();
+    this.kitBuildingSpansByTile.clear();
     this.waterBodyTypesByTile.clear();
     this.instancedBatchMeta.clear();
     this.pendingKitPalettes.clear();

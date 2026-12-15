@@ -20,6 +20,7 @@ use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_mete
 use wgpu::util::DeviceExt;
 
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
+use crate::model_tiles::ModelTileSubsystem;
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::loader::TileKey;
 use crate::tiles::pipelines::stencil;
@@ -46,9 +47,9 @@ use super::types::{
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
     ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute,
     EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport, EndureGroundContactSample,
-    EndureInstanceInput, EndureOverlayVolume, EndurePickKind, EndurePickResult,
-    EndurePrecipSpecies, EndureWeatherConfig, KIT_FULL_DENSITY_ZOOM, KIT_MAX_DRAW_DISTANCE_METRES,
-    KIT_MINIMUM_ZOOM, KitTileRange,
+    EndureInstanceInput, EndureKitBuildingPickSpan, EndureOverlayVolume, EndurePickKind,
+    EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig, KIT_FULL_DENSITY_ZOOM,
+    KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM, KitTileRange,
 };
 
 const BUILDING_CAMERA_BYTES: u64 = 144;
@@ -624,6 +625,10 @@ struct KitTileInstances {
     instance_buffer: wgpu::Buffer,
     instance_count: u32,
     ranges: Vec<KitTileRange>,
+    /// Per-building Z-up tile-local pick spans (`[east, north, up]` metres) for ray picking.
+    building_spans: Vec<EndureKitBuildingPickSpan>,
+    /// Per-span terrain elevation in metres sampled from the active `ReliefTileView`.
+    cached_span_lifts_m: Vec<f32>,
     /// Tile-local Z-up AABB in metres around all instance origins (padded for building extents).
     aabb_min_m: [f32; 3],
     aabb_max_m: [f32; 3],
@@ -682,6 +687,7 @@ struct LastFrameCamera {
     relief: FrameRelief,
     eye: [f64; 3],
     world_units_per_meter: f64,
+    planning_zoom: f64,
 }
 
 /// Unified native wgpu Endure world subsystem (T1–T7).
@@ -2558,6 +2564,28 @@ impl EndureWorldSubsystem {
         instances: &[f32],
         ranges: Vec<KitTileRange>,
     ) {
+        self.upsert_kit_tile_instances_with_spans(
+            tile_key,
+            tile_lat,
+            tile_lng,
+            instances,
+            ranges,
+            Vec::new(),
+        );
+    }
+
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+    /// grouped by `module_key` matching `ranges`, together with per-building pick spans for relief-lifted
+    /// ray picking.
+    pub fn upsert_kit_tile_instances_with_spans(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+    ) {
         let total_instances = (instances.len() / ENDURE_KIT_TILE_INSTANCE_FLOATS) as u32;
         let valid_ranges: Vec<KitTileRange> = ranges
             .into_iter()
@@ -2630,6 +2658,8 @@ impl EndureWorldSubsystem {
                 instance_buffer,
                 instance_count: total_instances,
                 ranges: valid_ranges,
+                building_spans,
+                cached_span_lifts_m: Vec::new(),
                 aabb_min_m,
                 aabb_max_m,
                 relief_uniform_buffer,
@@ -2974,6 +3004,7 @@ impl EndureWorldSubsystem {
                 ktile.relief_bind_group = None;
                 ktile.cached_terrain_key = None;
                 ktile.cached_center_lift_world_z = 0.0;
+                ktile.cached_span_lifts_m.clear();
                 continue;
             }
             let Some((rview, tile_size_m)) =
@@ -2989,29 +3020,46 @@ impl EndureWorldSubsystem {
                 ktile.relief_bind_group = None;
                 ktile.cached_terrain_key = None;
                 ktile.cached_center_lift_world_z = 0.0;
+                ktile.cached_span_lifts_m.clear();
                 continue;
             };
             let terrain_key = (rview.terrain_id, rview.terrain_revision);
-            if ktile.cached_terrain_key != Some(terrain_key) || ktile.relief_bind_group.is_none() {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("endure kit tile relief"),
-                    layout: &self.surface_relief_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: ktile.relief_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(rview.texture_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(rview.sampler),
-                        },
-                    ],
-                });
-                ktile.relief_bind_group = Some(bg);
+            let spans_stale = ktile.cached_span_lifts_m.len() != ktile.building_spans.len();
+            if ktile.cached_terrain_key != Some(terrain_key)
+                || ktile.relief_bind_group.is_none()
+                || spans_stale
+            {
+                if ktile.cached_terrain_key != Some(terrain_key) || ktile.relief_bind_group.is_none() {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("endure kit tile relief"),
+                        layout: &self.surface_relief_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: ktile.relief_uniform_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(rview.texture_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(rview.sampler),
+                            },
+                        ],
+                    });
+                    ktile.relief_bind_group = Some(bg);
+                }
+                let inv_size = 1.0 / tile_size_m.max(1e-3);
+                ktile.cached_span_lifts_m.clear();
+                ktile.cached_span_lifts_m.reserve(ktile.building_spans.len());
+                for span in &ktile.building_spans {
+                    let cx = 0.5 * (span.min_x + span.max_x);
+                    let cy = 0.5 * (span.min_y + span.max_y);
+                    let u = (cx * inv_size).clamp(0.0, 1.0);
+                    let v = (1.0 - cy * inv_size).clamp(0.0, 1.0);
+                    ktile.cached_span_lifts_m.push(rview.metres_at_tile_uv(u, v));
+                }
                 ktile.cached_terrain_key = Some(terrain_key);
             }
             write_surface_relief_uniform(queue, &ktile.relief_uniform_buffer, rview.subrect, tile_size_m, relief);
@@ -3298,7 +3346,8 @@ impl EndureWorldSubsystem {
         self.gpu_stats().total_bytes
     }
 
-    /// Screen-ray pick across registered instanced props -> procedural buildings -> ground water -> terrain.
+    /// Screen-ray pick across instanced props -> nearest 3D building (kit buildings,
+    /// procedural buildings) -> ground water -> terrain.
     pub fn pick(
         &self,
         screen_x: f32,
@@ -3307,19 +3356,27 @@ impl EndureWorldSubsystem {
         viewport_h: u32,
         elev_sampler: impl Fn(f64, f64) -> Option<f32>,
     ) -> Option<EndurePickResult> {
+        self.pick_with_models(screen_x, screen_y, viewport_w, viewport_h, None, elev_sampler)
+    }
+
+    /// Screen-ray pick in strict priority order:
+    /// `InstancedProp` -> nearest 3D building across `{kit buildings, model-archive/landmark models, procedural buildings}` -> `GroundWater` -> `Terrain`.
+    pub fn pick_with_models(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+        model_tiles: Option<&ModelTileSubsystem>,
+        elev_sampler: impl Fn(f64, f64) -> Option<f32>,
+    ) -> Option<EndurePickResult> {
         let cam = self.last_camera?;
         let (ray_origin, ray_dir) =
             unproject_screen_ray(screen_x, screen_y, viewport_w, viewport_h, &cam.cpu_projection_view, cam.eye)?;
         let meters_per_unit = 1.0 / cam.world_units_per_meter.max(1e-12);
 
-        let mut best: Option<(f64, EndurePickResult)> = None;
-        let mut consider = |t_world: f64, res: EndurePickResult| {
-            if t_world > 0.0 && best.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
-                best = Some((t_world, res));
-            }
-        };
-
         // 1. Registered instanced props (transformed AABB ray test).
+        let mut best_prop: Option<(f64, EndurePickResult)> = None;
         for (batch_key, batch) in &self.instanced_batches {
             let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
             let Some((lmin, lmax)) = mesh.local_aabb else { continue };
@@ -3331,7 +3388,10 @@ impl EndureWorldSubsystem {
                 let Some(inv_model) = matrix::inverted(&model) else { continue };
                 let local_orig = transform_point(&inv_model, ray_origin);
                 let local_dir = transform_dir(&inv_model, ray_dir);
-                if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+                if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max)
+                    && t > 0.0
+                    && best_prop.as_ref().is_none_or(|(bt, _)| t < *bt)
+                {
                     let hit_world = [
                         ray_origin[0] + ray_dir[0] * t,
                         ray_origin[1] + ray_dir[1] * t,
@@ -3343,7 +3403,7 @@ impl EndureWorldSubsystem {
                     } else {
                         inst.elev_m
                     };
-                    consider(
+                    best_prop = Some((
                         t,
                         EndurePickResult {
                             kind: EndurePickKind::InstancedProp,
@@ -3354,13 +3414,126 @@ impl EndureWorldSubsystem {
                             lat,
                             elev_m: reported_elev,
                             distance_m: (t * meters_per_unit) as f32,
+                            model_id: String::new(),
+                            landmark_slug: String::new(),
                         },
-                    );
+                    ));
+                }
+            }
+        }
+        if let Some((_, res)) = best_prop {
+            return Some(res);
+        }
+
+        // 2. Nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings}.
+        let mut best_building: Option<(f64, EndurePickResult)> = None;
+        let mut consider_building = |t_world: f64, res: EndurePickResult| {
+            if t_world > 0.0 && best_building.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
+                best_building = Some((t_world, res));
+            }
+        };
+
+        // 2a. Pack-building kit tiles (respecting KIT_MINIMUM_ZOOM 14.5 & KIT_MAX_DRAW_DISTANCE_METRES 600 m).
+        if cam.planning_zoom >= KIT_MINIMUM_ZOOM {
+            for (tile_key, tile) in &self.kit_tiles {
+                if tile.building_spans.is_empty() {
+                    continue;
+                }
+                let (model, origin, tile_u) =
+                    tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+                let Some(inv_model) = matrix::inverted(&model) else { continue };
+                let local_orig = transform_point(&inv_model, ray_origin);
+                let local_dir = transform_dir(&inv_model, ray_dir);
+                let has_relief_lifts = cam.relief.is_active
+                    && tile.cached_span_lifts_m.len() == tile.building_spans.len()
+                    && tile_u > 1e-12;
+                let lift_to_local_z = if has_relief_lifts {
+                    cam.relief.strength * cam.relief.world_units_per_meter / tile_u
+                } else {
+                    0.0
+                };
+                for (span_idx, span) in tile.building_spans.iter().enumerate() {
+                    let lift_m = if has_relief_lifts {
+                        tile.cached_span_lifts_m[span_idx]
+                    } else {
+                        0.0
+                    };
+                    let lift_world_z = if has_relief_lifts {
+                        (f64::from(lift_m) - cam.relief.datum_metres)
+                            * cam.relief.strength
+                            * cam.relief.world_units_per_meter
+                    } else {
+                        0.0
+                    };
+                    let dz_local = if has_relief_lifts {
+                        (f64::from(lift_m) - cam.relief.datum_metres) * lift_to_local_z
+                    } else {
+                        0.0
+                    };
+                    let cx = 0.5 * f64::from(span.min_x + span.max_x);
+                    let cy = 0.5 * f64::from(span.min_y + span.max_y);
+                    let base_w = [
+                        origin[0] + cx * tile_u,
+                        origin[1] + cy * tile_u,
+                        lift_world_z,
+                    ];
+                    let dx = (base_w[0] - cam.eye[0]) * meters_per_unit;
+                    let dy = (base_w[1] - cam.eye[1]) * meters_per_unit;
+                    let dz = (base_w[2] - cam.eye[2]) * meters_per_unit;
+                    if (dx * dx + dy * dy + dz * dz).sqrt() as f32 > KIT_MAX_DRAW_DISTANCE_METRES {
+                        continue;
+                    }
+                    let aabb_min = [
+                        f64::from(span.min_x.min(span.max_x)),
+                        f64::from(span.min_y.min(span.max_y)),
+                        f64::from(span.min_z.min(span.max_z)) + dz_local,
+                    ];
+                    let aabb_max = [
+                        f64::from(span.min_x.max(span.max_x)),
+                        f64::from(span.min_y.max(span.max_y)),
+                        f64::from(span.min_z.max(span.max_z)) + dz_local,
+                    ];
+                    if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+                        let hit_world = [
+                            ray_origin[0] + ray_dir[0] * t,
+                            ray_origin[1] + ray_dir[1] * t,
+                            ray_origin[2] + ray_dir[2] * t,
+                        ];
+                        let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                        let hit_local_z = local_orig[2] + local_dir[2] * t;
+                        let hit_elev_m = if has_relief_lifts {
+                            (f64::from(lift_m) + (hit_local_z - dz_local)) as f32
+                        } else {
+                            hit_local_z as f32
+                        };
+                        consider_building(
+                            t,
+                            EndurePickResult {
+                                kind: EndurePickKind::ProceduralBuilding,
+                                id: span.osm_id,
+                                seed: span.seed,
+                                tile_key: tile_key.clone(),
+                                lng,
+                                lat,
+                                elev_m: hit_elev_m,
+                                distance_m: (t * meters_per_unit) as f32,
+                                model_id: String::new(),
+                                landmark_slug: String::new(),
+                            },
+                        );
+                    }
                 }
             }
         }
 
-        // 2. Procedural building tiles (AABB reject + exact triangle raycast with cached relief lifts).
+        // 2b. Baked model-archive & landmark models (`ModelTileSubsystem`).
+        if let Some(models) = model_tiles
+            && let Some((t_model, res)) = models.pick_models(ray_origin, ray_dir, meters_per_unit)
+        {
+            consider_building(t_model, res);
+        }
+
+        // 2c. Procedural building tiles (AABB reject + exact triangle raycast with cached relief lifts).
         for (tile_key, tile) in &self.building_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
             let (model, _, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
@@ -3402,7 +3575,7 @@ impl EndureWorldSubsystem {
                     ray_origin[2] + ray_dir[2] * t,
                 ];
                 let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
-                consider(
+                consider_building(
                     t,
                     EndurePickResult {
                         kind: EndurePickKind::ProceduralBuilding,
@@ -3413,12 +3586,18 @@ impl EndureWorldSubsystem {
                         lat,
                         elev_m: hit_elev_m,
                         distance_m: (t * meters_per_unit) as f32,
+                        model_id: String::new(),
+                        landmark_slug: String::new(),
                     },
                 );
             }
         }
+        if let Some((_, res)) = best_building {
+            return Some(res);
+        }
 
         // 3. Ground water tiles (local AABB test).
+        let mut best_water: Option<(f64, EndurePickResult)> = None;
         for (tile_key, tile) in &self.water_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
             let (mut model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
@@ -3428,14 +3607,17 @@ impl EndureWorldSubsystem {
             let local_dir = transform_dir(&inv_model, ray_dir);
             let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2]) - 0.5];
             let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2]) + 0.5];
-            if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max) {
+            if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max)
+                && t > 0.0
+                && best_water.as_ref().is_none_or(|(bt, _)| t < *bt)
+            {
                 let hit_world = [
                     ray_origin[0] + ray_dir[0] * t,
                     ray_origin[1] + ray_dir[1] * t,
                     ray_origin[2] + ray_dir[2] * t,
                 ];
                 let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
-                consider(
+                best_water = Some((
                     t,
                     EndurePickResult {
                         kind: EndurePickKind::GroundWater,
@@ -3446,12 +3628,13 @@ impl EndureWorldSubsystem {
                         lat,
                         elev_m: 0.0,
                         distance_m: (t * meters_per_unit) as f32,
+                        model_id: String::new(),
+                        landmark_slug: String::new(),
                     },
-                );
+                ));
             }
         }
-
-        if let Some((_, res)) = best {
+        if let Some((_, res)) = best_water {
             return Some(res);
         }
 
@@ -3516,6 +3699,8 @@ impl EndureWorldSubsystem {
                         lat: hlat,
                         elev_m: helev,
                         distance_m: (hit_t * meters_per_unit) as f32,
+                        model_id: String::new(),
+                        landmark_slug: String::new(),
                     });
                 }
                 prev_t = t;
@@ -3599,6 +3784,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
             relief: context.relief,
             eye,
             world_units_per_meter: u,
+            planning_zoom: context.planning_zoom,
         });
 
         // 1. Upload shared EndureEnvironmentUniform.

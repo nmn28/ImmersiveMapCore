@@ -224,6 +224,7 @@ export interface WasmMapEngine {
     tile_lng: number,
     instances: Float32Array,
     ranges_json: string,
+    building_spans_json?: string,
   ): void;
   remove_kit_tile_instances(tile_key: string): void;
   clear_kit_tile_instances(): void;

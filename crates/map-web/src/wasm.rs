@@ -13,8 +13,8 @@ use crate::wire::{
     RequestedBackend, cluster_points_flat_vec, decode_png_rgba_exact, endure_style_bytes_for_name,
     parse_circles_2d_json, parse_draped_routes_json, parse_endure_environment_json,
     parse_endure_style_preset, parse_forced_backend, parse_immkit_v2_directory_json,
-    parse_immkit_v2_header_json, parse_instanced_batch_json, parse_kit_tile_ranges_json,
-    parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
+    parse_immkit_v2_header_json, parse_instanced_batch_json, parse_kit_building_spans_json,
+    parse_kit_tile_ranges_json, parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
     parse_polygons_2d_json, parse_polylines_2d_json, parse_procedural_covered_tiles_json,
     parse_terrain_encoding, parse_weather_state_json, resolve_style_bytes,
     serialize_endure_gpu_stats, serialize_ground_contact_report, serialize_mvt_route_hits,
@@ -1019,14 +1019,22 @@ impl MapWebEngine {
         tile_lng: f64,
         instances: &[f32],
         ranges_json: &str,
+        building_spans_json: Option<String>,
     ) -> Result<(), JsValue> {
         let ranges = parse_kit_tile_ranges_json(ranges_json).map_err(js_err)?;
-        self.engine_mut()?.upsert_kit_tile_instances(
+        let building_spans = match building_spans_json.as_deref() {
+            Some(json) if !json.trim().is_empty() => {
+                parse_kit_building_spans_json(json).map_err(js_err)?
+            }
+            _ => Vec::new(),
+        };
+        self.engine_mut()?.upsert_kit_tile_instances_with_spans(
             tile_key,
             tile_lat,
             tile_lng,
             instances,
             ranges,
+            building_spans,
         );
         Ok(())
     }

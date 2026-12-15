@@ -442,6 +442,7 @@ export interface EndureKitTileInstancesInput {
   readonly tileLng: number;
   readonly instances: Float32Array;
   readonly ranges: readonly EndureKitTileRange[];
+  readonly buildingSpans?: readonly EndureBuildingPickSpan[];
 }
 
 export interface ImmKitV2Header {
@@ -624,6 +625,8 @@ export type EndurePickResult =
       readonly osmId?: number;
       readonly name?: string;
       readonly buildingKind?: string;
+      readonly modelId?: string;
+      readonly landmarkSlug?: string;
       readonly lng: number;
       readonly lat: number;
       readonly elevation: number;

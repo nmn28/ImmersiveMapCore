@@ -389,6 +389,24 @@ pub struct EndurePickResult {
     pub lat: f64,
     pub elev_m: f32,
     pub distance_m: f32,
+    /// Model ID when picking an archive/landmark model from `ModelTileSubsystem`, else empty.
+    pub model_id: String,
+    /// Landmark slug (`lmk_*`) when picking a landmark model from `ModelTileSubsystem`, else empty.
+    pub landmark_slug: String,
+}
+
+/// Per-building Z-up tile-local AABB span (metres: `[east, north, up]`, base `min_z = 0.0`,
+/// top `max_z = top_y`) for relief-lifted ray picking of pack-building kit tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndureKitBuildingPickSpan {
+    pub osm_id: u64,
+    pub seed: f32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
 }
 
 /// One contiguous module slice inside a per-tile pack-building kit instance buffer.

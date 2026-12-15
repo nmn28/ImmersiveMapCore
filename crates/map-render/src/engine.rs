@@ -46,9 +46,9 @@ use map_visibility::rule_sets::RingRuleSets;
 
 use crate::endure::{
     Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
-    EndureGroundContactReport, EndureInstanceInput, EndureMvtRouteHit, EndureOverlayVolume,
-    EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D,
-    EndureVector2DHit, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange,
+    EndureGroundContactReport, EndureInstanceInput, EndureKitBuildingPickSpan, EndureMvtRouteHit,
+    EndureOverlayVolume, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
+    EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange,
     projection2d::SurfaceProjection, string_id_to_u64,
 };
 use map_frame::cluster::{ClusterInputPoint, ClusterOutput, cluster_points};
@@ -1249,6 +1249,27 @@ impl MapEngine {
             .upsert_kit_tile_instances(tile_key, tile_lat, tile_lng, instances, ranges);
     }
 
+    /// Uploads or replaces a single tile's pack-building kit instances (`16 floats` / 64 bytes per instance)
+    /// together with per-building pick spans for relief-lifted ray picking.
+    pub fn upsert_kit_tile_instances_with_spans(
+        &mut self,
+        tile_key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        instances: &[f32],
+        ranges: Vec<KitTileRange>,
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+    ) {
+        self.endure.upsert_kit_tile_instances_with_spans(
+            tile_key,
+            tile_lat,
+            tile_lng,
+            instances,
+            ranges,
+            building_spans,
+        );
+    }
+
     /// Removes a single tile's pack-building kit instance buffer by key.
     pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
         self.endure.remove_kit_tile_instances(tile_key)
@@ -1275,7 +1296,7 @@ impl MapEngine {
     }
 
     /// Unprojects `(screen_x, screen_y)` in device pixels and tests in priority order:
-    /// `Pin2D` -> `RouteMvt` -> `InstancedProp` -> `ProceduralBuilding` -> `GroundWater` -> `Terrain`.
+    /// `Pin2D` -> `RouteMvt` -> `InstancedProp` -> nearest 3D building (`kit` / `model_tiles` / `procedural`) -> `GroundWater` -> `Terrain`.
     pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<EndurePickResult> {
         if let Some(pin) = self.endure_2d.pick_pin_2d(screen_x, screen_y) {
             return Some(EndurePickResult {
@@ -1287,6 +1308,8 @@ impl MapEngine {
                 lat: pin.lat,
                 elev_m: 0.0,
                 distance_m: 0.0,
+                model_id: String::new(),
+                landmark_slug: String::new(),
             });
         }
         let mvt_radius = 22.0 * self.pixels_per_point.max(0.5) as f32;
@@ -1301,12 +1324,18 @@ impl MapEngine {
                 lat,
                 elev_m: 0.0,
                 distance_m: route.distance_m as f32,
+                model_id: String::new(),
+                landmark_slug: String::new(),
             });
         }
-        self.endure
-            .pick(screen_x, screen_y, self.width, self.height, |lng, lat| {
-                self.flat_tiles.elevation(lng, lat)
-            })
+        self.endure.pick_with_models(
+            screen_x,
+            screen_y,
+            self.width,
+            self.height,
+            Some(&self.model_tiles),
+            |lng, lat| self.flat_tiles.elevation(lng, lat),
+        )
     }
 
     // ---- Phase 3B: 2D GPU Pins, Clustering & User Location ----

@@ -150,6 +150,47 @@ pub struct Model {
     pub bounds_maximum: [f32; 3],
 }
 
+impl Model {
+    /// Resolves the primary raw OSM element ID represented by this model:
+    /// 1. First `replaced_buildings` entry at map tile zoom 15 (`element.id()`),
+    /// 2. Else first `replaced_buildings` entry at any zoom (`element.id()`),
+    /// 3. Else parses `photo_osm_{way|relation|node}_(\d+)` from `self.id`.
+    pub fn primary_osm_id(&self) -> Option<u64> {
+        if let Some(entry) = self
+            .replaced_buildings
+            .iter()
+            .find(|rb| rb.map_tile_zoom == 15 && rb.element.id() > 0)
+        {
+            return Some(entry.element.id());
+        }
+        if let Some(entry) = self
+            .replaced_buildings
+            .iter()
+            .find(|rb| rb.element.id() > 0)
+        {
+            return Some(entry.element.id());
+        }
+        parse_photo_osm_id(&self.id)
+    }
+}
+
+/// Extracts the numeric OSM ID from a `photo_osm_{way|relation|node}_(\d+)` model ID.
+pub fn parse_photo_osm_id(id: &str) -> Option<u64> {
+    for prefix in ["photo_osm_way_", "photo_osm_relation_", "photo_osm_node_"] {
+        if let Some(rest) = id.strip_prefix(prefix) {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                if let Ok(parsed) = rest[..digits_len].parse::<u64>()
+                    && parsed > 0
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The texture array of a tile, as the header describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Texture {

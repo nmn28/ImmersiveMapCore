@@ -138,8 +138,12 @@ fn meta(contents: &ModelTileContents, mode: TextureMode) -> String {
         .models
         .iter()
         .map(|model| {
+            let primary_osm_id = match model.primary_osm_id() {
+                Some(id) => id.to_string(),
+                None => "null".to_owned(),
+            };
             format!(
-                r#"{{"id":{},"firstIndex":{},"indexCount":{},"boundsMinimum":{},"boundsMaximum":{},"latitude":{},"longitude":{},"altitudeMeters":{}}}"#,
+                r#"{{"id":{},"firstIndex":{},"indexCount":{},"boundsMinimum":{},"boundsMaximum":{},"latitude":{},"longitude":{},"altitudeMeters":{},"primaryOsmId":{}}}"#,
                 string(&model.id),
                 model.first_index,
                 model.index_count,
@@ -148,6 +152,7 @@ fn meta(contents: &ModelTileContents, mode: TextureMode) -> String {
                 Number(model.latitude),
                 Number(model.longitude),
                 number(model.altitude_meters),
+                primary_osm_id,
             )
         })
         .collect();
@@ -272,7 +277,7 @@ mod tests {
         let prepared = prepare(&tile_bytes(), 14, 9904, 5121, TextureMode::Astc).unwrap();
         let meta = &prepared.meta;
         assert!(meta.starts_with(r#"{"zoom":14,"x":9904,"y":5121,"vertexCount":3,"indexCount":3,"boundsMinimum":[10,20,0],"boundsMaximum":[110,220,50],"positionMatrix":[100,0,0,0,0,200,0,0,0,0,50,0,10,20,0,1],"#), "{meta}");
-        assert!(meta.contains(r#""models":[{"id":"bolshoi \"theatre\"","firstIndex":0,"indexCount":3,"boundsMinimum":[10,20,0],"boundsMaximum":[110,220,50],"latitude":55.7602,"longitude":37.6186,"altitudeMeters":1.5}]"#), "{meta}");
+        assert!(meta.contains(r#""models":[{"id":"bolshoi \"theatre\"","firstIndex":0,"indexCount":3,"boundsMinimum":[10,20,0],"boundsMaximum":[110,220,50],"latitude":55.7602,"longitude":37.6186,"altitudeMeters":1.5,"primaryOsmId":3334755}]"#), "{meta}");
         // Way 84653688 at zoom 14, relation 3334755 once at zoom 15, and
         // the way past the map's ids left out.
         let way = (2u64 << 44) | 84_653_688;
@@ -293,5 +298,56 @@ mod tests {
         let error = prepare(&bytes, 14, 9904, 5121, TextureMode::Astc).err().unwrap();
         assert_eq!(error, ModelTileFormatError::UnsupportedVersion(5));
         assert_eq!(TextureMode::from_byte(2), Err("texture mode 2 is neither 0 (ASTC) nor 1 (RGBA8)".to_owned()));
+    }
+
+    #[test]
+    fn primary_osm_id_falls_back_to_any_zoom_and_photo_osm_id() {
+        let minimum = [0.0, 0.0, 0.0];
+        let maximum = [100.0, 100.0, 50.0];
+        let mut vertices = Vec::new();
+        for position in [minimum, [100.0, 0.0, 0.0], maximum] {
+            let mut vertex = ModelTileVertex::new([0.0, 0.0, 1.0], 0, [0.5, 0.5]);
+            vertex.place(position, minimum, maximum);
+            vertex.append_to(&mut vertices);
+        }
+        let levels = [4, 1, 1, 1, 1].map(|blocks| vec![SOLID_BLOCK.repeat(blocks); 1]).to_vec();
+        let make_model = |id: &str, replaced_buildings: Vec<ReplacedBuilding>| Model {
+            id: id.to_owned(),
+            latitude: 37.42,
+            longitude: -122.17,
+            altitude_meters: 0.0,
+            replaced_buildings,
+            first_index: 0,
+            index_count: 3,
+            first_vertex: 0,
+            vertex_count: 3,
+            bounds_minimum: minimum,
+            bounds_maximum: maximum,
+        };
+        let bytes = ModelTile {
+            zoom: 14,
+            x: 2634,
+            y: 6354,
+            models: vec![
+                make_model("photo_osm_way_836474103", Vec::new()),
+                make_model("cc0_pavilion", Vec::new()),
+                make_model(
+                    "lmk_fallback_z14",
+                    vec![ReplacedBuilding { element: ModelTileElement::Way(12345), map_tile_zoom: 14 }],
+                ),
+            ],
+            bounds_minimum: minimum,
+            bounds_maximum: maximum,
+            vertices,
+            indices: vec![0, 1, 2],
+            texture: Texture { width: 16, height: 16, block_edge: 8, layer_count: 1, levels },
+        }
+        .serialized();
+        let prepared = prepare(&bytes, 14, 2634, 6354, TextureMode::Astc).unwrap();
+        assert!(prepared.meta.contains(r#""id":"photo_osm_way_836474103""#), "{}", prepared.meta);
+        assert!(prepared.meta.contains(r#""primaryOsmId":836474103"#), "{}", prepared.meta);
+        assert!(prepared.meta.contains(r#""id":"cc0_pavilion""#), "{}", prepared.meta);
+        assert!(prepared.meta.contains(r#""primaryOsmId":null"#), "{}", prepared.meta);
+        assert!(prepared.meta.contains(r#""primaryOsmId":12345"#), "{}", prepared.meta);
     }
 }

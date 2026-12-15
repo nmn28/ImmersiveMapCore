@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use model_tile::ModelTileElement;
 
 pub use cull::{ModelTileCullParams, cull_model_tile_triangles_cpu};
+pub use gpu::PickableArchiveModel;
 pub use planner::{
     ModelTileDetail, ModelTileId, ModelTilePlan, ModelTilePlanner, ModelTileState, WantedTile,
 };

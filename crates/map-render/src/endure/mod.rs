@@ -38,8 +38,9 @@ pub use types::{
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
     ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute,
     EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport, EndureGroundContactSample,
-    EndureInstanceInput, EndureLightningBolt, EndureOverlayVolume, EndureOverlayVolumeKind,
-    EndurePickKind, EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig, KitTileRange,
+    EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt, EndureOverlayVolume,
+    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePrecipSpecies,
+    EndureWeatherConfig, KitTileRange,
 };
 pub use types2d::{
     EndureCircle2D, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndurePin2D, EndurePolygon2D,

@@ -3346,7 +3346,7 @@ impl EndureWorldSubsystem {
         self.gpu_stats().total_bytes
     }
 
-    /// Screen-ray pick across instanced props -> nearest 3D building (kit buildings,
+    /// Screen-ray pick across nearest 3D solid (instanced props, kit buildings,
     /// procedural buildings) -> ground water -> terrain.
     pub fn pick(
         &self,
@@ -3359,8 +3359,8 @@ impl EndureWorldSubsystem {
         self.pick_with_models(screen_x, screen_y, viewport_w, viewport_h, None, elev_sampler)
     }
 
-    /// Screen-ray pick in strict priority order:
-    /// `InstancedProp` -> nearest 3D building across `{kit buildings, model-archive/landmark models, procedural buildings}` -> `GroundWater` -> `Terrain`.
+    /// Screen-ray pick in priority order:
+    /// nearest 3D solid by ray distance `t` across `{InstancedProp, kit buildings, model-archive/landmark models, procedural buildings}` -> `GroundWater` -> `Terrain`.
     pub fn pick_with_models(
         &self,
         screen_x: f32,
@@ -3375,8 +3375,17 @@ impl EndureWorldSubsystem {
             unproject_screen_ray(screen_x, screen_y, viewport_w, viewport_h, &cam.cpu_projection_view, cam.eye)?;
         let meters_per_unit = 1.0 / cam.world_units_per_meter.max(1e-12);
 
-        // 1. Registered instanced props (transformed AABB ray test).
-        let mut best_prop: Option<(f64, EndurePickResult)> = None;
+        // 1. Nearest 3D solid hit across {instanced props, kit buildings, model-archive/landmark models, procedural buildings}.
+        // All four categories share the exact same world-space ray parameter `t` (`P_world(t) = ray_origin + t * ray_dir`,
+        // `|ray_dir| = 1`): local-space tests transform `ray_dir` by `inv_model` without re-normalizing so `t` values are directly comparable.
+        let mut best_solid: Option<(f64, EndurePickResult)> = None;
+        let mut consider_solid = |t_world: f64, res: EndurePickResult| {
+            if t_world > 0.0 && best_solid.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
+                best_solid = Some((t_world, res));
+            }
+        };
+
+        // 1a. Registered instanced props (transformed AABB ray test).
         for (batch_key, batch) in &self.instanced_batches {
             let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
             let Some((lmin, lmax)) = mesh.local_aabb else { continue };
@@ -3390,7 +3399,6 @@ impl EndureWorldSubsystem {
                 let local_dir = transform_dir(&inv_model, ray_dir);
                 if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max)
                     && t > 0.0
-                    && best_prop.as_ref().is_none_or(|(bt, _)| t < *bt)
                 {
                     let hit_world = [
                         ray_origin[0] + ray_dir[0] * t,
@@ -3403,7 +3411,7 @@ impl EndureWorldSubsystem {
                     } else {
                         inst.elev_m
                     };
-                    best_prop = Some((
+                    consider_solid(
                         t,
                         EndurePickResult {
                             kind: EndurePickKind::InstancedProp,
@@ -3417,23 +3425,12 @@ impl EndureWorldSubsystem {
                             model_id: String::new(),
                             landmark_slug: String::new(),
                         },
-                    ));
+                    );
                 }
             }
         }
-        if let Some((_, res)) = best_prop {
-            return Some(res);
-        }
 
-        // 2. Nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings}.
-        let mut best_building: Option<(f64, EndurePickResult)> = None;
-        let mut consider_building = |t_world: f64, res: EndurePickResult| {
-            if t_world > 0.0 && best_building.as_ref().is_none_or(|(bt, _)| t_world < *bt) {
-                best_building = Some((t_world, res));
-            }
-        };
-
-        // 2a. Pack-building kit tiles (respecting KIT_MINIMUM_ZOOM 14.5 & KIT_MAX_DRAW_DISTANCE_METRES 600 m).
+        // 1b. Pack-building kit tiles (respecting KIT_MINIMUM_ZOOM 14.5 & KIT_MAX_DRAW_DISTANCE_METRES 600 m).
         if cam.planning_zoom >= KIT_MINIMUM_ZOOM {
             for (tile_key, tile) in &self.kit_tiles {
                 if tile.building_spans.is_empty() {
@@ -3506,7 +3503,7 @@ impl EndureWorldSubsystem {
                         } else {
                             hit_local_z as f32
                         };
-                        consider_building(
+                        consider_solid(
                             t,
                             EndurePickResult {
                                 kind: EndurePickKind::ProceduralBuilding,
@@ -3526,14 +3523,14 @@ impl EndureWorldSubsystem {
             }
         }
 
-        // 2b. Baked model-archive & landmark models (`ModelTileSubsystem`).
+        // 1c. Baked model-archive & landmark models (`ModelTileSubsystem`).
         if let Some(models) = model_tiles
             && let Some((t_model, res)) = models.pick_models(ray_origin, ray_dir, meters_per_unit)
         {
-            consider_building(t_model, res);
+            consider_solid(t_model, res);
         }
 
-        // 2c. Procedural building tiles (AABB reject + exact triangle raycast with cached relief lifts).
+        // 1d. Procedural building tiles (AABB reject + exact triangle raycast with cached relief lifts).
         for (tile_key, tile) in &self.building_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
             let (model, _, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
@@ -3575,7 +3572,7 @@ impl EndureWorldSubsystem {
                     ray_origin[2] + ray_dir[2] * t,
                 ];
                 let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
-                consider_building(
+                consider_solid(
                     t,
                     EndurePickResult {
                         kind: EndurePickKind::ProceduralBuilding,
@@ -3592,11 +3589,11 @@ impl EndureWorldSubsystem {
                 );
             }
         }
-        if let Some((_, res)) = best_building {
+        if let Some((_, res)) = best_solid {
             return Some(res);
         }
 
-        // 3. Ground water tiles (local AABB test).
+        // 2. Ground water tiles (local AABB test).
         let mut best_water: Option<(f64, EndurePickResult)> = None;
         for (tile_key, tile) in &self.water_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
@@ -3638,7 +3635,7 @@ impl EndureWorldSubsystem {
             return Some(res);
         }
 
-        // 4. Terrain heightfield raymarch (with flat z=0 plane fallback).
+        // 3. Terrain heightfield raymarch (with flat z=0 plane fallback).
         if ray_dir[2] < -1e-6 {
             let max_t = (-ray_origin[2] / ray_dir[2]).clamp(0.0, 20.0) * 2.0;
             let steps = 64usize;

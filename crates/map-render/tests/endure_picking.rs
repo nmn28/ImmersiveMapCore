@@ -577,7 +577,8 @@ fn model_tile_ray_hit_picks_landmark_and_photo_osm_model() {
 /// 3. Nearest-hit competition + `landmarks_only = true` horizon tile filtering:
 ///    - Closer kit building beats farther procedural building.
 ///    - Closer archive model beats farther kit building.
-///    - Closer instanced prop beats building.
+///    - Distance-based competition between instanced prop and building:
+///      prop behind archive model loses to archive model; prop in front of archive model wins.
 ///    - `landmarks_only = true` horizon tile picks landmarks and skips non-landmark archive models.
 #[test]
 fn nearest_hit_competition_and_landmarks_only_horizon_tile() {
@@ -690,7 +691,8 @@ fn nearest_hit_competition_and_landmarks_only_horizon_tile() {
     assert_eq!(hit_b.landmark_slug, "lmk_closer_spire");
     assert_eq!(hit_b.seed, 0.0);
 
-    // (C) Now place a closer instanced prop right above the archive model -> prop wins!
+    // (C) Distance-based competition between instanced prop and archive model:
+    //     First place the prop BEHIND the archive model (~76m tall) at elev_m = 15..25m -> archive model MUST win!
     let prop_v: [f32; ENDURE_KIT_VERTEX_FLOATS * 3] = [
         -15.0, -15.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
          15.0, -15.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
@@ -703,17 +705,44 @@ fn nearest_hit_competition_and_landmarks_only_horizon_tile() {
         vec![EndureInstanceInput {
             lng: center_lng,
             lat: center_lat,
+            elev_m: 15.0,
+            pick_id: 999_004,
+            ..Default::default()
+        }],
+    );
+    engine.render().expect("render C-behind");
+    let hit_c_behind = engine.pick(128.0, 128.0).expect("building beats prop behind it");
+    assert_eq!(hit_c_behind.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(
+        hit_c_behind.id, 888_002,
+        "closer archive model (~76m) must beat prop behind it (15..25m)"
+    );
+    assert_eq!(hit_c_behind.model_id, "lmk_closer_spire");
+
+    //     Now move the prop IN FRONT OF the archive model at elev_m = 90..100m -> prop MUST win!
+    engine.set_instanced_batch(
+        "comp-prop-batch".to_owned(),
+        "comp-prop".to_owned(),
+        vec![EndureInstanceInput {
+            lng: center_lng,
+            lat: center_lat,
             elev_m: 90.0,
             pick_id: 999_004,
             ..Default::default()
         }],
     );
-    engine.render().expect("render C");
-    let hit_c = engine.pick(128.0, 128.0).expect("prop beats building");
-    assert_eq!(hit_c.kind, EndurePickKind::InstancedProp);
-    assert_eq!(hit_c.id, 999_004);
-    assert!(hit_c.model_id.is_empty());
-    assert!(hit_c.landmark_slug.is_empty());
+    engine.render().expect("render C-front");
+    let hit_c_front = engine.pick(128.0, 128.0).expect("prop in front beats building");
+    assert_eq!(hit_c_front.kind, EndurePickKind::InstancedProp);
+    assert_eq!(hit_c_front.id, 999_004);
+    assert!(
+        hit_c_front.distance_m < hit_c_behind.distance_m,
+        "prop in front ({} m) must be closer than archive model ({} m)",
+        hit_c_front.distance_m,
+        hit_c_behind.distance_m
+    );
+    assert!(hit_c_front.model_id.is_empty());
+    assert!(hit_c_front.landmark_slug.is_empty());
 
     // Remove prop before testing horizon landmarks_only mode.
     engine.remove_instanced_batch("comp-prop-batch");
@@ -942,4 +971,428 @@ fn mountain_view_z15_webgl2_fallback_scripted_pick_proof() {
         row += 1;
     }
     println!();
+}
+
+/// Builds a closed 3D procedural building box mesh `[min_x..max_x, min_y..max_y, min_z..max_z]`
+/// (roof + all four walls) so oblique/pitched rays hit the facing facade cleanly.
+fn make_procedural_box_mesh(
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+    seed: f32,
+) -> (Vec<f32>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let mut push_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3]| {
+        let base = (verts.len() / ENDURE_BUILDING_VERTEX_FLOATS) as u32;
+        for p in [p0, p1, p2, p3] {
+            verts.extend_from_slice(&[
+                p[0], p[1], p[2], n[0], n[1], n[2], 0.5, 0.5, -1.0, 0.0, seed, 1.0, 3.0, 0.0,
+            ]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    // Roof (+Z)
+    push_quad(
+        [min_x, min_y, max_z],
+        [max_x, min_y, max_z],
+        [max_x, max_y, max_z],
+        [min_x, max_y, max_z],
+        [0.0, 0.0, 1.0],
+    );
+    // South wall (-Y)
+    push_quad(
+        [min_x, min_y, min_z],
+        [max_x, min_y, min_z],
+        [max_x, min_y, max_z],
+        [min_x, min_y, max_z],
+        [0.0, -1.0, 0.0],
+    );
+    // North wall (+Y)
+    push_quad(
+        [max_x, max_y, min_z],
+        [min_x, max_y, min_z],
+        [min_x, max_y, max_z],
+        [max_x, max_y, max_z],
+        [0.0, 1.0, 0.0],
+    );
+    // West wall (-X)
+    push_quad(
+        [min_x, max_y, min_z],
+        [min_x, min_y, min_z],
+        [min_x, min_y, max_z],
+        [min_x, max_y, max_z],
+        [-1.0, 0.0, 0.0],
+    );
+    // East wall (+X)
+    push_quad(
+        [max_x, min_y, min_z],
+        [max_x, max_y, min_z],
+        [max_x, max_y, max_z],
+        [max_x, min_y, max_z],
+        [1.0, 0.0, 0.0],
+    );
+    (verts, indices)
+}
+
+/// 5. Ray passing through a building (procedural, kit, and archive model) with an instanced prop
+///    BEHIND the building along a pitched 45° camera ray -> the closer building MUST win!
+#[test]
+fn prop_behind_building_loses_to_building() {
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent-vector.pmtiles"));
+    let Some(mut engine) = create_offscreen(256, 256, &settings, false) else {
+        return;
+    };
+
+    let tile15 = T { z: 15, x: 5269, y: 12708 };
+    let (sw_lat, sw_lng) = tile_sw_lat_lng(tile15);
+    let cx = 480.0_f32;
+    let cy = 480.0_f32;
+    let (center_lng, center_lat) = tile_local_metres_to_lng_lat(tile15, f64::from(cx), f64::from(cy));
+
+    // Pitched 45° camera looking north (bearing 0°): camera eye sits south-and-above center.
+    engine
+        .set_camera_position(center_lat, center_lng, 16.5, 0.0, 45.0_f64.to_radians())
+        .unwrap();
+    engine.set_frame_time(Some(10.0));
+
+    // Place an instanced prop 20 m north of center (`y in [cy+12, cy+28], z in [0, 16]`).
+    let (prop_lng, prop_lat) =
+        tile_local_metres_to_lng_lat(tile15, f64::from(cx), f64::from(cy + 20.0));
+    let prop_v: [f32; ENDURE_KIT_VERTEX_FLOATS * 3] = [
+        -10.0, -8.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+         10.0, -8.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+          0.0,  8.0, 16.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0,
+    ];
+    engine.register_instanced_mesh("behind-prop-mesh".to_owned(), &prop_v, &[0, 1, 2], None);
+    engine.set_instanced_batch(
+        "behind-prop-batch".to_owned(),
+        "behind-prop-mesh".to_owned(),
+        vec![EndureInstanceInput {
+            lng: prop_lng,
+            lat: prop_lat,
+            elev_m: 0.0,
+            pick_id: 555_001,
+            ..Default::default()
+        }],
+    );
+    engine.render().expect("render prop-only baseline");
+
+    // Project the prop's 3D center: prove the ray hits the prop when no building occludes it.
+    let (sx, sy) = engine
+        .project_coordinate_at_altitude(prop_lng, prop_lat, 8.0)
+        .expect("project prop center");
+    let baseline_prop = engine
+        .pick(sx, sy)
+        .expect("baseline ray must hit prop when unoccluded");
+    assert_eq!(baseline_prop.kind, EndurePickKind::InstancedProp);
+    assert_eq!(baseline_prop.id, 555_001);
+
+    // Building footprint sits completely south of (in front of) the prop:
+    // `x in [cx-18, cx+18], y in [cy-10, cy+6], z in [0, 42]`.
+    // At 45° pitch, the ray toward (cx, cy+20, 8) passes through y = cy-10..cy+6 at z ≈ 22..38 m!
+
+    // (1) Procedural building in front of prop -> procedural building wins.
+    let (p_verts, p_indices) =
+        make_procedural_box_mesh(cx - 18.0, cx + 18.0, cy - 10.0, cy + 6.0, 0.0, 42.0, 0.314);
+    engine.upsert_procedural_building_tile(
+        "15/5269/12708".to_owned(),
+        sw_lat,
+        sw_lng,
+        &p_verts,
+        &p_indices,
+        &[],
+        32 * 1024 * 1024,
+    );
+    engine.render().expect("render procedural occluder");
+    let hit_proc = engine
+        .pick(sx, sy)
+        .expect("procedural building must win over prop behind it");
+    assert_eq!(hit_proc.kind, EndurePickKind::ProceduralBuilding);
+    assert!((hit_proc.seed - 0.314).abs() < 1e-4);
+    assert!(
+        hit_proc.distance_m < baseline_prop.distance_m,
+        "procedural building ({} m) must be closer than occluded prop ({} m)",
+        hit_proc.distance_m,
+        baseline_prop.distance_m
+    );
+    engine.remove_procedural_building_tile("15/5269/12708");
+
+    // (2) Kit building in front of prop -> kit building wins.
+    register_simple_kit_module(&mut engine, "occ-kit:tower");
+    let kit_inst = make_kit_instance(cx, cy - 2.0, 0.628);
+    engine.upsert_kit_tile_instances_with_spans(
+        "15/5269/12708".to_owned(),
+        sw_lat,
+        sw_lng,
+        &kit_inst,
+        vec![KitTileRange {
+            module_key: "occ-kit:tower".to_owned(),
+            first_instance: 0,
+            instance_count: 1,
+        }],
+        vec![EndureKitBuildingPickSpan {
+            osm_id: 666_101,
+            seed: 0.628,
+            min_x: cx - 18.0,
+            min_y: cy - 10.0,
+            min_z: 0.0,
+            max_x: cx + 18.0,
+            max_y: cy + 6.0,
+            max_z: 42.0,
+        }],
+    );
+    engine.render().expect("render kit occluder");
+    let hit_kit = engine
+        .pick(sx, sy)
+        .expect("kit building must win over prop behind it");
+    assert_eq!(hit_kit.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(hit_kit.id, 666_101);
+    assert!(
+        hit_kit.distance_m < baseline_prop.distance_m,
+        "kit building ({} m) must be closer than occluded prop ({} m)",
+        hit_kit.distance_m,
+        baseline_prop.distance_m
+    );
+    engine.remove_kit_tile_instances("15/5269/12708");
+
+    // (3) Archive model in front of prop -> archive model wins.
+    let (z14, x14, y14) = (14u32, 2634u32, 6354u32);
+    let tile15_size_m = mercator_tile_size_meters(tile15);
+    let tile14_size_m = mercator_tile_size_meters(T { z: 14, x: x14 as i32, y: y14 as i32 });
+    let units_per_m_14 = f64::from(ModelTileContents::TILE_EXTENT) / tile14_size_m;
+    let tx_min = 2048.0 + (f64::from(cx - 18.0) / tile15_size_m) * 2048.0;
+    let tx_max = 2048.0 + (f64::from(cx + 18.0) / tile15_size_m) * 2048.0;
+    let ty_min = 2048.0 + (f64::from(cy - 10.0) / tile15_size_m) * 2048.0;
+    let ty_max = 2048.0 + (f64::from(cy + 6.0) / tile15_size_m) * 2048.0;
+    let immt = build_multi_model_tile(
+        z14,
+        x14,
+        y14,
+        &[BoxModelSpec {
+            id: "lmk_occluder_tower",
+            min: [tx_min as f32, ty_min as f32, 0.0],
+            max: [tx_max as f32, ty_max as f32, (42.0 * units_per_m_14) as f32],
+            altitude_meters: 0.0,
+            replaced_buildings: vec![ReplacedBuilding {
+                element: ModelTileElement::Way(666_202),
+                map_tile_zoom: 15,
+            }],
+        }],
+    );
+    engine.set_model_tile_use_astc(false);
+    engine.set_model_archive_memory("occ-models", make_model_archive(z14, x14, y14, &immt));
+    wait_for_relief_and_models(&mut engine, false, true);
+
+    let hit_archive = engine
+        .pick(sx, sy)
+        .expect("archive model must win over prop behind it");
+    assert_eq!(hit_archive.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(hit_archive.id, 666_202);
+    assert_eq!(hit_archive.model_id, "lmk_occluder_tower");
+    assert_eq!(hit_archive.landmark_slug, "lmk_occluder_tower");
+    assert!(
+        hit_archive.distance_m < baseline_prop.distance_m,
+        "archive model ({} m) must be closer than occluded prop ({} m)",
+        hit_archive.distance_m,
+        baseline_prop.distance_m
+    );
+}
+
+/// 6. Ray hitting an instanced prop IN FRONT OF a building (procedural, kit, and archive model)
+///    along a pitched 45° camera ray -> the closer prop MUST win!
+#[test]
+fn prop_in_front_of_building_wins() {
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent-vector.pmtiles"));
+    let Some(mut engine) = create_offscreen(256, 256, &settings, false) else {
+        return;
+    };
+
+    let tile15 = T { z: 15, x: 5269, y: 12708 };
+    let (sw_lat, sw_lng) = tile_sw_lat_lng(tile15);
+    let cx = 480.0_f32;
+    let cy = 480.0_f32;
+    let (center_lng, center_lat) = tile_local_metres_to_lng_lat(tile15, f64::from(cx), f64::from(cy));
+
+    // Pitched 45° camera looking north (bearing 0°).
+    engine
+        .set_camera_position(center_lat, center_lng, 16.5, 0.0, 45.0_f64.to_radians())
+        .unwrap();
+    engine.set_frame_time(Some(10.0));
+
+    // Register prop mesh (local AABB [-10..10, -6..6, 0..20]) to place 18 m south of (in front of) the building.
+    let (prop_lng, prop_lat) =
+        tile_local_metres_to_lng_lat(tile15, f64::from(cx), f64::from(cy - 18.0));
+    let prop_v: [f32; ENDURE_KIT_VERTEX_FLOATS * 3] = [
+        -10.0, -6.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+         10.0, -6.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+          0.0,  6.0, 20.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0,
+    ];
+    engine.register_instanced_mesh("front-prop-mesh".to_owned(), &prop_v, &[0, 1, 2], None);
+
+    // Helper to project the building's center (cx, cy, 12m): along a 45° ray going south to y = cy - 18,
+    // the ray rises by ~18m to z ≈ 30m, passing right through the front prop at elev_m = 20..40m!
+    engine.render().expect("initial camera frame");
+    let (sx, sy) = engine
+        .project_coordinate_at_altitude(center_lng, center_lat, 12.0)
+        .expect("project building center");
+
+    // (1) Prop in front of procedural building -> prop wins.
+    let (p_verts, p_indices) =
+        make_procedural_box_mesh(cx - 18.0, cx + 18.0, cy - 8.0, cy + 8.0, 0.0, 40.0, 0.777);
+    engine.upsert_procedural_building_tile(
+        "15/5269/12708".to_owned(),
+        sw_lat,
+        sw_lng,
+        &p_verts,
+        &p_indices,
+        &[],
+        32 * 1024 * 1024,
+    );
+    engine.render().expect("render proc-only");
+    let bldg_only = engine.pick(sx, sy).expect("baseline ray hits procedural building");
+    assert_eq!(bldg_only.kind, EndurePickKind::ProceduralBuilding);
+
+    engine.set_instanced_batch(
+        "front-prop-batch".to_owned(),
+        "front-prop-mesh".to_owned(),
+        vec![EndureInstanceInput {
+            lng: prop_lng,
+            lat: prop_lat,
+            elev_m: 20.0,
+            pick_id: 555_002,
+            ..Default::default()
+        }],
+    );
+    engine.render().expect("render prop in front of proc");
+    let hit_front_proc = engine
+        .pick(sx, sy)
+        .expect("prop in front of procedural building must win");
+    assert_eq!(hit_front_proc.kind, EndurePickKind::InstancedProp);
+    assert_eq!(hit_front_proc.id, 555_002);
+    assert!(
+        hit_front_proc.distance_m < bldg_only.distance_m,
+        "front prop ({} m) must be closer than procedural building ({} m)",
+        hit_front_proc.distance_m,
+        bldg_only.distance_m
+    );
+    engine.remove_procedural_building_tile("15/5269/12708");
+    engine.remove_instanced_batch("front-prop-batch");
+
+    // (2) Prop in front of kit building -> prop wins.
+    register_simple_kit_module(&mut engine, "front-kit:tower");
+    let kit_inst = make_kit_instance(cx, cy, 0.888);
+    engine.upsert_kit_tile_instances_with_spans(
+        "15/5269/12708".to_owned(),
+        sw_lat,
+        sw_lng,
+        &kit_inst,
+        vec![KitTileRange {
+            module_key: "front-kit:tower".to_owned(),
+            first_instance: 0,
+            instance_count: 1,
+        }],
+        vec![EndureKitBuildingPickSpan {
+            osm_id: 777_101,
+            seed: 0.888,
+            min_x: cx - 18.0,
+            min_y: cy - 8.0,
+            min_z: 0.0,
+            max_x: cx + 18.0,
+            max_y: cy + 8.0,
+            max_z: 40.0,
+        }],
+    );
+    engine.render().expect("render kit-only");
+    let kit_only = engine.pick(sx, sy).expect("baseline ray hits kit building");
+    assert_eq!(kit_only.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(kit_only.id, 777_101);
+
+    engine.set_instanced_batch(
+        "front-prop-batch".to_owned(),
+        "front-prop-mesh".to_owned(),
+        vec![EndureInstanceInput {
+            lng: prop_lng,
+            lat: prop_lat,
+            elev_m: 20.0,
+            pick_id: 555_003,
+            ..Default::default()
+        }],
+    );
+    engine.render().expect("render prop in front of kit");
+    let hit_front_kit = engine
+        .pick(sx, sy)
+        .expect("prop in front of kit building must win");
+    assert_eq!(hit_front_kit.kind, EndurePickKind::InstancedProp);
+    assert_eq!(hit_front_kit.id, 555_003);
+    assert!(
+        hit_front_kit.distance_m < kit_only.distance_m,
+        "front prop ({} m) must be closer than kit building ({} m)",
+        hit_front_kit.distance_m,
+        kit_only.distance_m
+    );
+    engine.remove_kit_tile_instances("15/5269/12708");
+    engine.remove_instanced_batch("front-prop-batch");
+
+    // (3) Prop in front of archive model -> prop wins.
+    let (z14, x14, y14) = (14u32, 2634u32, 6354u32);
+    let tile15_size_m = mercator_tile_size_meters(tile15);
+    let tile14_size_m = mercator_tile_size_meters(T { z: 14, x: x14 as i32, y: y14 as i32 });
+    let units_per_m_14 = f64::from(ModelTileContents::TILE_EXTENT) / tile14_size_m;
+    let tx_min = 2048.0 + (f64::from(cx - 18.0) / tile15_size_m) * 2048.0;
+    let tx_max = 2048.0 + (f64::from(cx + 18.0) / tile15_size_m) * 2048.0;
+    let ty_min = 2048.0 + (f64::from(cy - 8.0) / tile15_size_m) * 2048.0;
+    let ty_max = 2048.0 + (f64::from(cy + 8.0) / tile15_size_m) * 2048.0;
+    let immt = build_multi_model_tile(
+        z14,
+        x14,
+        y14,
+        &[BoxModelSpec {
+            id: "lmk_background_tower",
+            min: [tx_min as f32, ty_min as f32, 0.0],
+            max: [tx_max as f32, ty_max as f32, (40.0 * units_per_m_14) as f32],
+            altitude_meters: 0.0,
+            replaced_buildings: vec![ReplacedBuilding {
+                element: ModelTileElement::Way(777_202),
+                map_tile_zoom: 15,
+            }],
+        }],
+    );
+    engine.set_model_tile_use_astc(false);
+    engine.set_model_archive_memory("front-models", make_model_archive(z14, x14, y14, &immt));
+    wait_for_relief_and_models(&mut engine, false, true);
+
+    let archive_only = engine.pick(sx, sy).expect("baseline ray hits archive model");
+    assert_eq!(archive_only.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(archive_only.id, 777_202);
+    assert_eq!(archive_only.model_id, "lmk_background_tower");
+
+    engine.set_instanced_batch(
+        "front-prop-batch".to_owned(),
+        "front-prop-mesh".to_owned(),
+        vec![EndureInstanceInput {
+            lng: prop_lng,
+            lat: prop_lat,
+            elev_m: 20.0,
+            pick_id: 555_004,
+            ..Default::default()
+        }],
+    );
+    engine.render().expect("render prop in front of archive");
+    let hit_front_archive = engine
+        .pick(sx, sy)
+        .expect("prop in front of archive model must win");
+    assert_eq!(hit_front_archive.kind, EndurePickKind::InstancedProp);
+    assert_eq!(hit_front_archive.id, 555_004);
+    assert!(
+        hit_front_archive.distance_m < archive_only.distance_m,
+        "front prop ({} m) must be closer than archive model ({} m)",
+        hit_front_archive.distance_m,
+        archive_only.distance_m
+    );
 }

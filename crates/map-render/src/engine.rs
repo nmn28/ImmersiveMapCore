@@ -1296,7 +1296,7 @@ impl MapEngine {
     }
 
     /// Unprojects `(screen_x, screen_y)` in device pixels and tests in priority order:
-    /// `Pin2D` -> `RouteMvt` -> `InstancedProp` -> nearest 3D building (`kit` / `model_tiles` / `procedural`) -> `GroundWater` -> `Terrain`.
+    /// `Pin2D` -> `RouteMvt` -> nearest 3D solid (`InstancedProp` / `kit` / `model_tiles` / `procedural`) -> `GroundWater` -> `Terrain`.
     pub fn pick(&self, screen_x: f32, screen_y: f32) -> Option<EndurePickResult> {
         if let Some(pin) = self.endure_2d.pick_pin_2d(screen_x, screen_y) {
             return Some(EndurePickResult {

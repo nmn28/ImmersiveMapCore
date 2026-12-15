@@ -401,6 +401,8 @@ export interface EndureProceduralBuildingTileInput {
   readonly vertices: Float32Array;
   readonly opaqueIndices: Uint32Array;
   readonly contactIndices: Uint32Array;
+  /** Optional per-building footprint anchors (`6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`) for GPU terrain relief lifts. */
+  readonly buildingAnchors?: Float32Array;
   readonly buildingSpans?: readonly EndureBuildingPickSpan[];
   readonly byteBudgetBytes?: number;
 }
@@ -507,6 +509,31 @@ export interface EndureInstanceInput {
   readonly category?: EndureInstanceCategory;
   readonly maxDistanceMeters?: number;
   readonly radiusMeters?: number;
+  /** When `true`, `altitudeMeters` is an offset above the active displacement terrain surface. */
+  readonly relativeToGround?: boolean;
+  /** When `true` (with `relativeToGround`), clamps sampled terrain height to `>= 0.0 m`. */
+  readonly clampSeaLevel?: boolean;
+}
+
+export interface EndureGroundContactSample {
+  readonly kind: 'building' | 'prop';
+  readonly key: string;
+  readonly index: number;
+  readonly displacementTile: readonly [number, number, number] | null;
+  readonly objectBaseM: number;
+  readonly drawnGroundM: number;
+  readonly errorM: number;
+  readonly floatingGapM: number;
+}
+
+export interface EndureGroundContactReport {
+  readonly buildingCount: number;
+  readonly propCount: number;
+  readonly maxBuildingErrorM: number;
+  readonly maxBuildingFloatingGapM: number;
+  readonly maxPropErrorM: number;
+  readonly maxErrorM: number;
+  readonly samples: readonly EndureGroundContactSample[];
 }
 
 export type EndureWeatherSpecies =

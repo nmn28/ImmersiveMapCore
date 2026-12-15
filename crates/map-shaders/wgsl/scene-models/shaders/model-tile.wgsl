@@ -44,6 +44,10 @@ struct ModelTileDraw {
     nightFactor: f32,
     landmarkUplight: f32,
     isLandmark: f32,
+    groundZ: f32,
+    padding0: f32,
+    padding1: f32,
+    padding2: f32,
 }
 
 @group(1) @binding(0) var<storage, read> modelTileDraws: array<ModelTileDraw>;
@@ -68,7 +72,7 @@ struct ModelTileVertexOut {
     @location(1) worldNormal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
-    @location(4) lightingParams: vec3f,
+    @location(4) lightingParams: vec4f,
     @builtin(clip_distances) groundClip: array<f32, 1>, // clip-distances
 }
 
@@ -77,7 +81,7 @@ struct ModelTileFragmentIn {
     @location(1) worldNormal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
-    @location(4) lightingParams: vec3f,
+    @location(4) lightingParams: vec4f,
 }
 
 @vertex
@@ -94,8 +98,8 @@ fn modelTileVertex(in: ModelTileVertexIn, @builtin(instance_index) drawIndex: u3
     // V down: the origin is the top left of the image, as WebGPU samples.
     out.uv = in.shortsFromFour.yz;
     out.layer = in.layer;
-    out.lightingParams = vec3f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark);
-    out.groundClip[0] = select(1.0, worldPosition.z, kModelTileClipsBelowGround); // clip-distances
+    out.lightingParams = vec4f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark, draw.groundZ);
+    out.groundClip[0] = select(1.0, worldPosition.z - draw.groundZ, kModelTileClipsBelowGround); // clip-distances
     return out;
 }
 
@@ -117,7 +121,7 @@ fn modelTileShadowVertex(@location(0) position: vec4f, @builtin(instance_index) 
 fn modelTileFragment(in: ModelTileFragmentIn) -> @location(0) vec4f {
     // Sampled before the discard, in uniform control flow.
     let base = textureSample(baseColorTextures, baseColorSampler, in.uv, in.layer);
-    if (kModelTileClipsBelowGround && in.worldPosition.z < 0.0) { discard; } // no-clip-distances
+    if (kModelTileClipsBelowGround && in.worldPosition.z < in.lightingParams.w) { discard; } // no-clip-distances
     let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPosition, normalize(in.worldNormal));
     var lit = base.rgb * shadowColorMultiplier(shadow, shadowFactor);
     let nightFactor = clamp(in.lightingParams.x, 0.0, 1.0);

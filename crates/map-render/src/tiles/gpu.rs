@@ -127,6 +127,8 @@ pub struct ExtrudedGeometry {
     pub quarter_index_starts: Vec<u32>,
     /// Feature-ID ranges inside this tile's extruded index buffer for hiding replaced buildings.
     pub building_ranges: Vec<TileBuildingRange>,
+    /// Per-building anchor centroids in tile coordinates `(0..4096, 0..4096)` (Y up), indexed by `buildingOrdinal`.
+    pub building_anchors: Vec<[f32; 2]>,
     /// CPU copy of this tile's extruded index slice (only retained when `building_ranges` is non-empty).
     pub index_bytes: Vec<u8>,
 }
@@ -406,6 +408,7 @@ pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout
             _styles_texture: styles_texture,
             quarter_index_starts: meta.building_quarter_index_starts.clone(),
             building_ranges,
+            building_anchors: meta.building_anchors.clone(),
             index_bytes,
         }
     });

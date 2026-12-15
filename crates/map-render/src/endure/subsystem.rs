@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use map_camera::SurfaceMode;
+use map_frame::planner::T;
 use map_geo::FlatRenderState;
 use map_geo::matrix::{self, Mat4};
 use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_meter};
@@ -20,25 +21,31 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::tiles::loader::TileKey;
 use crate::tiles::pipelines::stencil;
+use crate::tiles::relief::ReliefTileView;
+use crate::tiles::subsystem::FlatTilesSubsystem;
 use crate::webgl2_data::DataTextureBuffer;
 
 use super::geometry::{
     build_cloud_dome_mesh, build_draped_route_mesh, build_overlay_volume_mesh, compute_vertex_aabb,
-    flat_world_to_geo, geo_to_flat_world, instance_world_matrix, ray_aabb_intersect,
-    raycast_building_tile_local, tile_local_model_matrix, transform_dir, transform_point,
-    unproject_screen_ray,
+    flat_world_to_geo, geo_to_flat_world, instance_world_matrix_with_ground,
+    mercator_tile_size_meters, parse_endure_tile_key, ray_aabb_intersect,
+    raycast_building_tile_local_with_lifts, tile_local_model_matrix, transform_dir,
+    transform_point, unproject_screen_ray,
 };
 use super::immkit::{
     IMMKIT_CODEC_RAW, ImmKitContents, decode_immkit_v2_chunk, validate_immkit_v2_raw_payload,
 };
 use super::types::{
-    DEFAULT_KIT_MESH_BUDGET_BYTES, ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
+    DEFAULT_KIT_MESH_BUDGET_BYTES, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES,
+    ENDURE_BUILDING_VERTEX_FLOATS, ENDURE_BUILDING_VERTEX_STRIDE,
     ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_FLAG_LANDMARK, ENDURE_FLAG_WIND_ENABLED,
     ENDURE_INSTANCE_BYTES, ENDURE_KIT_TILE_INSTANCE_FLOATS, ENDURE_KIT_TILE_INSTANCE_STRIDE,
     ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
-    ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_WATER_VERTEX_FLOATS,
-    ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
+    ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
+    ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute,
+    EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport, EndureGroundContactSample,
     EndureInstanceInput, EndureOverlayVolume, EndurePickKind, EndurePickResult,
     EndurePrecipSpecies, EndureWeatherConfig, KIT_FULL_DENSITY_ZOOM, KIT_MAX_DRAW_DISTANCE_METRES,
     KIT_MINIMUM_ZOOM, KitTileRange,
@@ -295,6 +302,110 @@ fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
+enum EndureBuildingLiftsStore {
+    Storage(wgpu::Buffer),
+    DataTexture(DataTextureBuffer),
+}
+
+fn resolve_tile_relief<'a>(
+    tile_key: &str,
+    tile_lat: f64,
+    tile_lng: f64,
+    flat_tiles: &'a FlatTilesSubsystem,
+) -> Option<(ReliefTileView<'a>, f32)> {
+    if let Some(tile) = parse_endure_tile_key(tile_key) {
+        let disp = flat_tiles.displacement_for_tile(tile)?;
+        let view = flat_tiles.relief_tile_view(tile, disp)?;
+        let size_m = mercator_tile_size_meters(tile) as f32;
+        return Some((view, size_m));
+    }
+    let disp = flat_tiles.displacement_for_point(tile_lng, tile_lat)?;
+    let z = disp.z.max(15);
+    let [nx, ny] = map_geo::projection::world_mercator(tile_lat.to_radians(), tile_lng.to_radians());
+    let count = 1i32 << z;
+    let tx = ((map_geo::projection::wrap_normalized_world_x(nx) * f64::from(count)).floor() as i32)
+        .clamp(0, count - 1);
+    let ty = ((ny.clamp(0.0, 1.0) * f64::from(count)).floor() as i32).clamp(0, count - 1);
+    let tile = T { z, x: tx, y: ty };
+    let view = flat_tiles.relief_tile_view(tile, disp)?;
+    let size_m = mercator_tile_size_meters(tile) as f32;
+    Some((view, size_m))
+}
+
+fn compute_building_lift_pair(anchor6: &[f32], tile_size_m: f32, rview: &ReliefTileView<'_>) -> [f32; 2] {
+    let inv_size = 1.0 / tile_size_m.max(1e-3);
+    let c_u = (anchor6[0] * inv_size).clamp(0.0, 1.0);
+    let c_v = (1.0 - anchor6[1] * inv_size).clamp(0.0, 1.0);
+    let min_u = (anchor6[2] * inv_size).clamp(0.0, 1.0);
+    let max_u = (anchor6[4] * inv_size).clamp(0.0, 1.0);
+    let min_v = (1.0 - anchor6[5] * inv_size).clamp(0.0, 1.0);
+    let max_v = (1.0 - anchor6[3] * inv_size).clamp(0.0, 1.0);
+
+    let centroid_m = rview.metres_at_tile_uv(c_u, c_v);
+    let nw = rview.metres_at_tile_uv(min_u, min_v);
+    let ne = rview.metres_at_tile_uv(max_u, min_v);
+    let sw = rview.metres_at_tile_uv(min_u, max_v);
+    let se = rview.metres_at_tile_uv(max_u, max_v);
+    let min_corner_m = nw.min(ne).min(sw).min(se);
+    let max_corner_m = nw.max(ne).max(sw).max(se);
+    let relief_span = max_corner_m - min_corner_m;
+    if relief_span > 0.5 {
+        [max_corner_m, min_corner_m - 1.0]
+    } else {
+        [centroid_m, min_corner_m - 0.15]
+    }
+}
+
+fn write_surface_relief_uniform(
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    subrect: (f32, f32, f32),
+    tile_size_m: f32,
+    relief: FrameRelief,
+) {
+    let floats: [f32; 8] = [
+        subrect.0,
+        subrect.1,
+        subrect.2,
+        tile_size_m,
+        relief.world_units_per_meter as f32,
+        relief.datum_metres as f32,
+        if relief.is_active { relief.strength as f32 } else { 0.0 },
+        0.0,
+    ];
+    let mut bytes = [0u8; ENDURE_SURFACE_RELIEF_UNIFORM_BYTES as usize];
+    for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    queue.write_buffer(buf, 0, &bytes);
+}
+
+fn write_building_relief_uniform(
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    relief: FrameRelief,
+    lift_count: usize,
+    subrect: (f32, f32, f32),
+    tile_size_m: f32,
+) {
+    let floats: [f32; 8] = [
+        relief.world_units_per_meter as f32,
+        relief.datum_metres as f32,
+        if relief.is_active { relief.strength as f32 } else { 0.0 },
+        lift_count as f32,
+        subrect.0,
+        subrect.1,
+        subrect.2,
+        tile_size_m,
+    ];
+    let mut bytes = [0u8; ENDURE_BUILDING_RELIEF_UNIFORM_BYTES as usize];
+    for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    queue.write_buffer(buf, 0, &bytes);
+}
+
 struct ProceduralBuildingTile {
     tile_lat: f64,
     tile_lng: f64,
@@ -305,6 +416,16 @@ struct ProceduralBuildingTile {
     contact_index_count: u32,
     tile_uniform_buffer: wgpu::Buffer,
     tile_bind_group: wgpu::BindGroup,
+    building_anchors: Vec<f32>,
+    cached_lifts: Vec<[f32; 2]>,
+    cached_terrain_key: Option<(TileKey, u64)>,
+    cached_subrect: (f32, f32, f32),
+    cached_tile_size_m: f32,
+    cached_lift_min_m: f32,
+    cached_lift_max_m: f32,
+    relief_uniform_buffer: wgpu::Buffer,
+    _relief_lifts_store: Option<EndureBuildingLiftsStore>,
+    relief_bind_group: Option<wgpu::BindGroup>,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     cpu_vertices: Vec<f32>,
     cpu_opaque_indices: Vec<u32>,
@@ -320,6 +441,10 @@ struct GroundWaterTile {
     index_count: u32,
     tile_uniform_buffer: wgpu::Buffer,
     tile_bind_group: wgpu::BindGroup,
+    relief_uniform_buffer: wgpu::Buffer,
+    relief_bind_group: Option<wgpu::BindGroup>,
+    cached_terrain_key: Option<(TileKey, u64)>,
+    cached_center_lift_world_z: f64,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     byte_size: u64,
 }
@@ -342,6 +467,8 @@ enum KitInstanceStore {
 struct InstancedBatch {
     asset_id: String,
     inputs: Vec<EndureInstanceInput>,
+    cached_ground_m: Vec<f32>,
+    cached_ground_keys: Vec<Option<(TileKey, u64)>>,
     instance_store: KitInstanceStore,
     instance_group: wgpu::BindGroup,
     active_count: u32,
@@ -500,6 +627,10 @@ struct KitTileInstances {
     /// Tile-local Z-up AABB in metres around all instance origins (padded for building extents).
     aabb_min_m: [f32; 3],
     aabb_max_m: [f32; 3],
+    relief_uniform_buffer: wgpu::Buffer,
+    relief_bind_group: Option<wgpu::BindGroup>,
+    cached_terrain_key: Option<(TileKey, u64)>,
+    cached_center_lift_world_z: f64,
     byte_size: u64,
 }
 
@@ -563,6 +694,21 @@ pub struct EndureWorldSubsystem {
     sampler: wgpu::Sampler,
     palette_sampler: wgpu::Sampler,
     facade_sampler: wgpu::Sampler,
+
+    // Shared GPU terrain relief fallback & layouts
+    _relief_zero_tex: wgpu::Texture,
+    _relief_zero_view: wgpu::TextureView,
+    _relief_clamp_sampler: wgpu::Sampler,
+    empty_bind_group: wgpu::BindGroup,
+    building_relief_layout: wgpu::BindGroupLayout,
+    _empty_building_lifts_store: EndureBuildingLiftsStore,
+    _empty_building_relief_uniform: wgpu::Buffer,
+    empty_building_relief_group: wgpu::BindGroup,
+    surface_relief_layout: wgpu::BindGroupLayout,
+    _empty_surface_relief_uniform: wgpu::Buffer,
+    empty_surface_relief_group: wgpu::BindGroup,
+    content_version: u64,
+    last_shadow_signature: u64,
 
     // Procedural buildings
     building_camera_layout: wgpu::BindGroupLayout,
@@ -697,6 +843,110 @@ impl EndureWorldSubsystem {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let relief_clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("endure relief clamp sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let relief_zero_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("endure relief zero r16f"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0u8, 0u8],
+        );
+        let relief_zero_view = relief_zero_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let empty_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure empty group"),
+            entries: &[],
+        });
+        let empty_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure empty group"),
+            layout: &empty_bind_group_layout,
+            entries: &[],
+        });
+        let building_relief_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure building relief"),
+            entries: &[
+                if is_webgl2 {
+                    DataTextureBuffer::layout_entry(0, S::VERTEX)
+                } else {
+                    storage_ro_entry(0, S::VERTEX, 8)
+                },
+                uniform_entry(1, S::VERTEX, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES),
+                tex2d_entry(2, S::VERTEX),
+                sampler_entry(3, S::VERTEX),
+            ],
+        });
+        let empty_building_relief_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure building relief empty uniform"),
+            contents: &[0u8; ENDURE_BUILDING_RELIEF_UNIFORM_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let (empty_building_lifts_store, empty_building_relief_group) = if is_webgl2 {
+            let tex = DataTextureBuffer::new(device, "endure building lifts empty tex", 1);
+            let grp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("endure building relief empty webgl2"),
+                layout: &building_relief_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) },
+                    wgpu::BindGroupEntry { binding: 1, resource: empty_building_relief_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&relief_zero_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&relief_clamp_sampler) },
+                ],
+            });
+            (EndureBuildingLiftsStore::DataTexture(tex), grp)
+        } else {
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("endure building lifts empty"),
+                contents: &[0u8; 8],
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let grp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("endure building relief empty"),
+                layout: &building_relief_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: empty_building_relief_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&relief_zero_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&relief_clamp_sampler) },
+                ],
+            });
+            (EndureBuildingLiftsStore::Storage(buf), grp)
+        };
+        let surface_relief_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure surface relief"),
+            entries: &[
+                uniform_entry(0, S::VERTEX, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES),
+                tex2d_entry(1, S::VERTEX),
+                sampler_entry(2, S::VERTEX),
+            ],
+        });
+        let empty_surface_relief_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure surface relief empty uniform"),
+            contents: &[0u8; ENDURE_SURFACE_RELIEF_UNIFORM_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let empty_surface_relief_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("endure surface relief empty"),
+            layout: &surface_relief_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: empty_surface_relief_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&relief_zero_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&relief_clamp_sampler) },
+            ],
+        });
 
         // ---- 1. Procedural Buildings ----
         let (palette_tex, palette_view, pal_bytes) =
@@ -740,15 +990,24 @@ impl EndureWorldSubsystem {
             device, &building_camera_layout, &building_camera_far_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
         );
 
-        let building_src = map_shaders::module("endure/endure-buildings.wgsl")
-            .expect("map-shaders has endure/endure-buildings.wgsl");
+        let building_src = if is_webgl2 {
+            map_shaders::module("webgl2/endure-buildings-webgl2.wgsl")
+                .expect("map-shaders has webgl2/endure-buildings-webgl2.wgsl")
+        } else {
+            map_shaders::module("endure/endure-buildings.wgsl")
+                .expect("map-shaders has endure/endure-buildings.wgsl")
+        };
         let building_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("endure buildings"),
             source: wgpu::ShaderSource::Wgsl(building_src.into()),
         });
         let building_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("endure buildings"),
-            bind_group_layouts: &[Some(&building_camera_layout), Some(&building_tile_layout)],
+            bind_group_layouts: &[
+                Some(&building_camera_layout),
+                Some(&building_tile_layout),
+                Some(&building_relief_layout),
+            ],
             immediate_size: 0,
         });
         let building_attrs = [
@@ -849,6 +1108,7 @@ impl EndureWorldSubsystem {
             multiview_mask: None,
             cache: None,
         });
+        let building_shadow_attrs = [building_attrs[0], building_attrs[4]];
         let building_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("endure buildings shadow"),
             layout: Some(&building_pl_layout),
@@ -859,7 +1119,7 @@ impl EndureWorldSubsystem {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &building_attrs[..1],
+                    attributes: &building_shadow_attrs,
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -1061,12 +1321,18 @@ impl EndureWorldSubsystem {
                 Some(&kit_camera_layout),
                 Some(&kit_tile_uniform_layout),
                 Some(&kit_texture_layout),
+                Some(&surface_relief_layout),
             ],
             immediate_size: 0,
         });
         let kit_tile_shadow_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("endure kit tiles shadow"),
-            bind_group_layouts: &[Some(&kit_camera_layout), Some(&kit_tile_uniform_layout)],
+            bind_group_layouts: &[
+                Some(&kit_camera_layout),
+                Some(&kit_tile_uniform_layout),
+                Some(&empty_bind_group_layout),
+                Some(&surface_relief_layout),
+            ],
             immediate_size: 0,
         });
         let kit_tile_vertex_attrs = [
@@ -1213,7 +1479,11 @@ impl EndureWorldSubsystem {
         });
         let water_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("endure water"),
-            bind_group_layouts: &[Some(&water_camera_layout), Some(&water_tile_layout)],
+            bind_group_layouts: &[
+                Some(&water_camera_layout),
+                Some(&water_tile_layout),
+                Some(&surface_relief_layout),
+            ],
             immediate_size: 0,
         });
         let water_attrs = [
@@ -1531,6 +1801,19 @@ impl EndureWorldSubsystem {
             sampler,
             palette_sampler,
             facade_sampler,
+            _relief_zero_tex: relief_zero_tex,
+            _relief_zero_view: relief_zero_view,
+            _relief_clamp_sampler: relief_clamp_sampler,
+            empty_bind_group,
+            building_relief_layout,
+            _empty_building_lifts_store: empty_building_lifts_store,
+            _empty_building_relief_uniform: empty_building_relief_uniform,
+            empty_building_relief_group,
+            surface_relief_layout,
+            _empty_surface_relief_uniform: empty_surface_relief_uniform,
+            empty_surface_relief_group,
+            content_version: 0,
+            last_shadow_signature: 0,
             building_camera_layout,
             building_tile_layout,
             building_camera_world_buffer,
@@ -1698,7 +1981,35 @@ impl EndureWorldSubsystem {
         contact_indices: &[u32],
         byte_budget_bytes: usize,
     ) {
+        self.upsert_procedural_building_tile_with_anchors(
+            key,
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            &[],
+            byte_budget_bytes,
+        );
+    }
+
+    /// Uploads or replaces a procedural building tile with per-building footprint anchors
+    /// (`6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`)
+    /// for GPU displacement-terrain grounding (`EndureReliefLifts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_anchors(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        byte_budget_bytes: usize,
+    ) {
         self.building_lru_clock += 1;
+        self.content_version = self.content_version.wrapping_add(1);
         if vertices.len() < ENDURE_BUILDING_VERTEX_FLOATS || (opaque_indices.is_empty() && contact_indices.is_empty()) {
             self.building_tiles.remove(&key);
             return;
@@ -1734,11 +2045,18 @@ impl EndureWorldSubsystem {
             layout: &self.building_tile_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: tile_uniform_buffer.as_entire_binding() }],
         });
+        let relief_uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure building tile relief uniform"),
+            contents: &[0u8; ENDURE_BUILDING_RELIEF_UNIFORM_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let byte_size = v_bytes.len() as u64
             + (opaque_indices.len() * 4) as u64
             + (contact_indices.len() * 4) as u64
-            + TILE_UNIFORM_BYTES;
+            + TILE_UNIFORM_BYTES
+            + ENDURE_BUILDING_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_BUILDING_VERTEX_FLOATS);
+        let anchor_len = (building_anchors.len() / 6) * 6;
         self.building_tiles.insert(
             key.clone(),
             ProceduralBuildingTile {
@@ -1751,6 +2069,16 @@ impl EndureWorldSubsystem {
                 contact_index_count: contact_indices.len() as u32,
                 tile_uniform_buffer,
                 tile_bind_group,
+                building_anchors: building_anchors[..anchor_len].to_vec(),
+                cached_lifts: Vec::new(),
+                cached_terrain_key: None,
+                cached_subrect: (0.0, 0.0, 1.0),
+                cached_tile_size_m: 0.0,
+                cached_lift_min_m: 0.0,
+                cached_lift_max_m: 0.0,
+                relief_uniform_buffer,
+                _relief_lifts_store: None,
+                relief_bind_group: None,
                 local_aabb,
                 cpu_vertices: vertices.to_vec(),
                 cpu_opaque_indices: opaque_indices.to_vec(),
@@ -1778,7 +2106,11 @@ impl EndureWorldSubsystem {
     }
 
     pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
-        self.building_tiles.remove(key).is_some()
+        let removed = self.building_tiles.remove(key).is_some();
+        if removed {
+            self.content_version = self.content_version.wrapping_add(1);
+        }
+        removed
     }
 
     /// Uploads or replaces a procedural ground water tile (`pos3 + normal3 + color3 + material_id1`).
@@ -1817,7 +2149,15 @@ impl EndureWorldSubsystem {
             layout: &self.water_tile_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: tile_uniform_buffer.as_entire_binding() }],
         });
-        let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + TILE_UNIFORM_BYTES;
+        let relief_uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure water relief uniform"),
+            contents: &[0u8; ENDURE_SURFACE_RELIEF_UNIFORM_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let byte_size = v_bytes.len() as u64
+            + i_bytes.len() as u64
+            + TILE_UNIFORM_BYTES
+            + ENDURE_SURFACE_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_WATER_VERTEX_FLOATS);
         self.water_tiles.insert(
             key,
@@ -1829,6 +2169,10 @@ impl EndureWorldSubsystem {
                 index_count: indices.len() as u32,
                 tile_uniform_buffer,
                 tile_bind_group,
+                relief_uniform_buffer,
+                relief_bind_group: None,
+                cached_terrain_key: None,
+                cached_center_lift_world_z: 0.0,
                 local_aabb,
                 byte_size,
             },
@@ -1932,11 +2276,15 @@ impl EndureWorldSubsystem {
             });
             (KitInstanceStore::Storage(instance_buffer), instance_group, byte_size)
         };
+        self.content_version = self.content_version.wrapping_add(1);
+        let n = instances.len();
         self.instanced_batches.insert(
             batch_key,
             InstancedBatch {
                 asset_id,
                 inputs: instances,
+                cached_ground_m: vec![0.0; n],
+                cached_ground_keys: vec![None; n],
                 instance_store,
                 instance_group,
                 active_count: 0,
@@ -1947,7 +2295,11 @@ impl EndureWorldSubsystem {
     }
 
     pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
-        self.instanced_batches.remove(batch_key).is_some()
+        let removed = self.instanced_batches.remove(batch_key).is_some();
+        if removed {
+            self.content_version = self.content_version.wrapping_add(1);
+        }
+        removed
     }
 
     // ---- Tree-Pattern Pack-Building Kit Tiles ----
@@ -2264,6 +2616,12 @@ impl EndureWorldSubsystem {
                 module.last_used_frame = self.kit_module_clock;
             }
         }
+        let relief_uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("endure kit tile relief uniform"),
+            contents: &[0u8; ENDURE_SURFACE_RELIEF_UNIFORM_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        self.content_version = self.content_version.wrapping_add(1);
         self.kit_tiles.insert(
             tile_key,
             KitTileInstances {
@@ -2274,6 +2632,10 @@ impl EndureWorldSubsystem {
                 ranges: valid_ranges,
                 aabb_min_m,
                 aabb_max_m,
+                relief_uniform_buffer,
+                relief_bind_group: None,
+                cached_terrain_key: None,
+                cached_center_lift_world_z: 0.0,
                 byte_size,
             },
         );
@@ -2449,6 +2811,431 @@ impl EndureWorldSubsystem {
         }
     }
 
+    /// Updates GPU terrain relief lifts across ALL Endure layers (procedural buildings + contact rings,
+    /// pack-building kit tiles, ground water tiles, and relative-to-ground instanced props) from the
+    /// exact `placement.displacement` tiles resolved by `FlatTilesSubsystem` for this frame.
+    pub fn update_relief_lifts(
+        &mut self,
+        context: &FrameContext,
+        flat_tiles: &FlatTilesSubsystem,
+        queue: &wgpu::Queue,
+    ) {
+        let relief = context.relief;
+        let relief_rev = flat_tiles.relief_revision();
+        self.last_shadow_signature = self.shadow_reuse_signature(relief, relief_rev);
+
+        // 1. Procedural buildings + contact-shadow rings
+        for (tile_key, btile) in &mut self.building_tiles {
+            if !relief.is_active {
+                write_building_relief_uniform(
+                    queue,
+                    &btile.relief_uniform_buffer,
+                    FrameRelief::default(),
+                    0,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                );
+                btile.relief_bind_group = None;
+                btile.cached_terrain_key = None;
+                btile.cached_lifts.clear();
+                btile.cached_lift_min_m = 0.0;
+                btile.cached_lift_max_m = 0.0;
+                continue;
+            }
+            let Some((rview, tile_size_m)) =
+                resolve_tile_relief(tile_key, btile.tile_lat, btile.tile_lng, flat_tiles)
+            else {
+                write_building_relief_uniform(
+                    queue,
+                    &btile.relief_uniform_buffer,
+                    FrameRelief::default(),
+                    0,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                );
+                btile.relief_bind_group = None;
+                btile.cached_terrain_key = None;
+                continue;
+            };
+            let terrain_key = (rview.terrain_id, rview.terrain_revision);
+            if btile.cached_terrain_key != Some(terrain_key) || btile.relief_bind_group.is_none() {
+                let building_count = btile.building_anchors.len() / 6;
+                let mut lifts = Vec::with_capacity(building_count);
+                let mut min_m = f32::INFINITY;
+                let mut max_m = f32::NEG_INFINITY;
+                for anchor in btile.building_anchors.chunks_exact(6) {
+                    let pair = compute_building_lift_pair(anchor, tile_size_m, &rview);
+                    min_m = min_m.min(pair[1]);
+                    max_m = max_m.max(pair[0]);
+                    lifts.push(pair);
+                }
+                if !min_m.is_finite() {
+                    min_m = 0.0;
+                    max_m = 0.0;
+                }
+                let mut bytes = Vec::with_capacity(lifts.len().max(1) * 8);
+                if lifts.is_empty() {
+                    bytes.extend_from_slice(&[0u8; 8]);
+                } else {
+                    for &[upper, base] in &lifts {
+                        bytes.extend_from_slice(&upper.to_le_bytes());
+                        bytes.extend_from_slice(&base.to_le_bytes());
+                    }
+                }
+                let (store, bind_group) = if self.is_webgl2 {
+                    let tex = DataTextureBuffer::from_bytes(
+                        &self.device,
+                        queue,
+                        "endure building lifts tex",
+                        &bytes,
+                    );
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("endure building relief webgl2"),
+                        layout: &self.building_relief_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(tex.view()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: btile.relief_uniform_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(rview.texture_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(rview.sampler),
+                            },
+                        ],
+                    });
+                    (EndureBuildingLiftsStore::DataTexture(tex), bg)
+                } else {
+                    let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("endure building lifts"),
+                        contents: &bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("endure building relief"),
+                        layout: &self.building_relief_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: btile.relief_uniform_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(rview.texture_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(rview.sampler),
+                            },
+                        ],
+                    });
+                    (EndureBuildingLiftsStore::Storage(buf), bg)
+                };
+                btile.cached_lifts = lifts;
+                btile.cached_terrain_key = Some(terrain_key);
+                btile.cached_subrect = rview.subrect;
+                btile.cached_tile_size_m = tile_size_m;
+                btile.cached_lift_min_m = min_m;
+                btile.cached_lift_max_m = max_m;
+                btile._relief_lifts_store = Some(store);
+                btile.relief_bind_group = Some(bind_group);
+            }
+            write_building_relief_uniform(
+                queue,
+                &btile.relief_uniform_buffer,
+                relief,
+                btile.cached_lifts.len(),
+                btile.cached_subrect,
+                btile.cached_tile_size_m,
+            );
+        }
+
+        // 2. Pack-building kit tiles (`endure-kit-tiles.wgsl`)
+        for (tile_key, ktile) in &mut self.kit_tiles {
+            if !relief.is_active {
+                write_surface_relief_uniform(
+                    queue,
+                    &ktile.relief_uniform_buffer,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                    FrameRelief::default(),
+                );
+                ktile.relief_bind_group = None;
+                ktile.cached_terrain_key = None;
+                ktile.cached_center_lift_world_z = 0.0;
+                continue;
+            }
+            let Some((rview, tile_size_m)) =
+                resolve_tile_relief(tile_key, ktile.tile_lat, ktile.tile_lng, flat_tiles)
+            else {
+                write_surface_relief_uniform(
+                    queue,
+                    &ktile.relief_uniform_buffer,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                    FrameRelief::default(),
+                );
+                ktile.relief_bind_group = None;
+                ktile.cached_terrain_key = None;
+                ktile.cached_center_lift_world_z = 0.0;
+                continue;
+            };
+            let terrain_key = (rview.terrain_id, rview.terrain_revision);
+            if ktile.cached_terrain_key != Some(terrain_key) || ktile.relief_bind_group.is_none() {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("endure kit tile relief"),
+                    layout: &self.surface_relief_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: ktile.relief_uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(rview.texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(rview.sampler),
+                        },
+                    ],
+                });
+                ktile.relief_bind_group = Some(bg);
+                ktile.cached_terrain_key = Some(terrain_key);
+            }
+            write_surface_relief_uniform(queue, &ktile.relief_uniform_buffer, rview.subrect, tile_size_m, relief);
+            let center_m = f64::from(rview.metres_at_tile_uv(0.5, 0.5));
+            ktile.cached_center_lift_world_z =
+                (center_m - relief.datum_metres) * relief.strength * relief.world_units_per_meter;
+        }
+
+        // 3. Ground water tiles (`endure-water.wgsl`)
+        for (tile_key, wtile) in &mut self.water_tiles {
+            if !relief.is_active {
+                write_surface_relief_uniform(
+                    queue,
+                    &wtile.relief_uniform_buffer,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                    FrameRelief::default(),
+                );
+                wtile.relief_bind_group = None;
+                wtile.cached_terrain_key = None;
+                wtile.cached_center_lift_world_z = 0.0;
+                continue;
+            }
+            let Some((rview, tile_size_m)) =
+                resolve_tile_relief(tile_key, wtile.tile_lat, wtile.tile_lng, flat_tiles)
+            else {
+                write_surface_relief_uniform(
+                    queue,
+                    &wtile.relief_uniform_buffer,
+                    (0.0, 0.0, 1.0),
+                    0.0,
+                    FrameRelief::default(),
+                );
+                wtile.relief_bind_group = None;
+                wtile.cached_terrain_key = None;
+                wtile.cached_center_lift_world_z = 0.0;
+                continue;
+            };
+            let terrain_key = (rview.terrain_id, rview.terrain_revision);
+            if wtile.cached_terrain_key != Some(terrain_key) || wtile.relief_bind_group.is_none() {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("endure water tile relief"),
+                    layout: &self.surface_relief_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wtile.relief_uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(rview.texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(rview.sampler),
+                        },
+                    ],
+                });
+                wtile.relief_bind_group = Some(bg);
+                wtile.cached_terrain_key = Some(terrain_key);
+            }
+            write_surface_relief_uniform(queue, &wtile.relief_uniform_buffer, rview.subrect, tile_size_m, relief);
+            let center_m = f64::from(rview.metres_at_tile_uv(0.5, 0.5));
+            wtile.cached_center_lift_world_z =
+                (center_m - relief.datum_metres) * relief.strength * relief.world_units_per_meter;
+        }
+
+        // 4. Instanced props / trees / T3 landmarks (`relative_to_ground == true`)
+        if relief.is_active {
+            for batch in self.instanced_batches.values_mut() {
+                for (i, inst) in batch.inputs.iter().enumerate() {
+                    if !inst.relative_to_ground {
+                        continue;
+                    }
+                    let Some(disp) = flat_tiles.displacement_for_point(inst.lng, inst.lat) else {
+                        continue;
+                    };
+                    let cache_key = (crate::tiles::loader::key(disp), relief_rev);
+                    if batch.cached_ground_keys[i] == Some(cache_key) {
+                        continue;
+                    }
+                    if let Some((raw_m, _)) = flat_tiles.displacement_elevation_at(inst.lng, inst.lat) {
+                        let gm = if inst.clamp_sea_level { raw_m.max(0.0) } else { raw_m };
+                        batch.cached_ground_m[i] = gm;
+                        batch.cached_ground_keys[i] = Some(cache_key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes a deterministic shadow reuse signature incorporating terrain relief revision,
+    /// datum, strength, active state, and Endure world geometry mutations so shadow maps always
+    /// refresh whenever terrain relief or lifted geometry changes.
+    pub fn shadow_reuse_signature(&self, relief: FrameRelief, relief_revision: u64) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(self.content_version);
+        mix(relief_revision);
+        mix(u64::from(relief.is_active));
+        mix(relief.datum_metres.to_bits());
+        mix(relief.strength.to_bits());
+        mix(relief.world_units_per_meter.to_bits());
+        h
+    }
+
+    /// Last shadow reuse signature recorded by `update_relief_lifts`.
+    pub fn last_shadow_signature(&self) -> u64 {
+        self.last_shadow_signature
+    }
+
+    /// Diagnostic ground-contact proof helper comparing every procedural building's cached GPU
+    /// relief lift and every relative-to-ground instanced prop's lifted world base Z against the
+    /// exact drawn ground Z on the SAME covering `placement.displacement` terrain tile.
+    pub fn debug_ground_contact_error(
+        &self,
+        relief: FrameRelief,
+        flat_tiles: &FlatTilesSubsystem,
+    ) -> EndureGroundContactReport {
+        let mut report = EndureGroundContactReport::default();
+        let flat = self.last_camera.map(|c| c.flat);
+
+        for (tile_key, btile) in &self.building_tiles {
+            let Some((rview, tile_size_m)) =
+                resolve_tile_relief(tile_key, btile.tile_lat, btile.tile_lng, flat_tiles)
+            else {
+                continue;
+            };
+            let inv_size = 1.0 / tile_size_m.max(1e-3);
+            for (i, anchor) in btile.building_anchors.chunks_exact(6).enumerate() {
+                let Some(&[upper_lift_m, base_lift_m]) = btile.cached_lifts.get(i) else {
+                    continue;
+                };
+                let c_u = (anchor[0] * inv_size).clamp(0.0, 1.0);
+                let c_v = (1.0 - anchor[1] * inv_size).clamp(0.0, 1.0);
+                let min_u = (anchor[2] * inv_size).clamp(0.0, 1.0);
+                let max_u = (anchor[4] * inv_size).clamp(0.0, 1.0);
+                let min_v = (1.0 - anchor[5] * inv_size).clamp(0.0, 1.0);
+                let max_v = (1.0 - anchor[3] * inv_size).clamp(0.0, 1.0);
+
+                let centroid_m = rview.metres_at_tile_uv(c_u, c_v);
+                let nw = rview.metres_at_tile_uv(min_u, min_v);
+                let ne = rview.metres_at_tile_uv(max_u, min_v);
+                let sw = rview.metres_at_tile_uv(min_u, max_v);
+                let se = rview.metres_at_tile_uv(max_u, max_v);
+                let min_corner_m = nw.min(ne).min(sw).min(se);
+                let max_corner_m = nw.max(ne).max(sw).max(se);
+                let expected_ground_m = if (max_corner_m - min_corner_m) > 0.5 {
+                    max_corner_m
+                } else {
+                    centroid_m
+                };
+                let error_m = (upper_lift_m - expected_ground_m).abs();
+                let floating_gap_m = (base_lift_m - min_corner_m).max(0.0);
+
+                report.building_count += 1;
+                report.max_building_error_m = report.max_building_error_m.max(error_m);
+                report.max_building_floating_gap_m = report.max_building_floating_gap_m.max(floating_gap_m);
+                report.max_error_m = report.max_error_m.max(error_m).max(floating_gap_m);
+                report.samples.push(EndureGroundContactSample {
+                    kind: "building",
+                    key: tile_key.clone(),
+                    index: i,
+                    displacement_tile: Some(rview.terrain_id),
+                    object_base_m: upper_lift_m,
+                    drawn_ground_m: expected_ground_m,
+                    error_m,
+                    floating_gap_m,
+                });
+            }
+        }
+
+        for (batch_key, batch) in &self.instanced_batches {
+            for (i, inst) in batch.inputs.iter().enumerate() {
+                if !inst.relative_to_ground {
+                    continue;
+                }
+                let Some((raw_ground_m, disp_id)) =
+                    flat_tiles.displacement_elevation_at(inst.lng, inst.lat)
+                else {
+                    continue;
+                };
+                let drawn_ground_m = if inst.clamp_sea_level {
+                    raw_ground_m.max(0.0)
+                } else {
+                    raw_ground_m
+                };
+                let cached_gm = batch.cached_ground_m.get(i).copied().unwrap_or(0.0);
+                // Also verify through the actual world matrix Z transform when last_camera is present.
+                let object_base_m = if let Some(flat_state) = flat
+                    && relief.is_active
+                    && relief.strength > 0.0
+                    && relief.world_units_per_meter > 0.0
+                {
+                    let (model, _, local_u) =
+                        instance_world_matrix_with_ground(inst, Some(cached_gm), &flat_state, relief);
+                    let base_world_z = model[14] - f64::from(inst.elev_m) * local_u;
+                    (base_world_z / (relief.strength * relief.world_units_per_meter) + relief.datum_metres) as f32
+                } else {
+                    cached_gm
+                };
+                let error_m = (object_base_m - drawn_ground_m).abs();
+                report.prop_count += 1;
+                report.max_prop_error_m = report.max_prop_error_m.max(error_m);
+                report.max_error_m = report.max_error_m.max(error_m);
+                report.samples.push(EndureGroundContactSample {
+                    kind: "prop",
+                    key: batch_key.clone(),
+                    index: i,
+                    displacement_tile: Some(disp_id),
+                    object_base_m,
+                    drawn_ground_m,
+                    error_m,
+                    floating_gap_m: 0.0,
+                });
+            }
+        }
+
+        report
+    }
+
     /// Separate-category resident GPU buffer & texture stats owned by `EndureWorldSubsystem`.
     pub fn gpu_stats(&self) -> EndureGpuStats {
         let buildings: u64 = self.building_tiles.values().map(|t| t.byte_size).sum();
@@ -2538,8 +3325,9 @@ impl EndureWorldSubsystem {
             let Some((lmin, lmax)) = mesh.local_aabb else { continue };
             let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
             let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
-            for inst in &batch.inputs {
-                let (model, _, _) = instance_world_matrix(inst, &cam.flat, cam.relief);
+            for (inst_idx, inst) in batch.inputs.iter().enumerate() {
+                let ground_m = batch.cached_ground_m.get(inst_idx).copied();
+                let (model, _, _) = instance_world_matrix_with_ground(inst, ground_m, &cam.flat, cam.relief);
                 let Some(inv_model) = matrix::inverted(&model) else { continue };
                 let local_orig = transform_point(&inv_model, ray_origin);
                 let local_dir = transform_dir(&inv_model, ray_dir);
@@ -2550,6 +3338,11 @@ impl EndureWorldSubsystem {
                         ray_origin[2] + ray_dir[2] * t,
                     ];
                     let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                    let reported_elev = if inst.relative_to_ground && cam.relief.is_active {
+                        ground_m.unwrap_or(0.0) + inst.elev_m
+                    } else {
+                        inst.elev_m
+                    };
                     consider(
                         t,
                         EndurePickResult {
@@ -2559,7 +3352,7 @@ impl EndureWorldSubsystem {
                             tile_key: batch_key.clone(),
                             lng,
                             lat,
-                            elev_m: inst.elev_m,
+                            elev_m: reported_elev,
                             distance_m: (t * meters_per_unit) as f32,
                         },
                     );
@@ -2567,28 +3360,48 @@ impl EndureWorldSubsystem {
             }
         }
 
-        // 2. Procedural building tiles (AABB reject + exact triangle raycast).
+        // 2. Procedural building tiles (AABB reject + exact triangle raycast with cached relief lifts).
         for (tile_key, tile) in &self.building_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
-            let (model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+            let (model, _, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
             let Some(inv_model) = matrix::inverted(&model) else { continue };
             let local_orig = transform_point(&inv_model, ray_origin);
             let local_dir = transform_dir(&inv_model, ray_dir);
-            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
-            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
+            let lift_to_local_z = if cam.relief.is_active && !tile.cached_lifts.is_empty() && tile_u > 1e-12 {
+                cam.relief.strength * cam.relief.world_units_per_meter / tile_u
+            } else {
+                0.0
+            };
+            let min_dz = if lift_to_local_z > 0.0 {
+                (f64::from(tile.cached_lift_min_m) - cam.relief.datum_metres) * lift_to_local_z
+            } else {
+                0.0
+            };
+            let max_dz = if lift_to_local_z > 0.0 {
+                (f64::from(tile.cached_lift_max_m) - cam.relief.datum_metres) * lift_to_local_z
+            } else {
+                0.0
+            };
+            let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2]) + min_dz];
+            let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2]) + max_dz];
             if ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max).is_none() {
                 continue;
             }
-            if let Some((t, seed)) =
-                raycast_building_tile_local(local_orig, local_dir, &tile.cpu_vertices, &tile.cpu_opaque_indices)
-            {
+            if let Some((t, seed, hit_elev_m)) = raycast_building_tile_local_with_lifts(
+                local_orig,
+                local_dir,
+                &tile.cpu_vertices,
+                &tile.cpu_opaque_indices,
+                &tile.cached_lifts,
+                cam.relief.datum_metres,
+                lift_to_local_z,
+            ) {
                 let hit_world = [
                     ray_origin[0] + ray_dir[0] * t,
                     ray_origin[1] + ray_dir[1] * t,
                     ray_origin[2] + ray_dir[2] * t,
                 ];
                 let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
-                let hit_local_z = local_orig[2] + local_dir[2] * t;
                 consider(
                     t,
                     EndurePickResult {
@@ -2598,7 +3411,7 @@ impl EndureWorldSubsystem {
                         tile_key: tile_key.clone(),
                         lng,
                         lat,
-                        elev_m: hit_local_z as f32,
+                        elev_m: hit_elev_m,
                         distance_m: (t * meters_per_unit) as f32,
                     },
                 );
@@ -2608,7 +3421,8 @@ impl EndureWorldSubsystem {
         // 3. Ground water tiles (local AABB test).
         for (tile_key, tile) in &self.water_tiles {
             let Some((lmin, lmax)) = tile.local_aabb else { continue };
-            let (model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+            let (mut model, _, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &cam.flat, cam.relief);
+            model[14] += tile.cached_center_lift_world_z;
             let Some(inv_model) = matrix::inverted(&model) else { continue };
             let local_orig = transform_point(&inv_model, ray_origin);
             let local_dir = transform_dir(&inv_model, ray_dir);
@@ -2834,8 +3648,9 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
             self.instance_scratch.clear();
             let mut active = 0u32;
-            for inst in &batch.inputs {
-                let (model, pos, _) = instance_world_matrix(inst, &flat, context.relief);
+            for (inst_idx, inst) in batch.inputs.iter().enumerate() {
+                let ground_m = batch.cached_ground_m.get(inst_idx).copied();
+                let (model, pos, _) = instance_world_matrix_with_ground(inst, ground_m, &flat, context.relief);
                 let dx = pos[0] - eye[0];
                 let dy = pos[1] - eye[1];
                 let dz = pos[2] - eye[2];
@@ -2897,12 +3712,12 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 let min_w = [
                     origin[0] + f64::from(tile.aabb_min_m[0]) * tile_u,
                     origin[1] + f64::from(tile.aabb_min_m[1]) * tile_u,
-                    origin[2] + f64::from(tile.aabb_min_m[2]) * z_scale,
+                    origin[2] + f64::from(tile.aabb_min_m[2]) * z_scale + tile.cached_center_lift_world_z,
                 ];
                 let max_w = [
                     origin[0] + f64::from(tile.aabb_max_m[0]) * tile_u,
                     origin[1] + f64::from(tile.aabb_max_m[1]) * tile_u,
-                    origin[2] + f64::from(tile.aabb_max_m[2]) * z_scale,
+                    origin[2] + f64::from(tile.aabb_max_m[2]) * z_scale + tile.cached_center_lift_world_z,
                 ];
                 let dx = (eye[0] - eye[0].clamp(min_w[0], max_w[0])) * f64::from(meters_per_unit);
                 let dy = (eye[1] - eye[1].clamp(min_w[1], max_w[1])) * f64::from(meters_per_unit);
@@ -3092,6 +3907,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                             continue;
                         }
                         pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_bind_group(
+                            2,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
+                            &[],
+                        );
                         pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
@@ -3124,12 +3944,18 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
                         &[],
                     );
+                    pass.set_bind_group(2, &self.empty_bind_group, &[]);
                     for draw in &self.kit_tile_draws {
                         let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
                         pass.set_bind_group(
                             1,
                             &self.kit_tile_uniforms_group,
                             &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                        );
+                        pass.set_bind_group(
+                            3,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                            &[],
                         );
                         for &(range_idx, drawn_count) in &draw.thinned_ranges {
                             let Some(range) = tile.ranges.get(range_idx) else { continue };
@@ -3165,6 +3991,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         continue;
                     }
                     pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                    pass.set_bind_group(
+                        2,
+                        tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
+                        &[],
+                    );
                     pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
@@ -3180,6 +4011,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                             continue;
                         }
                         pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_bind_group(
+                            2,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
+                            &[],
+                        );
                         pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
@@ -3234,6 +4070,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                     &self.kit_tile_uniforms_group,
                                     &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
                                 );
+                                pass.set_bind_group(
+                                    3,
+                                    tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                                    &[],
+                                );
                                 tile_bound = true;
                             }
                             let pal_group = self
@@ -3277,6 +4118,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                         &self.kit_tile_uniforms_group,
                                         &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
                                     );
+                                    pass.set_bind_group(
+                                        3,
+                                        tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                                        &[],
+                                    );
                                     tile_bound = true;
                                 }
                                 let pal_group = self
@@ -3311,6 +4157,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     pass.set_bind_group(0, &self.water_camera_group, &[]);
                     for tile in self.water_tiles.values() {
                         pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_bind_group(
+                            2,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                            &[],
+                        );
                         pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
                         pass.set_index_buffer(tile.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..tile.index_count, 0, 0..1);

@@ -6,6 +6,10 @@
 
 /// Byte size of `EndureEnvironmentUniform` in `endure-common.wgsl` (10 × vec4f).
 pub const ENDURE_ENVIRONMENT_UNIFORM_BYTES: u64 = 160;
+/// Byte size of `EndureReliefLiftUniform` in `endure-buildings.wgsl` (2 × vec4f).
+pub const ENDURE_BUILDING_RELIEF_UNIFORM_BYTES: u64 = 32;
+/// Byte size of `EndureKitReliefUniform` / `EndureWaterReliefUniform` (2 × vec4f).
+pub const ENDURE_SURFACE_RELIEF_UNIFORM_BYTES: u64 = 32;
 /// Byte size of `EndureInstance` in `endure-kits.wgsl` (`mat4x4f` + `vec4f`).
 pub const ENDURE_INSTANCE_BYTES: u64 = 80;
 /// Float count per procedural building vertex (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`).
@@ -205,6 +209,11 @@ pub struct EndureInstanceInput {
     pub tint_rgb: [f32; 3],
     pub flags: u32,
     pub pick_id: u64,
+    /// When `true`, `elev_m` is interpreted as a ground-relative offset in metres above
+    /// the active displacement terrain sampled in `update_relief_lifts`.
+    pub relative_to_ground: bool,
+    /// When `true` (with `relative_to_ground == true`), clamps sampled terrain height to `>= 0.0 m`.
+    pub clamp_sea_level: bool,
 }
 
 impl Default for EndureInstanceInput {
@@ -220,8 +229,37 @@ impl Default for EndureInstanceInput {
             tint_rgb: [1.0, 1.0, 1.0],
             flags: 0,
             pick_id: 0,
+            relative_to_ground: false,
+            clamp_sea_level: false,
         }
     }
+}
+
+/// Per-object ground contact sample comparing an Endure object's rendered base elevation
+/// against the exact drawn ground elevation on the same covering displacement terrain tile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndureGroundContactSample {
+    pub kind: &'static str,
+    pub key: String,
+    pub index: usize,
+    pub displacement_tile: Option<(i32, i32, i32)>,
+    pub object_base_m: f32,
+    pub drawn_ground_m: f32,
+    pub error_m: f32,
+    /// Non-zero only if a building's base skirt sits above any footprint corner (floating gap).
+    pub floating_gap_m: f32,
+}
+
+/// Summary report returned by `MapEngine::endure_debug_ground_contact_error`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EndureGroundContactReport {
+    pub building_count: usize,
+    pub prop_count: usize,
+    pub max_building_error_m: f32,
+    pub max_building_floating_gap_m: f32,
+    pub max_prop_error_m: f32,
+    pub max_error_m: f32,
+    pub samples: Vec<EndureGroundContactSample>,
 }
 
 /// Active volumetric precipitation particle species.

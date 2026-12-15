@@ -345,6 +345,7 @@ fn full_frame_renders_cleanly_on_webgl2_downlevel_path() {
             tint_rgb: [0.2, 0.8, 0.3],
             flags: 0,
             pick_id: 42,
+            ..Default::default()
         }],
     );
 

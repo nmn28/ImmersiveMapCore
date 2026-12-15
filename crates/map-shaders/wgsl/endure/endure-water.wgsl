@@ -26,9 +26,19 @@ struct EndureWaterTile {
     originMetres: vec4f,
 }
 
+struct EndureWaterReliefUniform {
+    // xy = displacement subrect origin, z = displacement subrect scale, w = tileSizeM.
+    subrect: vec4f,
+    // x = worldUnitsPerMetre, y = datumMetres, z = strength, w = pad.
+    frame: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> camera: EndureWaterCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
 @group(1) @binding(0) var<uniform> tile: EndureWaterTile;
+@group(2) @binding(0) var<uniform> waterRelief: EndureWaterReliefUniform;
+@group(2) @binding(1) var waterReliefHeights: texture_2d<f32>;
+@group(2) @binding(2) var waterReliefSampler: sampler;
 
 struct WaterVertexIn {
     @location(0) pos: vec3f,
@@ -113,7 +123,19 @@ fn ggxGlint(n: vec3f, v: vec3f, l: vec3f, roughness: f32) -> f32 {
 
 @vertex
 fn vs_main(in: WaterVertexIn) -> WaterVertexOut {
-    let worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    var worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    let matId = u32(max(in.material_id, 0.0) + 0.5);
+    if (waterRelief.frame.z > 0.0 && waterRelief.subrect.w > 0.0) {
+        let tileSizeM = waterRelief.subrect.w;
+        let tileUv = saturate(vec2f(in.pos.x / tileSizeM, 1.0 - in.pos.y / tileSizeM));
+        let dispUv = waterRelief.subrect.xy + tileUv * waterRelief.subrect.z;
+        let rawM = textureSampleLevel(waterReliefHeights, waterReliefSampler, dispUv, 0.0).r;
+        let isOcean = (matId == 40u || matId == 41u);
+        let groundM = select(rawM, max(rawM, 0.0), isOcean);
+        let clearanceM = select(0.30, 0.58, isOcean);
+        let liftWorldZ = (groundM - waterRelief.frame.y) * waterRelief.frame.z * waterRelief.frame.x;
+        worldPos4.z += liftWorldZ + clearanceM * tile.originMetres.z;
+    }
     let nMat = mat3x3f(tile.model[0].xyz, tile.model[1].xyz, tile.model[2].xyz);
 
     var out: WaterVertexOut;
@@ -122,7 +144,7 @@ fn vs_main(in: WaterVertexIn) -> WaterVertexOut {
     out.worldNormal = normalize(nMat * in.normal);
     out.baseColor = in.color;
     out.metrePos = tile.originMetres.xy + in.pos.xy;
-    out.materialId = u32(max(in.material_id, 0.0) + 0.5);
+    out.materialId = matId;
     return out;
 }
 

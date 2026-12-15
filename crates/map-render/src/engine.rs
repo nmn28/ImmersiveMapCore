@@ -46,9 +46,10 @@ use map_visibility::rule_sets::RingRuleSets;
 
 use crate::endure::{
     Endure2DSubsystem, EndureCircle2D, EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats,
-    EndureInstanceInput, EndureMvtRouteHit, EndureOverlayVolume, EndurePickKind, EndurePickResult,
-    EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndureVector2DHit, EndureWeatherConfig,
-    EndureWorldSubsystem, KitTileRange, projection2d::SurfaceProjection, string_id_to_u64,
+    EndureGroundContactReport, EndureInstanceInput, EndureMvtRouteHit, EndureOverlayVolume,
+    EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D,
+    EndureVector2DHit, EndureWeatherConfig, EndureWorldSubsystem, KitTileRange,
+    projection2d::SurfaceProjection, string_id_to_u64,
 };
 use map_frame::cluster::{ClusterInputPoint, ClusterOutput, cluster_points};
 use map_style_file::{EndureStylePreset, endure_style_bytes};
@@ -1038,6 +1039,50 @@ impl MapEngine {
             contact_indices,
             byte_budget_bytes,
         );
+    }
+
+    /// Uploads or replaces a procedural building tile with per-building footprint anchors
+    /// (`6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`)
+    /// for GPU displacement-terrain grounding (`EndureReliefLifts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_anchors(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        byte_budget_bytes: usize,
+    ) {
+        self.endure.upsert_procedural_building_tile_with_anchors(
+            key,
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            building_anchors,
+            byte_budget_bytes,
+        );
+    }
+
+    /// Diagnostic proof helper reporting exact ground-contact error `|objectBaseZ - drawnGroundZ|`
+    /// (in metres) for every loaded Endure procedural building and relative-to-ground instanced prop
+    /// against the SAME covering `placement.displacement` terrain tile that draws the ground.
+    pub fn endure_debug_ground_contact_error(&self) -> EndureGroundContactReport {
+        let state = self.camera.camera_state();
+        let pres = map_camera::Presentation::resolve(&state, &self.settings.presentation, None);
+        let relief = self
+            .flat_tiles
+            .settle_relief_for_presentation(&pres, self.camera.planning_zoom());
+        self.endure.debug_ground_contact_error(relief, &self.flat_tiles)
+    }
+
+    /// Returns the Endure shadow reuse signature incorporating terrain relief revision, datum, and strength.
+    pub fn endure_shadow_reuse_signature(&self) -> u64 {
+        self.endure.last_shadow_signature()
     }
 
     /// Removes a procedural building tile by key.
@@ -2216,14 +2261,6 @@ impl MapEngine {
             tint: [0.76, 0.80, 0.90],
         });
         self.shadows.upload_frame(&self.gpu.queue, &shadow, &view.camera.projection_view);
-        if view.presentation.surface_mode == map_camera::SurfaceMode::Flat {
-            let flat_tiles = &self.flat_tiles;
-            self.endure.rebuild_overlays_with_elevation(
-                &view.presentation.flat,
-                relief,
-                &|lng, lat| flat_tiles.elevation(lng, lat),
-            );
-        }
         // The style's colours follow the planning zoom, and nothing of the surface.
         let palette = self.palette.resolve_frame(planning_zoom);
         let base_colors = FrameBaseColors::resolve(&self.base_colors, planning_zoom);
@@ -2253,6 +2290,24 @@ impl MapEngine {
             shadow,
             scene_depth,
         };
+        // Plan ground placements first so Endure layers & ModelTile landmarks sample
+        // the EXACT same `placement.displacement` terrain tile that draws the ground.
+        self.flat_tiles.plan_frame_placements(&context);
+        if view.presentation.surface_mode == map_camera::SurfaceMode::Flat {
+            let flat_tiles = &self.flat_tiles;
+            self.endure.rebuild_overlays_with_elevation(
+                &view.presentation.flat,
+                relief,
+                &|lng, lat| {
+                    flat_tiles
+                        .displacement_elevation_at(lng, lat)
+                        .map(|(m, _)| m)
+                        .or_else(|| flat_tiles.elevation(lng, lat))
+                },
+            );
+        }
+        self.endure.update_relief_lifts(&context, &self.flat_tiles, &self.gpu.queue);
+        self.model_tiles.update_relief_lifts(&context, &self.flat_tiles, &self.gpu.queue);
         let setup = FrameSetup {
             availability: availability(view.presentation.surface_mode),
             clear_color: frame_clear_color(globe_handover, &self.scene.space, planning_zoom, self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))),

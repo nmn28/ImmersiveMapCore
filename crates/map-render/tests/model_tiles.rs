@@ -278,6 +278,7 @@ fn hidden_building_index_buffers_omit_replaced_buildings_and_preserve_quarter_al
             TileBuildingRange { feature_id: b2, index_start: 3, index_count: 6 },
             TileBuildingRange { feature_id: b1, index_start: 9, index_count: 3 },
         ],
+        building_anchors: Vec::new(),
         index_bytes: index_bytes.clone(),
     };
 

@@ -17,8 +17,8 @@ use crate::webgl2_data::DynamicDrawBuffer;
 
 use super::{ModelTileId, is_landmark_model_id};
 
-/// Size of `ModelTileDraw` in `model-tile.wgsl`: `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16) = 80 bytes.
-pub const MODEL_TILE_DRAW_BYTES: u64 = 80;
+/// Size of `ModelTileDraw` in `model-tile.wgsl`: `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16) + `groundZ`, `padding0..2` (16) = 96 bytes.
+pub const MODEL_TILE_DRAW_BYTES: u64 = 96;
 
 /// Partitions a model tile's models (sorted by `first_index`) into coalesced contiguous
 /// index ranges for regular models vs Endure landmarks (`is_landmark_model_id`).

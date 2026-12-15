@@ -114,6 +114,8 @@ export type {
   EndureDrapedRoutePoint,
   EndureEnvironmentConfig,
   EndureGpuStats,
+  EndureGroundContactReport,
+  EndureGroundContactSample,
   EndureGroundWaterTileInput,
   EndureInstanceCategory,
   EndureInstanceInput,

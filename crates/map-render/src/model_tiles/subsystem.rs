@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use map_camera::SurfaceMode;
+use map_frame::planner::T;
 use map_geo::matrix;
 use model_tile::ModelTileContents;
 
@@ -17,6 +18,7 @@ use crate::frame::{FrameContext, FrameFormats, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::buildings::ExtrusionRise;
 use crate::tiles::pipelines::stencil;
+use crate::tiles::subsystem::FlatTilesSubsystem;
 use crate::webgl2_data::DynamicDrawBuffer;
 
 use super::gpu::{GpuModelTile, MODEL_TILE_DRAW_BYTES, ModelTilePipelines};
@@ -108,6 +110,7 @@ pub struct ModelTileSubsystem {
     shown_tiles: HashSet<WantedTile>,
     pending_tiles: HashSet<ModelTileId>,
     replaced_buildings: SharedReplacedBuildings,
+    updated_frame: u64,
 }
 
 impl ModelTileSubsystem {
@@ -149,6 +152,7 @@ impl ModelTileSubsystem {
             shown_tiles: HashSet::new(),
             pending_tiles: HashSet::new(),
             replaced_buildings: Arc::new(Mutex::new(ReplacedBuildings::default())),
+            updated_frame: 0,
         }
     }
 
@@ -289,18 +293,51 @@ impl ModelTileSubsystem {
         let horizon = self.horizon_store.as_mut().is_some_and(ModelTileStore::network_returned);
         near || horizon
     }
-}
 
-impl RenderSubsystem for ModelTileSubsystem {
-    fn name(&self) -> &'static str {
-        "model tiles"
+    /// Updates model tiles for the current frame with exact displacement-terrain lifts sampled
+    /// from `flat_tiles` (called immediately after `flat_tiles.plan_frame_placements` before
+    /// `FrameEngine::frame_with_shadows`).
+    pub fn update_relief_lifts(
+        &mut self,
+        context: &FrameContext,
+        flat_tiles: &FlatTilesSubsystem,
+        queue: &wgpu::Queue,
+    ) {
+        self.update_internal(context, Some(flat_tiles), queue);
+        self.updated_frame = context.frame_number;
     }
 
-    fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::SceneModels]
+    fn sample_tile_lift_world_z(
+        context: &FrameContext,
+        flat_tiles: Option<&FlatTilesSubsystem>,
+        tile: T,
+        anchor_u: f32,
+        anchor_v: f32,
+    ) -> f64 {
+        if !context.relief.is_active {
+            return 0.0;
+        }
+        let Some(ft) = flat_tiles else {
+            return 0.0;
+        };
+        let Some(disp) = ft.displacement_for_tile(tile) else {
+            return 0.0;
+        };
+        let Some(rview) = ft.relief_tile_view(tile, disp) else {
+            return 0.0;
+        };
+        let lift_m = f64::from(rview.metres_at_tile_uv(anchor_u, anchor_v));
+        (lift_m - context.relief.datum_metres)
+            * context.relief.strength
+            * context.relief.world_units_per_meter
     }
 
-    fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
+    fn update_internal(
+        &mut self,
+        context: &FrameContext,
+        flat_tiles: Option<&FlatTilesSubsystem>,
+        queue: &wgpu::Queue,
+    ) {
         self.draw_items.clear();
         self.draw_records.clear();
         self.pending_tiles.clear();
@@ -377,7 +414,9 @@ impl RenderSubsystem for ModelTileSubsystem {
                     cand.tile.z as i32,
                     i32::from(cand.world_wrap),
                 );
-                let center = [ox + size * 0.5, oy + size * 0.5, max_h * 0.5];
+                let tile = T { z: cand.tile.z as i32, x: cand.tile.x as i32, y: cand.tile.y as i32 };
+                let lift_world_z = Self::sample_tile_lift_world_z(context, flat_tiles, tile, 0.5, 0.5);
+                let center = [ox + size * 0.5, oy + size * 0.5, max_h * 0.5 + lift_world_z];
                 let radius = (2.0 * size * size + max_h * max_h).sqrt() * 0.5;
                 frustum.is_sphere_visible(center, radius)
             })
@@ -580,10 +619,19 @@ impl RenderSubsystem for ModelTileSubsystem {
             if !(radius > 0.0) {
                 continue;
             }
+            let extent = f64::from(ModelTileContents::TILE_EXTENT).max(1.0);
+            let anchor_u = (((min[0] + max[0]) * 0.5) / extent).clamp(0.0, 1.0) as f32;
+            let anchor_v = (1.0 - (((min[1] + max[1]) * 0.5) / extent)).clamp(0.0, 1.0) as f32;
+            let model_t = T {
+                z: mesh.tile.z as i32,
+                x: mesh.tile.x as i32,
+                y: mesh.tile.y as i32,
+            };
+            let lift_world_z = Self::sample_tile_lift_world_z(context, flat_tiles, model_t, anchor_u, anchor_v);
             let center = [
                 ox + (min[0] + max[0]) * 0.5 * scale,
                 oy + (min[1] + max[1]) * 0.5 * scale,
-                (min[2] + max[2]) * 0.5 * scale - depth,
+                (min[2] + max[2]) * 0.5 * scale - depth + lift_world_z,
             ];
 
             // Record replaced buildings only for model tiles actually drawn this frame.
@@ -612,10 +660,11 @@ impl RenderSubsystem for ModelTileSubsystem {
                 scale, 0.0, 0.0, 0.0,
                 0.0, scale, 0.0, 0.0,
                 0.0, 0.0, scale, 0.0,
-                ox, oy, -depth, 1.0,
+                ox, oy, -depth + lift_world_z, 1.0,
             ];
             let model_matrix = matrix::multiply(&placement, &mesh.position_matrix);
             let is_rising = height_scale < 1.0;
+            let ground_z = lift_world_z as f32;
 
             let push_draw = |draw_records: &mut Vec<u8>,
                              draw_items: &mut Vec<ModelTileDrawItem>,
@@ -629,6 +678,10 @@ impl RenderSubsystem for ModelTileSubsystem {
                 draw_records.extend_from_slice(&night_factor.to_le_bytes());
                 draw_records.extend_from_slice(&uplight.to_le_bytes());
                 draw_records.extend_from_slice(&(if is_landmark { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+                draw_records.extend_from_slice(&ground_z.to_le_bytes());
+                draw_records.extend_from_slice(&0.0f32.to_le_bytes());
+                draw_records.extend_from_slice(&0.0f32.to_le_bytes());
+                draw_records.extend_from_slice(&0.0f32.to_le_bytes());
 
                 draw_items.push(ModelTileDrawItem {
                     mesh: mesh.clone(),
@@ -655,6 +708,23 @@ impl RenderSubsystem for ModelTileSubsystem {
         if self.draws_store.write(&self.device, queue, &self.draw_records) {
             self.draws_group = self.draws_store.bind_group(&self.device, &self.pipelines.draws_layout);
         }
+    }
+}
+
+impl RenderSubsystem for ModelTileSubsystem {
+    fn name(&self) -> &'static str {
+        "model tiles"
+    }
+
+    fn layers(&self) -> &'static [RenderLayer] {
+        &[RenderLayer::SceneModels]
+    }
+
+    fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
+        if self.updated_frame == context.frame_number && self.updated_frame != 0 {
+            return;
+        }
+        self.update_internal(context, None, queue);
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {

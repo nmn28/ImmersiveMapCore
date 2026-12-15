@@ -301,8 +301,10 @@ pub struct BuildingPipelines {
     /// Empty bind group for shadow-caster passes (avoids binding `shadowMap` for read while writing it).
     pub empty_group: wgpu::BindGroup,
     pub building: wgpu::RenderPipeline,
+    pub building_relief: wgpu::RenderPipeline,
     /// Depth-only shadow caster pipeline (`tileExtrudedShadowVertex`).
     pub building_shadow: wgpu::RenderPipeline,
+    pub building_shadow_relief: wgpu::RenderPipeline,
 }
 
 pub const BUILDING_LIFT_UNIFORM_BYTES: u64 = 16;
@@ -376,34 +378,42 @@ impl BuildingPipelines {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tile extruded"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         // The scene depth, written, and the surface mask bit raised where a building lands.
         let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Replace };
-        let building = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tile extruded"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("tileExtrudedVertex"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: EXTRUDED_VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &EXTRUDED_VERTEX_ATTRIBUTES })],
-            },
-            // The walls and the lids are wound clockwise (the parser forces the exterior ring so).
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: formats.world_depth_stencil,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState { front: face, back: face, read_mask: super::pipelines::stencil::PRIORITY_MASK, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT },
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("tileExtrudedFragment"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_building = |label: &str, relief: bool| {
+            let constants: &[(&str, f64)] = if relief { &[("kExtrudedRelief", 1.0)] } else { &[] };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("tileExtrudedVertex"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: EXTRUDED_VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &EXTRUDED_VERTEX_ATTRIBUTES })],
+                },
+                // The walls and the lids are wound clockwise (the parser forces the exterior ring so).
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: formats.world_depth_stencil,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState { front: face, back: face, read_mask: super::pipelines::stencil::PRIORITY_MASK, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("tileExtrudedFragment"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: formats.color, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let building = make_building("tile extruded", false);
+        let building_relief = make_building("tile extruded relief", true);
         let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tile extruded shadow empty"),
             entries: &[],
@@ -418,29 +428,37 @@ impl BuildingPipelines {
             bind_group_layouts: &[Some(&empty_layout), Some(draw_layout), Some(&empty_layout), Some(&lifts_layout)],
             immediate_size: 0,
         });
-        let building_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tile extruded shadow"),
-            layout: Some(&shadow_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("tileExtrudedShadowVertex"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: EXTRUDED_VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &EXTRUDED_VERTEX_ATTRIBUTES })],
-            },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        BuildingPipelines { standing_frame_layout, styles_layout, lifts_layout, empty_group, building, building_shadow }
+        let make_shadow = |label: &str, relief: bool| {
+            let constants: &[(&str, f64)] = if relief { &[("kExtrudedRelief", 1.0)] } else { &[] };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("tileExtrudedShadowVertex"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: EXTRUDED_VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &EXTRUDED_VERTEX_ATTRIBUTES })],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let building_shadow = make_shadow("tile extruded shadow", false);
+        let building_shadow_relief = make_shadow("tile extruded shadow relief", true);
+        BuildingPipelines { standing_frame_layout, styles_layout, lifts_layout, empty_group, building, building_relief, building_shadow, building_shadow_relief }
     }
 }
 

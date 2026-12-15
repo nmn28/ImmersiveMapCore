@@ -11,6 +11,7 @@ import {
   type EndureDrapedRoute,
   type EndureEnvironmentConfig,
   type EndureGpuStats,
+  type EndureGroundContactReport,
   type EndureGroundWaterTileInput,
   type EndureInstanceInput,
   type EndureInstancedAssetMesh,
@@ -1147,6 +1148,7 @@ export class ImmersiveMapEndureController {
       tile.opaqueIndices,
       tile.contactIndices,
       tile.byteBudgetBytes ?? 128 * 1024 * 1024,
+      tile.buildingAnchors,
     );
     this.requestFrameFn?.();
   }
@@ -1421,6 +1423,17 @@ export class ImmersiveMapEndureController {
 
   getBuildingAndWaterGpuBytes(): number {
     return this.getGpuStats().buildingAndWaterBytes;
+  }
+
+  debugGroundContactError(): EndureGroundContactReport | null {
+    if (!this.engine) return null;
+    try {
+      return JSON.parse(
+        this.engine.endure_debug_ground_contact_error_json(),
+      ) as EndureGroundContactReport;
+    } catch {
+      return null;
+    }
   }
 
   setWeather(weather: EndureWeatherConfig): void {

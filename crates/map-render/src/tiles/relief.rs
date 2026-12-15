@@ -444,6 +444,29 @@ fn worker_loop(shared: Arc<Shared>, tx: Sender<LandedRelief>) {
     }
 }
 
+/// Read-only view of one resident displacement terrain tile positioned for a specific vector/Endure `tile`.
+pub struct ReliefTileView<'a> {
+    pub texture_view: &'a wgpu::TextureView,
+    pub sampler: &'a wgpu::Sampler,
+    pub terrain_id: TileKey,
+    pub terrain_revision: u64,
+    pub subrect: (f32, f32, f32),
+    halves: &'a [u16],
+    size: usize,
+}
+
+impl<'a> ReliefTileView<'a> {
+    /// Bilinearly samples terrain elevation in metres at tile-local UV `(u, v)` in `[0, 1]^2`
+    /// (`u` east from west edge, `v` south from north edge) on this exact displacement tile,
+    /// matching `ground-relief.wgsl` and `BuildingReliefLifts`.
+    pub fn metres_at_tile_uv(&self, u: f32, v: f32) -> f32 {
+        let (ox, oy, scale) = self.subrect;
+        let tu = ox + u.clamp(0.0, 1.0) * scale;
+        let tv = oy + v.clamp(0.0, 1.0) * scale;
+        ground_relief::sample_halves_bilinear(self.halves, self.size, tu, tv)
+    }
+}
+
 /// One loaded terrain tile: CPU half-float heights + GPU `R16Float` height and `R8Unorm` occlusion texture views.
 pub struct ReliefTile {
     pub size: usize,
@@ -453,6 +476,14 @@ pub struct ReliefTile {
     pub view: wgpu::TextureView,
     pub occlusion_view: wgpu::TextureView,
     pub byte_length: u64,
+}
+
+impl ReliefTile {
+    /// Bilinearly samples terrain elevation in metres at texture UV `(u, v)` in `[0, 1]^2`
+    /// (row 0 = north edge).
+    pub fn sample_uv(&self, u: f32, v: f32) -> f32 {
+        ground_relief::sample_halves_bilinear(&self.halves, self.size, u, v)
+    }
 }
 
 struct ResidentRelief {
@@ -775,6 +806,46 @@ impl ReliefStore {
 
     pub fn tile_view(&self, tile_key: TileKey) -> Option<&wgpu::TextureView> {
         self.resident.get(&tile_key)?.tile.as_ref().map(|t| &t.view)
+    }
+
+    pub fn relief_tile(&self, tile_key: TileKey) -> Option<&ReliefTile> {
+        self.resident.get(&tile_key)?.tile.as_ref()
+    }
+
+    pub fn relief_tile_view<'a>(
+        &'a self,
+        tile: T,
+        displacement: T,
+        sampler: &'a wgpu::Sampler,
+    ) -> Option<ReliefTileView<'a>> {
+        let terrain_id = key(displacement);
+        let rt = self.relief_tile(terrain_id)?;
+        let subrect = relief_uv_subrect(tile, displacement);
+        Some(ReliefTileView {
+            texture_view: &rt.view,
+            sampler,
+            terrain_id,
+            terrain_revision: self.revision,
+            subrect,
+            halves: &rt.halves,
+            size: rt.size,
+        })
+    }
+
+    /// Bilinearly samples elevation in metres at `(longitude_deg, latitude_deg)` on a specific
+    /// resident terrain `displacement` tile.
+    pub fn elevation_on_tile(&self, longitude_deg: f64, latitude_deg: f64, displacement: T) -> Option<f32> {
+        if !longitude_deg.is_finite() || !latitude_deg.is_finite() || displacement.z < 0 {
+            return None;
+        }
+        let rt = self.relief_tile(key(displacement))?;
+        let [nx, ny] = world_mercator(latitude_deg.to_radians(), longitude_deg.to_radians());
+        let nx = wrap_normalized_world_x(nx);
+        let ny = ny.clamp(0.0, 1.0);
+        let count = f64::from(1u32 << displacement.z);
+        let u = (nx * count - f64::from(displacement.x)).clamp(0.0, 1.0) as f32;
+        let v = (ny * count - f64::from(displacement.y)).clamp(0.0, 1.0) as f32;
+        Some(rt.sample_uv(u, v))
     }
 
     pub fn occlusion_view(&self, tile_key: TileKey) -> Option<&wgpu::TextureView> {

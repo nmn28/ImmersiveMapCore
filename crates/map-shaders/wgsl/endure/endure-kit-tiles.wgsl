@@ -33,11 +33,32 @@ struct EndureKitTile {
     originAndScale: vec4f,
 }
 
+struct EndureKitReliefUniform {
+    // xy = displacement subrect origin, z = displacement subrect scale, w = tileSizeM.
+    subrect: vec4f,
+    // x = worldUnitsPerMetre, y = datumMetres, z = strength, w = pad.
+    frame: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> camera: EndureBuildingCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
 @group(1) @binding(0) var<uniform> tile: EndureKitTile;
 @group(2) @binding(0) var paletteTex: texture_2d<f32>;
 @group(2) @binding(1) var paletteSampler: sampler;
+@group(3) @binding(0) var<uniform> kitRelief: EndureKitReliefUniform;
+@group(3) @binding(1) var kitReliefHeights: texture_2d<f32>;
+@group(3) @binding(2) var kitReliefSampler: sampler;
+
+fn kitReliefWorldLiftZ(eastM: f32, northM: f32) -> f32 {
+    if (kitRelief.frame.z <= 0.0 || kitRelief.subrect.w <= 0.0) {
+        return 0.0;
+    }
+    let tileSizeM = kitRelief.subrect.w;
+    let tileUv = saturate(vec2f(eastM / tileSizeM, 1.0 - northM / tileSizeM));
+    let dispUv = kitRelief.subrect.xy + tileUv * kitRelief.subrect.z;
+    let liftM = textureSampleLevel(kitReliefHeights, kitReliefSampler, dispUv, 0.0).r;
+    return (liftM - kitRelief.frame.y) * kitRelief.frame.z * kitRelief.frame.x;
+}
 
 struct KitTileVertexIn {
     @location(0) pos: vec3f,
@@ -107,8 +128,11 @@ fn vs_main(in: KitTileVertexIn) -> KitTileVertexOut {
     let nLen = length(rawNormal);
     let localNormal = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-6);
 
-    let worldPos4 = tile.model * vec4f(localPos, 1.0);
-    let instOriginWorld = tile.model * vec4f(in.instRow0.w, in.instRow1.w, in.instRow2.w, 1.0);
+    var worldPos4 = tile.model * vec4f(localPos, 1.0);
+    var instOriginWorld = tile.model * vec4f(in.instRow0.w, in.instRow1.w, in.instRow2.w, 1.0);
+    let liftWorldZ = kitReliefWorldLiftZ(in.instRow0.w, in.instRow1.w);
+    worldPos4.z += liftWorldZ;
+    instOriginWorld.z += liftWorldZ;
     let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
     let instDistMetres = length(instOriginWorld.xyz - camera.cameraPos.xyz) * metersPerUnit;
     var flags = u32(max(in.instMeta.x, 0.0) + 0.5);
@@ -236,8 +260,11 @@ fn vs_shadow(
         dot(instRow1.xyz, pos) + instRow1.w,
         dot(instRow2.xyz, pos) + instRow2.w,
     );
-    let worldPos = tile.model * vec4f(localPos, 1.0);
-    let instOriginWorld = tile.model * vec4f(instRow0.w, instRow1.w, instRow2.w, 1.0);
+    var worldPos = tile.model * vec4f(localPos, 1.0);
+    var instOriginWorld = tile.model * vec4f(instRow0.w, instRow1.w, instRow2.w, 1.0);
+    let liftWorldZ = kitReliefWorldLiftZ(instRow0.w, instRow1.w);
+    worldPos.z += liftWorldZ;
+    instOriginWorld.z += liftWorldZ;
     let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
     if (length(instOriginWorld.xyz - camera.cameraPos.xyz) * metersPerUnit > kKitMaxDrawDistanceMetres) {
         return vec4f(0.0, 0.0, 2.0, 1.0);

@@ -21,6 +21,13 @@ struct EndureBuildingTile {
     originAndScale: vec4f,
 }
 
+struct EndureReliefLiftUniform {
+    // x = worldUnitsPerMetre, y = datumMetres, z = strength, w = liftCount.
+    frame: vec4f,
+    // xy = displacement subrect origin, z = displacement subrect scale, w = tileSizeM.
+    displacementSubrect: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> camera: EndureBuildingCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
 @group(0) @binding(2) var paletteTex: texture_2d<f32>;
@@ -28,6 +35,16 @@ struct EndureBuildingTile {
 @group(0) @binding(4) var paletteSampler: sampler;
 @group(0) @binding(5) var facadeSampler: sampler;
 @group(1) @binding(0) var<uniform> tile: EndureBuildingTile;
+@group(2) @binding(0) var<storage, read> buildingLifts: array<vec2f>;
+@group(2) @binding(1) var<uniform> reliefLift: EndureReliefLiftUniform;
+@group(2) @binding(2) var reliefHeights: texture_2d<f32>;
+@group(2) @binding(3) var reliefSampler: sampler;
+
+fn loadBuildingLiftPair(ordinal: u32) -> vec2f {
+    let count = u32(max(reliefLift.frame.w, 1.0));
+    let maxIdx = min(count - 1u, arrayLength(&buildingLifts) - 1u);
+    return buildingLifts[min(ordinal, maxIdx)];
+}
 
 struct BuildingVertexIn {
     @location(0) pos: vec3f,
@@ -85,14 +102,25 @@ fn facadeSpan(ft: u32) -> vec2f {
 
 @vertex
 fn vs_main(in: BuildingVertexIn) -> BuildingVertexOut {
-    let worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    var worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    var wallUv = in.wall_uv;
+    if (reliefLift.frame.z > 0.0 && reliefLift.frame.w > 0.5) {
+        let ord = u32(max(in.seed_facade.w, 0.0) + 0.5);
+        let lift = loadBuildingLiftPair(ord);
+        let isBase = in.pos.z <= 0.01;
+        let liftM = select(lift.x, lift.y, isBase);
+        if (isBase && wallUv.x >= -0.5 && wallUv.y <= 0.001) {
+            wallUv.y = -(lift.x - lift.y);
+        }
+        worldPos4.z += (liftM - reliefLift.frame.y) * reliefLift.frame.z * reliefLift.frame.x;
+    }
     let nMat = mat3x3f(tile.model[0].xyz, tile.model[1].xyz, tile.model[2].xyz);
     var out: BuildingVertexOut;
     out.clipPos = camera.projectionView * worldPos4;
     out.worldPos = worldPos4.xyz;
     out.worldNormal = normalize(nMat * in.normal);
     out.uv = in.uv;
-    out.wall_uv = in.wall_uv;
+    out.wall_uv = wallUv;
     out.seed_facade = in.seed_facade;
     out.localPos = in.pos;
     return out;
@@ -303,7 +331,14 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
 // Contact-shadow AO rings (wall_uv.x < -1.5, wall_uv.y = alpha).
 @vertex
 fn vs_contact(in: BuildingVertexIn) -> ContactVertexOut {
-    let worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    var worldPos4 = tile.model * vec4f(in.pos, 1.0);
+    if (reliefLift.frame.z > 0.0 && reliefLift.displacementSubrect.w > 0.0) {
+        let tileSizeM = reliefLift.displacementSubrect.w;
+        let tileUv = saturate(vec2f(in.pos.x / tileSizeM, 1.0 - in.pos.y / tileSizeM));
+        let dispUv = reliefLift.displacementSubrect.xy + tileUv * reliefLift.displacementSubrect.z;
+        let groundM = textureSampleLevel(reliefHeights, reliefSampler, dispUv, 0.0).r;
+        worldPos4.z += (groundM - reliefLift.frame.y) * reliefLift.frame.z * reliefLift.frame.x;
+    }
     var out: ContactVertexOut;
     out.clipPos = camera.projectionView * worldPos4;
     out.contactAlpha = select(0.0, clamp(in.wall_uv.y, 0.0, 1.0), in.wall_uv.x < -1.5);
@@ -320,8 +355,15 @@ fn fs_contact(in: ContactVertexOut) -> @location(0) vec4f {
 
 // Depth-only shadow caster pass.
 @vertex
-fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
-    let worldPos = tile.model * vec4f(pos, 1.0);
+fn vs_shadow(@location(0) pos: vec3f, @location(4) seed_facade: vec4f) -> @builtin(position) vec4f {
+    var worldPos = tile.model * vec4f(pos, 1.0);
+    if (reliefLift.frame.z > 0.0 && reliefLift.frame.w > 0.5) {
+        let ord = u32(max(seed_facade.w, 0.0) + 0.5);
+        let lift = loadBuildingLiftPair(ord);
+        let isBase = pos.z <= 0.01;
+        let liftM = select(lift.x, lift.y, isBase);
+        worldPos.z += (liftM - reliefLift.frame.y) * reliefLift.frame.z * reliefLift.frame.x;
+    }
     let clip = camera.lightProjectionView * worldPos;
     return vec4f(clip.xy, clamp(clip.z, 0.0, clip.w), clip.w);
 }

@@ -7,6 +7,7 @@
 
 use std::f64::consts::PI;
 
+use map_frame::planner::T;
 use map_geo::FlatRenderState;
 use map_geo::matrix::{self, Mat4};
 use map_geo::projection::{
@@ -67,25 +68,52 @@ pub fn flat_world_to_geo(world_xy: [f64; 2], flat: &FlatRenderState) -> (f64, f6
     (lon_deg, lat_deg)
 }
 
-/// Computes the float64 tile model matrix mapping tile-local Z-up metres -> render world space.
+/// Parses an Endure tile key of the form `"z/x/y"` (or `"prefix:z/x/y"`) into a Mercator tile `T`.
+pub fn parse_endure_tile_key(key: &str) -> Option<T> {
+    let tail = key.rsplit(':').next().unwrap_or(key).trim();
+    let mut parts = tail.split('/');
+    let (Some(zs), Some(xs), Some(ys), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let z: i32 = zs.trim().parse().ok()?;
+    let x: i32 = xs.trim().parse().ok()?;
+    let y: i32 = ys.trim().parse().ok()?;
+    if !(0..=22).contains(&z) {
+        return None;
+    }
+    let count = 1i32 << z;
+    if x < 0 || x >= count || y < 0 || y >= count {
+        return None;
+    }
+    Some(T { z, x, y })
+}
+
+/// Exact Mercator ground side length in metres at the midpoint latitude of `tile`.
+pub fn mercator_tile_size_meters(tile: T) -> f64 {
+    let z = tile.z.clamp(0, 22);
+    let count = f64::from(1u32 << z);
+    let mid_lat = latitude_from_normalized_world_y((f64::from(tile.y) + 0.5) / count);
+    40_075_016.686 * mid_lat.cos().abs().max(0.05) / count
+}
+
+/// Computes the float64 tile model matrix mapping ground-relative tile-local Z-up metres -> render world space.
+///
+/// Scales local X, Y, Z uniformly by `tile_u` (`worldUnitsPerMeter` at `tile_lat`) with `originZ = 0.0`
+/// so building/kit heights are never stretched by `relief.strength`; all terrain lifts are applied in world Z.
 pub fn tile_local_model_matrix(
     tile_lat: f64,
     tile_lng: f64,
     flat: &FlatRenderState,
-    relief: FrameRelief,
+    _relief: FrameRelief,
 ) -> (Mat4, [f64; 3], f64) {
-    let (origin, u) = geo_to_flat_world(tile_lng, tile_lat, 0.0, flat, relief);
-    let z_scale = if relief.is_active {
-        relief.strength * relief.world_units_per_meter
-    } else {
-        u
-    };
+    let (mut origin, u) = geo_to_flat_world(tile_lng, tile_lat, 0.0, flat, FrameRelief::default());
+    origin[2] = 0.0;
     #[rustfmt::skip]
     let model: Mat4 = [
-        u,   0.0, 0.0,     0.0,
-        0.0, u,   0.0,     0.0,
-        0.0, 0.0, z_scale, 0.0,
-        origin[0], origin[1], origin[2], 1.0,
+        u,   0.0, 0.0, 0.0,
+        0.0, u,   0.0, 0.0,
+        0.0, 0.0, u,   0.0,
+        origin[0], origin[1], 0.0, 1.0,
     ];
     (model, origin, u)
 }
@@ -111,7 +139,30 @@ pub fn instance_world_matrix(
     flat: &FlatRenderState,
     relief: FrameRelief,
 ) -> (Mat4, [f64; 3], f64) {
-    let (pos, u) = geo_to_flat_world(inst.lng, inst.lat, f64::from(inst.elev_m), flat, relief);
+    instance_world_matrix_with_ground(inst, None, flat, relief)
+}
+
+/// Computes the float64 camera-relative world matrix for an instanced kit/prop,
+/// applying exact displacement-terrain grounding when `inst.relative_to_ground == true`.
+pub fn instance_world_matrix_with_ground(
+    inst: &EndureInstanceInput,
+    ground_m: Option<f32>,
+    flat: &FlatRenderState,
+    relief: FrameRelief,
+) -> (Mat4, [f64; 3], f64) {
+    let (pos, u) = if inst.relative_to_ground {
+        let (mut base, local_u) = geo_to_flat_world(inst.lng, inst.lat, 0.0, flat, FrameRelief::default());
+        base[2] = if relief.is_active {
+            let gm = f64::from(ground_m.unwrap_or(0.0));
+            (gm - relief.datum_metres) * relief.strength * relief.world_units_per_meter
+                + f64::from(inst.elev_m) * local_u
+        } else {
+            f64::from(inst.elev_m) * local_u
+        };
+        (base, local_u)
+    } else {
+        geo_to_flat_world(inst.lng, inst.lat, f64::from(inst.elev_m), flat, relief)
+    };
     let sx = f64::from(inst.scale_xyz[0]) * u;
     let sy = f64::from(inst.scale_xyz[1]) * u;
     let sz = f64::from(inst.scale_xyz[2]) * u;
@@ -457,7 +508,38 @@ pub fn raycast_building_tile_local(
     vertices: &[f32],
     indices: &[u32],
 ) -> Option<(f64, f32)> {
-    let mut best: Option<(f64, f32)> = None;
+    raycast_building_tile_local_with_lifts(local_origin, local_dir, vertices, indices, &[], 0.0, 0.0)
+        .map(|(t, seed, _)| (t, seed))
+}
+
+/// Raycasts a local-space procedural building tile accounting for per-building cached `[upperLiftM, baseLiftM]`
+/// relief lifts (converted into tile-local Z via `lift_to_local_z = relief.strength * relief.world_units_per_meter / tile_u`).
+/// Returns `(t_local, seed, hit_elev_m)`.
+pub fn raycast_building_tile_local_with_lifts(
+    local_origin: [f64; 3],
+    local_dir: [f64; 3],
+    vertices: &[f32],
+    indices: &[u32],
+    lifts: &[[f32; 2]],
+    datum_metres: f64,
+    lift_to_local_z: f64,
+) -> Option<(f64, f32, f32)> {
+    let apply_lifts = !lifts.is_empty() && lift_to_local_z > 0.0;
+    let lifted_vertex = |idx: usize| -> ([f64; 3], f32) {
+        let x = f64::from(vertices[idx]);
+        let y = f64::from(vertices[idx + 1]);
+        let z = f64::from(vertices[idx + 2]);
+        if apply_lifts {
+            let ord = (vertices[idx + 13].max(0.0) + 0.5) as usize;
+            let [upper_m, base_m] = lifts[ord.min(lifts.len() - 1)];
+            let lift_m = if vertices[idx + 2] <= 0.01 { base_m } else { upper_m };
+            let dz = (f64::from(lift_m) - datum_metres) * lift_to_local_z;
+            ([x, y, z + dz], upper_m)
+        } else {
+            ([x, y, z], 0.0)
+        }
+    };
+    let mut best: Option<(f64, f32, f32)> = None;
     for tri in indices.chunks_exact(3) {
         let i0 = tri[0] as usize * ENDURE_BUILDING_VERTEX_FLOATS;
         let i1 = tri[1] as usize * ENDURE_BUILDING_VERTEX_FLOATS;
@@ -468,14 +550,21 @@ pub fn raycast_building_tile_local(
         {
             continue;
         }
-        let v0 = [f64::from(vertices[i0]), f64::from(vertices[i0 + 1]), f64::from(vertices[i0 + 2])];
-        let v1 = [f64::from(vertices[i1]), f64::from(vertices[i1 + 1]), f64::from(vertices[i1 + 2])];
-        let v2 = [f64::from(vertices[i2]), f64::from(vertices[i2 + 1]), f64::from(vertices[i2 + 2])];
+        let (v0, upper0) = lifted_vertex(i0);
+        let (v1, _) = lifted_vertex(i1);
+        let (v2, _) = lifted_vertex(i2);
         if let Some(t) = ray_triangle_intersect(local_origin, local_dir, v0, v1, v2)
-            && best.is_none_or(|(bt, _)| t < bt)
+            && best.is_none_or(|(bt, _, _)| t < bt)
         {
             let seed = vertices[i0 + 10]; // seed_facade.x
-            best = Some((t, seed));
+            let hit_local_z = local_origin[2] + local_dir[2] * t;
+            let elev_m = if apply_lifts {
+                let lift_offset = (f64::from(upper0) - datum_metres) * lift_to_local_z;
+                (f64::from(upper0) + (hit_local_z - lift_offset)) as f32
+            } else {
+                hit_local_z as f32
+            };
+            best = Some((t, seed, elev_m));
         }
     }
     best

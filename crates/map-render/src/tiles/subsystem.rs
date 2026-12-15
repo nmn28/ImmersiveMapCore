@@ -63,7 +63,7 @@ use super::gpu::{GpuGeometryLayer, GpuTile, ROAD_ROLES, ROAD_STRUCTURES, RoadLay
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use super::loader::{ExternalTileJob, LabelSettings, Outcome, ParseSettings, Prepared, TileKey, TileLoader, key};
 use super::prepared_codec::{WorkerParseConfig, decode_decoded_relief, decode_prepared_tile};
-use super::relief::{DecodedRelief, ExternalTerrainJob, ReliefDemand, ReliefStore, camera_ring_tiles, write_relief_uniform};
+use super::relief::{DecodedRelief, ExternalTerrainJob, ReliefDemand, ReliefStore, ReliefTileView, camera_ring_tiles, write_relief_uniform};
 use super::pipelines::{self, FlatTileClass, FlatTilePipelines, stencil};
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
 use crate::labels::cache::label_sources;
@@ -243,6 +243,22 @@ struct BuildingDraw {
     quarters: u8,
     instance: u32,
     stencil: u32,
+    has_relief_lifts: bool,
+}
+
+#[allow(dead_code)]
+enum BuildingLiftsStore {
+    Storage(wgpu::Buffer),
+    DataTexture(DataTextureBuffer),
+}
+
+struct CachedBuildingLifts {
+    displacement: TileKey,
+    terrain_revision: u64,
+    count: u32,
+    uniform_buffer: wgpu::Buffer,
+    _store: BuildingLiftsStore,
+    bind_group: wgpu::BindGroup,
 }
 
 /// A tile's trees in the frame: its uniform slot and the runs of its instances drawn.
@@ -424,6 +440,9 @@ pub struct FlatTilesSubsystem {
     building_fog_buffer: wgpu::Buffer,
     empty_lifts: wgpu::BindGroup,
     _empty_lifts_tex: Option<DataTextureBuffer>,
+    building_lifts: HashMap<TileKey, CachedBuildingLifts>,
+    planned_frame: u64,
+    planned_far_targets: usize,
     extrusion: ExtrusionSettings,
     rise: ExtrusionRise<buildings::Square>,
     building_draws: Vec<BuildingDraw>,
@@ -604,7 +623,9 @@ impl FlatTilesSubsystem {
         self.loader = loader;
         self.resident.clear();
         self.hidden_buildings.clear();
+        self.building_lifts.clear();
         self.previous.clear();
+        self.planned_frame = 0;
         self.retry.reset();
     }
 
@@ -704,6 +725,7 @@ impl FlatTilesSubsystem {
         let ground_relief_from_zoom = ground_relief_from_zoom(&settings);
         self.relief.reconfigure(settings, cache_dir);
         self.relief_bind_groups.clear();
+        self.building_lifts.clear();
         let parse = ParseSettings { ground_relief_from_zoom, ..self.loader.parse_settings() };
         self.set_parse_settings(parse);
     }
@@ -714,6 +736,231 @@ impl FlatTilesSubsystem {
         if loaded > 0 {
             self.relief_bind_groups.clear();
         }
+    }
+
+    /// Finds the active displacement terrain tile covering `tile` from this frame's
+    /// planned ground placements (exact match -> finest covering ancestor -> covering child
+    /// clamped to `<= tile.z`), falling back to `relief.resolve_resident_ancestor(desired_disp)`
+    /// when `tile` lies just outside the visible ground placement set.
+    pub fn displacement_for_tile(&self, tile: T) -> Option<T> {
+        if !self.relief.is_enabled() || tile.z < 0 {
+            return None;
+        }
+        let clamp_to_tile = |disp: T| -> Option<T> {
+            if disp.z <= tile.z {
+                if self.relief.has_heights(key(disp)) {
+                    Some(disp)
+                } else {
+                    self.relief.resolve_resident_ancestor(disp)
+                }
+            } else {
+                let shift = disp.z - tile.z;
+                let ancestor = T { z: tile.z, x: disp.x >> shift, y: disp.y >> shift };
+                self.relief.resolve_resident_ancestor(ancestor)
+            }
+        };
+        let covers = |outer: T, inner: T| -> bool {
+            if outer.z > inner.z {
+                return false;
+            }
+            let shift = inner.z - outer.z;
+            (inner.x >> shift) == outer.x && (inner.y >> shift) == outer.y
+        };
+
+        let mut best_exact: Option<(i32, T)> = None;
+        let mut best_ancestor: Option<(i32, i32, T)> = None;
+        let mut best_child: Option<(i32, T)> = None;
+
+        for p in &self.previous {
+            let Some(disp) = p.displacement else {
+                continue;
+            };
+            let pt = p.place_in.tile;
+            if pt == tile || p.source == tile {
+                let rank = p.source.z;
+                if best_exact.is_none_or(|(r, _)| rank > r) {
+                    best_exact = Some((rank, disp));
+                }
+            } else if covers(pt, tile) {
+                let rank = (pt.z, p.source.z);
+                if best_ancestor.is_none_or(|(pz, sz, _)| rank > (pz, sz)) {
+                    best_ancestor = Some((pt.z, p.source.z, disp));
+                }
+            } else if covers(p.source, tile) {
+                let rank = (p.source.z, p.source.z);
+                if best_ancestor.is_none_or(|(pz, sz, _)| rank > (pz, sz)) {
+                    best_ancestor = Some((p.source.z, p.source.z, disp));
+                }
+            } else if covers(tile, pt) {
+                let rank = pt.z;
+                if best_child.is_none_or(|(r, _)| rank > r) {
+                    best_child = Some((rank, disp));
+                }
+            }
+        }
+
+        if let Some((_, disp)) = best_exact
+            && let Some(resolved) = clamp_to_tile(disp)
+        {
+            return Some(resolved);
+        }
+        if let Some((_, _, disp)) = best_ancestor
+            && let Some(resolved) = clamp_to_tile(disp)
+        {
+            return Some(resolved);
+        }
+        if let Some((_, disp)) = best_child
+            && let Some(resolved) = clamp_to_tile(disp)
+        {
+            return Some(resolved);
+        }
+
+        // Fallback when tile is just outside the ground placement set.
+        let settings = self.relief.settings();
+        let target_z = tile
+            .z
+            .min(settings.displacement_maximum_zoom)
+            .min(i32::from(settings.max_zoom))
+            .max(0);
+        let shift = (tile.z - target_z).max(0);
+        let desired_disp = T { z: tile.z - shift, x: tile.x >> shift, y: tile.y >> shift };
+        self.relief.resolve_resident_ancestor(desired_disp)
+    }
+
+    /// Finds the active displacement terrain tile covering geographic `(longitude_deg, latitude_deg)`
+    /// from this frame's visible ground placements (preferring the finest covering placement that
+    /// wins stencil priority), falling back to the finest resident displacement ancestor.
+    pub fn displacement_for_point(&self, longitude_deg: f64, latitude_deg: f64) -> Option<T> {
+        if !self.relief.is_enabled() || !longitude_deg.is_finite() || !latitude_deg.is_finite() {
+            return None;
+        }
+        let [nx, ny] = map_geo::projection::world_mercator(latitude_deg.to_radians(), longitude_deg.to_radians());
+        let nx = map_geo::projection::wrap_normalized_world_x(nx);
+        let ny = ny.clamp(0.0, 1.0);
+
+        let mut best: Option<(i32, i32, T)> = None;
+        for p in &self.previous {
+            let Some(disp) = p.displacement else {
+                continue;
+            };
+            let pt = p.place_in.tile;
+            if pt.z < 0 {
+                continue;
+            }
+            let count = 1i32 << pt.z;
+            let tx = (nx * f64::from(count)).floor() as i32;
+            let ty = (ny * f64::from(count)).floor() as i32;
+            if tx.clamp(0, count - 1) == pt.x && ty.clamp(0, count - 1) == pt.y {
+                let rank = (pt.z, p.source.z);
+                if best.is_none_or(|(pz, sz, _)| rank > (pz, sz)) {
+                    best = Some((pt.z, p.source.z, disp));
+                }
+            }
+        }
+        if let Some((_, _, disp)) = best
+            && self.relief.has_heights(key(disp))
+        {
+            return Some(disp);
+        }
+
+        let settings = self.relief.settings();
+        let target_z = settings
+            .displacement_maximum_zoom
+            .min(i32::from(settings.max_zoom))
+            .max(0);
+        let count = 1i32 << target_z;
+        let tx = ((nx * f64::from(count)).floor() as i32).clamp(0, count - 1);
+        let ty = ((ny * f64::from(count)).floor() as i32).clamp(0, count - 1);
+        self.relief.resolve_resident_ancestor(T { z: target_z, x: tx, y: ty })
+    }
+
+    /// Samples terrain elevation in metres at `(longitude_deg, latitude_deg)` on the EXACT
+    /// covering `placement.displacement` terrain tile that draws the ground there, returning
+    /// `(metres, terrain_id)`.
+    pub fn displacement_elevation_at(&self, longitude_deg: f64, latitude_deg: f64) -> Option<(f32, TileKey)> {
+        let disp = self.displacement_for_point(longitude_deg, latitude_deg)?;
+        let elev = self.relief.elevation_on_tile(longitude_deg, latitude_deg, disp)?;
+        Some((elev, key(disp)))
+    }
+
+    /// Returns a read-only GPU + CPU view of resident `displacement` terrain tile positioned
+    /// for vector/Endure `tile` (`R16Float` texture view, linear clamp sampler, `terrain_id`,
+    /// `terrain_revision`, UV `subrect`, and CPU bilinear `metres_at_tile_uv`).
+    pub fn relief_tile_view(&self, tile: T, displacement: T) -> Option<ReliefTileView<'_>> {
+        self.relief.relief_tile_view(tile, displacement, &self.relief_sampler)
+    }
+
+    /// Plans this frame's ground tile placements and terrain relief demand early so downstream
+    /// subsystems (`EndureWorldSubsystem`, `ModelTileSubsystem`) can sample the exact same
+    /// `placement.displacement` tiles before `FrameEngine::frame_with_shadows` runs.
+    pub fn plan_frame_placements(&mut self, context: &FrameContext) {
+        self.use_clock += 1;
+        self.take_landed();
+        let view = context.view;
+        let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
+        let targets: Vec<(Slot, Rules)> = view
+            .content
+            .targets
+            .iter()
+            .filter(|target| self.draws_far_rings || target.raster_size.is_none())
+            .map(|target| {
+                let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
+                // The far rings' raster ground is not ported: their targets draw their geometry.
+                (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster: -1 })
+            })
+            .collect();
+        let flat = view.presentation.surface_mode == SurfaceMode::Flat && self.lays_backdrop;
+        // The plane's horizon backdrop wants the world tile too.
+        let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
+        self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
+        let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
+        let mut placements = if self.relief.is_enabled() {
+            self.relief.advance_clock();
+            let center = view.presentation.camera_state.center_world_mercator;
+            let camera_zoom = self.relief.settings().camera_terrain_zoom.min(i32::from(self.relief.settings().max_zoom));
+            let ring = camera_ring_tiles(center, camera_zoom);
+            let mut demand = ReliefDemand::new(&self.relief, &view.content.bands, context.relief.is_active && view.presentation.surface_mode == SurfaceMode::Flat);
+            for tile in ring {
+                demand.want_tile(tile);
+            }
+            let planned = planner::plan(
+                &PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous },
+                &mut demand,
+            );
+            let mut wanted = demand.wanted;
+            for p in &planned {
+                if let Some(t) = p.terrain {
+                    wanted.push(t);
+                }
+                if let Some(d) = p.displacement {
+                    wanted.push(d);
+                }
+            }
+            self.relief.want(wanted);
+            planned
+        } else {
+            planner::plan(&PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous }, &mut NoRelief)
+        };
+        if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
+            placements.extend(horizon_backdrops(&targets));
+        }
+        for p in &placements {
+            if let Some(t) = p.terrain {
+                self.relief.touch(key(t));
+            }
+            if let Some(d) = p.displacement {
+                self.relief.touch(key(d));
+            }
+        }
+        for tile in placements.iter().map(|placement| placement.source).chain(targets.iter().map(|(slot, _)| slot.tile)) {
+            if let Some(resident) = self.resident.get_mut(&key(tile)) {
+                resident.last_used = self.use_clock;
+            }
+        }
+        self.evict();
+        self.previous = placements;
+        self.planned_frame = context.frame_number;
+        self.planned_far_targets = far_targets;
     }
 
     /// Bilinearly samples terrain elevation in metres at `(longitude_deg, latitude_deg)`,
@@ -1002,6 +1249,9 @@ impl FlatTilesSubsystem {
             building_fog_buffer,
             empty_lifts,
             _empty_lifts_tex: empty_lifts_tex,
+            building_lifts: HashMap::new(),
+            planned_frame: 0,
+            planned_far_targets: 0,
             extrusion: settings.scene.extrusion,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
@@ -1200,6 +1450,7 @@ impl FlatTilesSubsystem {
                         Ok(gpu) => {
                             self.resident.insert(tile_key, Resident { gpu: Some(gpu), last_used: self.use_clock, stale, _glyphs: glyphs });
                             self.hidden_buildings.invalidate_tile(&tile_key);
+                            self.building_lifts.remove(&tile_key);
                             self.retry.register_success(&tile_key, now);
                         }
                         Err(why) => {
@@ -1253,6 +1504,7 @@ impl FlatTilesSubsystem {
                 }
                 if let Some(resident) = self.resident.remove(&tile) {
                     self.hidden_buildings.invalidate_tile(&tile);
+                    self.building_lifts.remove(&tile);
                     total -= bytes(&resident);
                 }
             }
@@ -1567,6 +1819,79 @@ impl FlatTilesSubsystem {
                 continue;
             }
             self.hidden_buildings.prepare(&self.device, tile_key, extruded);
+            // Prepare per-building relief lifts for native extruded buildings when relief is active.
+            let mut has_relief_lifts = false;
+            if context.relief.is_active && !extruded.building_anchors.is_empty()
+                && let Some(disp) = self.displacement_for_tile(placement.tile)
+                && let Some(rview) = self.relief_tile_view(placement.tile, disp)
+            {
+                let needs_rebuild = self.building_lifts.get(&tile_key).is_none_or(|c| {
+                    c.displacement != rview.terrain_id || c.terrain_revision != rview.terrain_revision
+                });
+                if needs_rebuild {
+                    let count = extruded.building_anchors.len() as u32;
+                    let mut bytes = Vec::with_capacity(extruded.building_anchors.len() * 4);
+                    for anchor in &extruded.building_anchors {
+                        let u = (anchor[0] / 4096.0).clamp(0.0, 1.0);
+                        let v = ((4096.0 - anchor[1]) / 4096.0).clamp(0.0, 1.0);
+                        let lift_m = rview.metres_at_tile_uv(u, v);
+                        bytes.extend_from_slice(&lift_m.to_le_bytes());
+                    }
+                    let uniform_buffer = zeroed_uniform(&self.device, "building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES);
+                    let (store, bind_group) = if self.is_webgl2 {
+                        let tex = DataTextureBuffer::from_bytes(&self.device, &self.queue, "building lifts tex", &bytes);
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("building lifts webgl2"),
+                            layout: &self.building_pipelines.lifts_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) },
+                                wgpu::BindGroupEntry { binding: 1, resource: uniform_buffer.as_entire_binding() },
+                            ],
+                        });
+                        (BuildingLiftsStore::DataTexture(tex), bg)
+                    } else {
+                        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("building lifts"),
+                            contents: &bytes,
+                            usage: wgpu::BufferUsages::STORAGE,
+                        });
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("building lifts"),
+                            layout: &self.building_pipelines.lifts_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: uniform_buffer.as_entire_binding() },
+                            ],
+                        });
+                        (BuildingLiftsStore::Storage(buf), bg)
+                    };
+                    self.building_lifts.insert(
+                        tile_key,
+                        CachedBuildingLifts {
+                            displacement: rview.terrain_id,
+                            terrain_revision: rview.terrain_revision,
+                            count,
+                            uniform_buffer,
+                            _store: store,
+                            bind_group,
+                        },
+                    );
+                }
+                if let Some(cached) = self.building_lifts.get(&tile_key) {
+                    let lift_floats: [f32; 4] = [
+                        context.relief.world_units_per_meter as f32,
+                        context.relief.datum_metres as f32,
+                        context.relief.strength as f32,
+                        cached.count as f32,
+                    ];
+                    let mut ubytes = [0u8; 16];
+                    for (chunk, val) in ubytes.chunks_exact_mut(4).zip(lift_floats) {
+                        chunk.copy_from_slice(&val.to_le_bytes());
+                    }
+                    self.queue.write_buffer(&cached.uniform_buffer, 0, &ubytes);
+                    has_relief_lifts = true;
+                }
+            }
             let scale = (size / 4096.0) as f32;
             let z_scale = scale * height_scale as f32;
             let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, meters_to_world_z, z_scale, 0.0, 0.0];
@@ -1596,7 +1921,7 @@ impl FlatTilesSubsystem {
                     self.shadow_draws_far.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            self.building_draws.push(BuildingDraw { tile: tile_key, quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+            self.building_draws.push(BuildingDraw { tile: tile_key, quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT, has_relief_lifts });
         }
         self.stats.buildings = keys.len();
         if let (Some(shared), Some(coverage)) = (&self.building_rise, coverage) {
@@ -1716,7 +2041,6 @@ impl FlatTilesSubsystem {
         if self.building_draws.is_empty() || self.shadow_draws_near.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.building_pipelines.building_shadow);
         pass.set_bind_group(0, &self.building_pipelines.empty_group, &[]);
         let shadow_store = if cascade == 0 { &self.shadow_draws_near_store } else { &self.shadow_draws_far_store };
         let shadow_group = if cascade == 0 { &self.shadow_draws_near_group } else { &self.shadow_draws_far_group };
@@ -1724,13 +2048,24 @@ impl FlatTilesSubsystem {
             pass.set_bind_group(1, shadow_group, &[]);
         }
         pass.set_bind_group(2, &self.building_pipelines.empty_group, &[]);
-        pass.set_bind_group(3, &self.empty_lifts, &[]);
+        let mut bound_relief: Option<bool> = None;
         for (shadow_idx, draw) in self.building_draws.iter().enumerate() {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
             let Some(extruded) = &gpu.extruded else { continue };
             let indices = self.hidden_buildings.indices_for(&draw.tile);
             if matches!(indices, BuildingIndices::None) {
                 continue;
+            }
+            let lifts_entry = draw.has_relief_lifts.then(|| self.building_lifts.get(&draw.tile)).flatten();
+            let use_relief = lifts_entry.is_some();
+            if bound_relief != Some(use_relief) {
+                bound_relief = Some(use_relief);
+                pass.set_pipeline(if use_relief { &self.building_pipelines.building_shadow_relief } else { &self.building_pipelines.building_shadow });
+            }
+            if let Some(lifts) = lifts_entry {
+                pass.set_bind_group(3, &lifts.bind_group, &[]);
+            } else {
+                pass.set_bind_group(3, &self.empty_lifts, &[]);
             }
             let instances = shadow_store.bind_for_draw(pass, shadow_group, shadow_idx as u32);
             pass.set_vertex_buffer(0, gpu.buffer.slice(extruded.vertex_offset..extruded.vertex_offset + extruded.vertex_byte_count));
@@ -1773,18 +2108,28 @@ impl FlatTilesSubsystem {
         if self.building_draws.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.building_pipelines.building);
         pass.set_bind_group(0, &self.standing_group, &[]);
         if !self.is_webgl2 {
             pass.set_bind_group(1, &self.draws_group, &[]);
         }
-        pass.set_bind_group(3, &self.empty_lifts, &[]);
+        let mut bound_relief: Option<bool> = None;
         for draw in &self.building_draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
             let Some(extruded) = &gpu.extruded else { continue };
             let indices = self.hidden_buildings.indices_for(&draw.tile);
             if matches!(indices, BuildingIndices::None) {
                 continue;
+            }
+            let lifts_entry = draw.has_relief_lifts.then(|| self.building_lifts.get(&draw.tile)).flatten();
+            let use_relief = lifts_entry.is_some();
+            if bound_relief != Some(use_relief) {
+                bound_relief = Some(use_relief);
+                pass.set_pipeline(if use_relief { &self.building_pipelines.building_relief } else { &self.building_pipelines.building });
+            }
+            if let Some(lifts) = lifts_entry {
+                pass.set_bind_group(3, &lifts.bind_group, &[]);
+            } else {
+                pass.set_bind_group(3, &self.empty_lifts, &[]);
             }
             let instances = self.draws_store.bind_for_draw(pass, &self.draws_group, draw.instance);
             pass.set_bind_group(2, &extruded.styles, &[]);
@@ -2224,70 +2569,12 @@ impl RenderSubsystem for FlatTilesSubsystem {
     }
 
     fn update(&mut self, context: &FrameContext, queue: &wgpu::Queue) {
-        self.use_clock += 1;
-        self.take_landed();
+        if self.planned_frame != context.frame_number || self.planned_frame == 0 {
+            self.plan_frame_placements(context);
+        }
         let view = context.view;
-        let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
-        let targets: Vec<(Slot, Rules)> = view
-            .content
-            .targets
-            .iter()
-            .filter(|target| self.draws_far_rings || target.raster_size.is_none())
-            .map(|target| {
-                let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
-                // The far rings' raster ground is not ported: their targets draw their geometry.
-                (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster: -1 })
-            })
-            .collect();
-        let flat = view.presentation.surface_mode == SurfaceMode::Flat && self.lays_backdrop;
-        // The plane's horizon backdrop wants the world tile too.
-        let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
-        self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
-        let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
-        let mut placements = if self.relief.is_enabled() {
-            self.relief.advance_clock();
-            let center = view.presentation.camera_state.center_world_mercator;
-            let camera_zoom = self.relief.settings().camera_terrain_zoom.min(i32::from(self.relief.settings().max_zoom));
-            let ring = camera_ring_tiles(center, camera_zoom);
-            let mut demand = ReliefDemand::new(&self.relief, &view.content.bands, context.relief.is_active && view.presentation.surface_mode == SurfaceMode::Flat);
-            for tile in ring {
-                demand.want_tile(tile);
-            }
-            let planned = planner::plan(
-                &PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous },
-                &mut demand,
-            );
-            let mut wanted = demand.wanted;
-            for p in &planned {
-                if let Some(t) = p.terrain {
-                    wanted.push(t);
-                }
-                if let Some(d) = p.displacement {
-                    wanted.push(d);
-                }
-            }
-            self.relief.want(wanted);
-            planned
-        } else {
-            planner::plan(&PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous }, &mut NoRelief)
-        };
-        if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
-            placements.extend(horizon_backdrops(&targets));
-        }
-        for p in &placements {
-            if let Some(t) = p.terrain {
-                self.relief.touch(key(t));
-            }
-            if let Some(d) = p.displacement {
-                self.relief.touch(key(d));
-            }
-        }
-        for tile in placements.iter().map(|placement| placement.source).chain(targets.iter().map(|(slot, _)| slot.tile)) {
-            if let Some(resident) = self.resident.get_mut(&key(tile)) {
-                resident.last_used = self.use_clock;
-            }
-        }
-        self.evict();
+        let far_targets = self.planned_far_targets;
+        let placements = self.previous.clone();
         let presentation = &view.presentation;
         self.sphere = presentation.surface_mode == SurfaceMode::Spherical;
         self.morph = self.sphere && !globe::is_pure_sphere(presentation.surface_mode, presentation.globe.transition);

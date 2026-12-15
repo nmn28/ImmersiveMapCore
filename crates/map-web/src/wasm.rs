@@ -17,8 +17,8 @@ use crate::wire::{
     parse_mvt_route_overlay_json, parse_overlay_volumes_json, parse_pins_2d_json,
     parse_polygons_2d_json, parse_polylines_2d_json, parse_procedural_covered_tiles_json,
     parse_terrain_encoding, parse_weather_state_json, resolve_style_bytes,
-    serialize_endure_gpu_stats, serialize_mvt_route_hits, serialize_pick_result, serialize_pin_2d,
-    serialize_vector_2d_hit,
+    serialize_endure_gpu_stats, serialize_ground_contact_report, serialize_mvt_route_hits,
+    serialize_pick_result, serialize_pin_2d, serialize_vector_2d_hit,
 };
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -810,17 +810,26 @@ impl MapWebEngine {
         opaque_idx: &[u32],
         contact_idx: &[u32],
         byte_budget: usize,
+        building_anchors: Option<Box<[f32]>>,
     ) {
         if let Some(engine) = self.engine.as_mut() {
-            engine.upsert_procedural_building_tile(
+            engine.upsert_procedural_building_tile_with_anchors(
                 key,
                 lat,
                 lng,
                 verts,
                 opaque_idx,
                 contact_idx,
+                building_anchors.as_deref().unwrap_or(&[]),
                 byte_budget,
             );
+        }
+    }
+
+    pub fn endure_debug_ground_contact_error_json(&self) -> String {
+        match self.engine.as_ref() {
+            Some(e) => serialize_ground_contact_report(&e.endure_debug_ground_contact_error()),
+            None => serialize_ground_contact_report(&map_render::EndureGroundContactReport::default()),
         }
     }
 

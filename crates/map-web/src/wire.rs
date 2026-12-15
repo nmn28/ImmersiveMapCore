@@ -11,7 +11,8 @@ use map_render::endure::string_id_to_u64;
 use map_render::{
     DEFAULT_PRECIP_PARTICLE_COUNT, ENDURE_FLAG_HIGHLIGHTED, ENDURE_FLAG_LANDMARK,
     ENDURE_FLAG_MIRRORED, ENDURE_FLAG_NIGHT_LIT, ENDURE_FLAG_WIND_ENABLED, EndureCircle2D,
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureInstanceInput,
+    EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport,
+    EndureInstanceInput,
     EndureLightningBolt, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndureOverlayVolume,
     EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePin2D, EndurePolygon2D,
     EndurePolyline2D, EndurePrecipSpecies, EndureVector2DHit, EndureVector2DKind,
@@ -412,6 +413,10 @@ struct EndureInstanceWire {
     wind_enabled: Option<bool>,
     #[serde(alias = "pickId", alias = "pick_id", alias = "id")]
     pick_id: Option<IdWire>,
+    #[serde(alias = "relativeToGround", alias = "relative_to_ground")]
+    relative_to_ground: Option<bool>,
+    #[serde(alias = "clampSeaLevel", alias = "clamp_sea_level")]
+    clamp_sea_level: Option<bool>,
 }
 
 pub fn parse_instanced_batch_json(json: &str) -> Result<Vec<EndureInstanceInput>, String> {
@@ -463,6 +468,8 @@ pub fn parse_instanced_batch_json(json: &str) -> Result<Vec<EndureInstanceInput>
             tint_rgb: item.tint_rgb.unwrap_or([1.0, 1.0, 1.0]),
             flags,
             pick_id: item.pick_id.map_or(idx as u64 + 1, |id| id.to_u64()),
+            relative_to_ground: item.relative_to_ground.unwrap_or(false),
+            clamp_sea_level: item.clamp_sea_level.unwrap_or(false),
         });
     }
     Ok(out)
@@ -707,6 +714,60 @@ pub fn serialize_pick_result(hit: &EndurePickResult) -> String {
         distance_m: hit.distance_m,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "null".to_owned())
+}
+
+// ---- Ground Contact Diagnostic Report ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroundContactSampleWire<'a> {
+    kind: &'a str,
+    key: &'a str,
+    index: usize,
+    displacement_tile: Option<[i32; 3]>,
+    object_base_m: f32,
+    drawn_ground_m: f32,
+    error_m: f32,
+    floating_gap_m: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroundContactReportWire<'a> {
+    building_count: usize,
+    prop_count: usize,
+    max_building_error_m: f32,
+    max_building_floating_gap_m: f32,
+    max_prop_error_m: f32,
+    max_error_m: f32,
+    samples: Vec<GroundContactSampleWire<'a>>,
+}
+
+pub fn serialize_ground_contact_report(report: &EndureGroundContactReport) -> String {
+    let samples = report
+        .samples
+        .iter()
+        .map(|s| GroundContactSampleWire {
+            kind: s.kind,
+            key: &s.key,
+            index: s.index,
+            displacement_tile: s.displacement_tile.map(|(z, x, y)| [z, x, y]),
+            object_base_m: s.object_base_m,
+            drawn_ground_m: s.drawn_ground_m,
+            error_m: s.error_m,
+            floating_gap_m: s.floating_gap_m,
+        })
+        .collect();
+    let wire = GroundContactReportWire {
+        building_count: report.building_count,
+        prop_count: report.prop_count,
+        max_building_error_m: report.max_building_error_m,
+        max_building_floating_gap_m: report.max_building_floating_gap_m,
+        max_prop_error_m: report.max_prop_error_m,
+        max_error_m: report.max_error_m,
+        samples,
+    };
+    serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
 }
 
 // ---- Phase 3B: 2D Pins JSON ----
@@ -1516,5 +1577,38 @@ mod tests {
         assert_eq!(chalet["offset"].as_u64().unwrap() % 256, 0);
         let shed = &dir["entries"]["shed"];
         assert_eq!(shed["nightIndexCount"], 3);
+    }
+
+    #[test]
+    fn instanced_batch_parses_relative_to_ground_and_clamp_sea_level() {
+        let items = parse_instanced_batch_json(
+            r#"[
+                {"lng": -122.11, "lat": 37.40, "altitudeMeters": 0.5, "relativeToGround": true, "clampSeaLevel": true},
+                {"lng": -122.12, "lat": 37.41, "elevM": 12.0}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].relative_to_ground);
+        assert!(items[0].clamp_sea_level);
+        assert!((items[0].elev_m - 0.5).abs() < 1e-6);
+        assert!(!items[1].relative_to_ground);
+        assert!(!items[1].clamp_sea_level);
+        assert!((items[1].elev_m - 12.0).abs() < 1e-6);
+
+        let report = EndureGroundContactReport {
+            building_count: 20,
+            prop_count: 10,
+            max_building_error_m: 0.0,
+            max_building_floating_gap_m: 0.0,
+            max_prop_error_m: 0.0,
+            max_error_m: 0.0,
+            samples: Vec::new(),
+        };
+        let json = serialize_ground_contact_report(&report);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["buildingCount"], 20);
+        assert_eq!(parsed["propCount"], 10);
+        assert_eq!(parsed["maxErrorM"], 0.0);
     }
 }

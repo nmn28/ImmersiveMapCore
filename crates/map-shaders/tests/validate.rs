@@ -58,9 +58,10 @@ fn every_library_is_required_and_every_require_exists() {
     }
 }
 
-/// The 14 runtime shaders that originally used `var<storage, read>` and now have
+/// The 15 runtime shaders that use `var<storage, read>` on WebGPU and have
 /// dedicated WebGL2 downlevel variants under `wgsl/webgl2/`.
-const WEBGL2_DOWNLEVEL_SHADERS: [&str; 14] = [
+const WEBGL2_DOWNLEVEL_SHADERS: [&str; 15] = [
+    "webgl2/endure-buildings-webgl2.wgsl",
     "webgl2/endure-kits-webgl2.wgsl",
     "webgl2/endure-pins-2d-webgl2.wgsl",
     "webgl2/scene-model-skinned-webgl2.wgsl",
@@ -78,9 +79,8 @@ const WEBGL2_DOWNLEVEL_SHADERS: [&str; 14] = [
 ];
 
 /// Zero-storage runtime shaders shared directly between WebGPU and WebGL2.
-const WEBGL2_SHARED_RUNTIME_SHADERS: [&str; 15] = [
+const WEBGL2_SHARED_RUNTIME_SHADERS: [&str; 14] = [
     "endure/endure-2d-overlays.wgsl",
-    "endure/endure-buildings.wgsl",
     "endure/endure-kit-tiles.wgsl",
     "endure/endure-overlays.wgsl",
     "endure/endure-post.wgsl",

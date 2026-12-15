@@ -1198,6 +1198,11 @@ struct EndureGpuStatsWire {
     kit_module_refcounted_count: u32,
     props_and_other_bytes: u64,
     total_bytes: u64,
+    gpu_memory_bytes: u64,
+    buffer_count: u32,
+    texture_count: u32,
+    tile_count: u32,
+    frame_count: u64,
 }
 
 pub fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
@@ -1216,6 +1221,11 @@ pub fn serialize_endure_gpu_stats(stats: &EndureGpuStats) -> String {
         kit_module_refcounted_count: stats.kit_module_refcounted_count,
         props_and_other_bytes: stats.props_and_other_bytes,
         total_bytes: stats.total_bytes,
+        gpu_memory_bytes: stats.gpu_memory_bytes,
+        buffer_count: stats.buffer_count,
+        texture_count: stats.texture_count,
+        tile_count: stats.tile_count,
+        frame_count: stats.frame_count,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -1567,6 +1577,11 @@ mod tests {
             kit_module_refcounted_count: 2,
             props_and_other_bytes: 512,
             total_bytes: 4200,
+            gpu_memory_bytes: 4200,
+            buffer_count: 11,
+            texture_count: 4,
+            tile_count: 5,
+            frame_count: 42,
         };
         let json = serialize_endure_gpu_stats(&stats);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1583,6 +1598,11 @@ mod tests {
         assert_eq!(parsed["kitCpuPackBytes"], 0);
         assert_eq!(parsed["kitModuleRefcountedCount"], 2);
         assert_eq!(parsed["propsAndOtherBytes"], 512);
+        assert_eq!(parsed["gpuMemoryBytes"], 4200);
+        assert_eq!(parsed["bufferCount"], 11);
+        assert_eq!(parsed["textureCount"], 4);
+        assert_eq!(parsed["tileCount"], 5);
+        assert_eq!(parsed["frameCount"], 42);
         assert_eq!(parsed["totalBytes"], 4200);
     }
 

@@ -21,6 +21,7 @@ pub mod horizon;
 pub mod labels;
 pub mod model_tiles;
 pub mod render_layer;
+pub mod render_policy;
 pub mod scene;
 pub mod scene_models;
 pub mod settings;
@@ -53,6 +54,10 @@ pub use map_frame::cluster::{
     DEFAULT_CLUSTER_MAX_ZOOM, DEFAULT_CLUSTER_RADIUS_PX, cluster_points, cluster_points_flat,
 };
 pub use map_style_file::{EndureStylePreset, endure_style_bytes};
+pub use render_policy::{
+    IDLE_AMBIENT_FPS, IDLE_AMBIENT_INTERVAL_MS, IDLE_AMBIENT_INTERVAL_SECS, IDLE_PAUSE_AFTER_SECS,
+    RenderDemandInputs, RenderDemandPolicy, RenderDemandTier, RenderScheduleDecision,
+};
 pub use endure::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT,
     ENDURE_BUILDING_RELIEF_UNIFORM_BYTES, ENDURE_BUILDING_VERTEX_FLOATS,
@@ -62,17 +67,18 @@ pub use endure::{
     ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
     ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, Endure2DSubsystem, EndureCircle2D,
-    EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport,
-    EndureGroundContactSample, EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt,
-    EndureMvtRouteHit,
+    EndureDrapedRoute, EndureEnvironmentConfig, EndureGpuLiveAllocations, EndureGpuStats,
+    EndureGroundContactReport, EndureGroundContactSample, EndureInstanceInput,
+    EndureKitBuildingPickSpan, EndureLightningBolt, EndureMvtRouteHit,
     EndureMvtRouteOverlayConfig, EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind,
     EndurePickResult, EndurePin2D, EndurePolygon2D, EndurePolyline2D, EndurePrecipSpecies,
     EndureRasterOverlayConfig, EndureUserLocation2D, EndureVector2DHit, EndureVector2DKind,
-    EndureWeatherConfig, EndureWorldSubsystem, IMMKIT_CODEC_DEFLATE_RAW, IMMKIT_CODEC_RAW,
-    ImmKitContents, ImmKitModuleEntry, ImmKitModuleInput, ImmKitV2DirEntry, ImmKitV2Directory,
-    ImmKitV2Header, KitTileRange, MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity,
-    decode_immkit_v2_chunk, fnv1a_64, route_activity_color, validate_immkit_v2_raw_payload,
-    write_immkit, write_immkit_v2, write_immkit_v2_with_codec,
+    EndureWeatherConfig, EndureWorldSubsystem, GpuAllocCounters, IMMKIT_CODEC_DEFLATE_RAW,
+    IMMKIT_CODEC_RAW, ImmKitContents, ImmKitModuleEntry, ImmKitModuleInput, ImmKitV2DirEntry,
+    ImmKitV2Directory, ImmKitV2Header, KitTileRange, MAX_RASTER_LRU_TILES,
+    compute_raster_zoom_opacity, decode_immkit_v2_chunk, fnv1a_64, live_gpu_allocations,
+    route_activity_color, validate_immkit_v2_raw_payload, write_immkit, write_immkit_v2,
+    write_immkit_v2_with_codec,
 };
 pub use shadows::{FrameShadow, SHADOW_MAP_SIZE, ShadowFrameInput, ShadowResources, resolve_shadow_frame};
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

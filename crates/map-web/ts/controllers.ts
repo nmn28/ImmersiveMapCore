@@ -679,8 +679,19 @@ export const ImmersiveMapSceneModel: Readonly<{
   },
 });
 
+const GLB_CACHE_MAX_ENTRIES = 32;
 const glbBytesCache = new Map<string, Uint8Array>();
 const glbInFlight = new Map<string, Promise<Uint8Array>>();
+
+function setGlbBytesCache(key: string, bytes: Uint8Array): void {
+  if (glbBytesCache.has(key)) {
+    glbBytesCache.delete(key);
+  } else if (glbBytesCache.size >= GLB_CACHE_MAX_ENTRIES) {
+    const oldestKey = glbBytesCache.keys().next().value;
+    if (oldestKey !== undefined) glbBytesCache.delete(oldestKey);
+  }
+  glbBytesCache.set(key, bytes);
+}
 
 async function resolveGlbBytes(source: ImmersiveMapSceneModelSource): Promise<Uint8Array> {
   if (source.data) {
@@ -688,7 +699,10 @@ async function resolveGlbBytes(source: ImmersiveMapSceneModelSource): Promise<Ui
   }
   const key = source.cacheKey ?? source.url;
   const cached = glbBytesCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    setGlbBytesCache(key, cached);
+    return cached;
+  }
   let pending = glbInFlight.get(key);
   if (!pending) {
     pending = fetch(source.url)
@@ -698,7 +712,7 @@ async function resolveGlbBytes(source: ImmersiveMapSceneModelSource): Promise<Ui
       })
       .then((buf) => {
         const bytes = new Uint8Array(buf);
-        glbBytesCache.set(key, bytes);
+        setGlbBytesCache(key, bytes);
         glbInFlight.delete(key);
         return bytes;
       })
@@ -996,6 +1010,8 @@ export class ImmersiveMapEndureController {
   private lastReplacedIds: number[] = [];
   private readonly replacedListeners = new Set<(ids: readonly number[]) => void>();
   private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
+  private readonly contextLostListeners = new Set<(event: Event) => void>();
+  private readonly contextRestoredListeners = new Set<(event: Event) => void>();
   private readonly buildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
   private readonly kitBuildingSpansByTile = new Map<string, readonly EndureBuildingPickSpan[]>();
   private readonly waterBodyTypesByTile = new Map<string, readonly string[]>();
@@ -1009,6 +1025,20 @@ export class ImmersiveMapEndureController {
   /** Active GPU backend (`"webgpu"` or `"webgl2"`). */
   get backendName(): string {
     return this.engine?.backend_name() ?? 'uninitialized';
+  }
+
+  /** Whether explicit full-rate continuous rendering (e.g. active avatar animation) was requested. */
+  get isContinuousRenderingRequested(): boolean {
+    return this.explicitContinuous;
+  }
+
+  /** Whether ambient animated effects (water, clouds, wind, routes, user location pulse) exist. */
+  get hasAmbientAnimation(): boolean {
+    return (
+      this.engine?.has_ambient_animation?.() ??
+      this.engine?.needs_continuous_redraw() ??
+      false
+    );
   }
 
   get needsContinuousRendering(): boolean {
@@ -1044,6 +1074,20 @@ export class ImmersiveMapEndureController {
   _fireBeforeFrame(dtSec: number, nowSec: number): void {
     for (const cb of this.beforeFrameListeners) {
       cb(dtSec, nowSec);
+    }
+  }
+
+  /** @internal */
+  _fireContextLost(event: Event): void {
+    for (const cb of this.contextLostListeners) {
+      cb(event);
+    }
+  }
+
+  /** @internal */
+  _fireContextRestored(event: Event): void {
+    for (const cb of this.contextRestoredListeners) {
+      cb(event);
     }
   }
 
@@ -1408,10 +1452,16 @@ export class ImmersiveMapEndureController {
       kitModuleRefcountedCount: 0,
       propsAndOtherBytes: 0,
       totalBytes: 0,
+      gpuMemoryBytes: 0,
+      bufferCount: 0,
+      textureCount: 0,
+      tileCount: 0,
+      frameCount: 0,
     };
     if (!this.engine) return empty;
     try {
       const parsed = JSON.parse(this.engine.get_endure_gpu_stats_json()) as Partial<EndureGpuStats>;
+      const totalBytes = parsed.totalBytes ?? 0;
       return {
         buildingAndWaterBytes: parsed.buildingAndWaterBytes ?? 0,
         kitPaletteBytes: parsed.kitPaletteBytes ?? 0,
@@ -1426,7 +1476,12 @@ export class ImmersiveMapEndureController {
         kitCpuPackBytes: parsed.kitCpuPackBytes ?? 0,
         kitModuleRefcountedCount: parsed.kitModuleRefcountedCount ?? 0,
         propsAndOtherBytes: parsed.propsAndOtherBytes ?? 0,
-        totalBytes: parsed.totalBytes ?? 0,
+        totalBytes,
+        gpuMemoryBytes: parsed.gpuMemoryBytes ?? totalBytes,
+        bufferCount: parsed.bufferCount ?? 0,
+        textureCount: parsed.textureCount ?? 0,
+        tileCount: parsed.tileCount ?? 0,
+        frameCount: parsed.frameCount ?? (this.engine.frame_count?.() ?? 0),
       };
     } catch {
       return empty;
@@ -1662,6 +1717,22 @@ export class ImmersiveMapEndureController {
     };
   }
 
+  /** Subscribes to WebGL2 `webglcontextlost` events forwarded from the map canvas. */
+  onContextLost(cb: (event: Event) => void): () => void {
+    this.contextLostListeners.add(cb);
+    return () => {
+      this.contextLostListeners.delete(cb);
+    };
+  }
+
+  /** Subscribes to WebGL2 `webglcontextrestored` events forwarded from the map canvas. */
+  onContextRestored(cb: (event: Event) => void): () => void {
+    this.contextRestoredListeners.add(cb);
+    return () => {
+      this.contextRestoredListeners.delete(cb);
+    };
+  }
+
   getGpuBytes(): number {
     return this.engine?.endure_gpu_bytes() ?? 0;
   }
@@ -1669,12 +1740,19 @@ export class ImmersiveMapEndureController {
   destroy(): void {
     this.beforeFrameListeners.clear();
     this.replacedListeners.clear();
+    this.contextLostListeners.clear();
+    this.contextRestoredListeners.clear();
     this.buildingSpansByTile.clear();
     this.kitBuildingSpansByTile.clear();
     this.waterBodyTypesByTile.clear();
     this.instancedBatchMeta.clear();
     this.pendingKitPalettes.clear();
     this.pendingBuildingTextures = null;
+    this.envState = {};
+    this.lastReplacedIds = [];
+    this.explicitContinuous = false;
+    this.getDpr = () => 1;
+    this.onStylePresetFn = null;
     this.engine = null;
     this.requestFrameFn = null;
   }

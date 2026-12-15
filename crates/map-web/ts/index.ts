@@ -1,8 +1,20 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
 
-export { ImmersiveMap, parseBackendParam } from './immersiveMap.js';
-export type { ImmersiveMapBackend, ImmersiveMapOptions } from './immersiveMap.js';
+export {
+  IDLE_AMBIENT_FPS,
+  IDLE_AMBIENT_INTERVAL_MS,
+  IDLE_PAUSE_AFTER_MS,
+  ImmersiveMap,
+  WebRenderDemandPolicy,
+  parseBackendParam,
+} from './immersiveMap.js';
+export type {
+  ImmersiveMapBackend,
+  ImmersiveMapOptions,
+  RenderDemandInputs,
+  RenderScheduleDecision,
+} from './immersiveMap.js';
 
 export { ImmersiveMapSettings, ImmersiveMapTerrainSource } from './settings.js';
 export type {
@@ -162,6 +174,7 @@ export type {
   PinClusterPolicy,
   PinCountBadge,
   PinImage,
+  RenderDemandTier,
   Rgba,
   SceneModelAssetFormat,
   SceneModelOrientation,

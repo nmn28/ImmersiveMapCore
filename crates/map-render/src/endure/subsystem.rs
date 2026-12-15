@@ -11,6 +11,8 @@
 //! - Exact screen-ray picking across props, buildings, water, and terrain heightfield
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use map_camera::SurfaceMode;
 use map_frame::planner::T;
@@ -46,11 +48,91 @@ use super::types::{
     ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
     ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute,
-    EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport, EndureGroundContactSample,
-    EndureInstanceInput, EndureKitBuildingPickSpan, EndureOverlayVolume, EndurePickKind,
-    EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig, KIT_FULL_DENSITY_ZOOM,
-    KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM, KitTileRange,
+    EndureEnvironmentConfig, EndureGpuLiveAllocations, EndureGpuStats, EndureGroundContactReport,
+    EndureGroundContactSample, EndureInstanceInput, EndureKitBuildingPickSpan, EndureOverlayVolume,
+    EndurePickKind, EndurePickResult, EndurePrecipSpecies, EndureWeatherConfig,
+    KIT_FULL_DENSITY_ZOOM, KIT_MAX_DRAW_DISTANCE_METRES, KIT_MINIMUM_ZOOM, KitTileRange,
 };
+
+static LIVE_ENDURE_GPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_ENDURE_GPU_BUFFERS: AtomicU32 = AtomicU32::new(0);
+static LIVE_ENDURE_GPU_TEXTURES: AtomicU32 = AtomicU32::new(0);
+
+/// Returns process-wide live GPU allocation totals across all `EndureWorldSubsystem` instances.
+pub fn live_gpu_allocations() -> EndureGpuLiveAllocations {
+    EndureGpuLiveAllocations {
+        bytes: LIVE_ENDURE_GPU_BYTES.load(Ordering::SeqCst),
+        buffer_count: LIVE_ENDURE_GPU_BUFFERS.load(Ordering::SeqCst),
+        texture_count: LIVE_ENDURE_GPU_TEXTURES.load(Ordering::SeqCst),
+    }
+}
+
+/// Per-engine atomic counters for live Endure GPU allocations.
+/// Cloning an `Arc<GpuAllocCounters>` before dropping `MapEngine` allows leak tests to verify
+/// that all GPU buffers, textures, and bytes return to exact zero after teardown.
+#[derive(Debug, Default)]
+pub struct GpuAllocCounters {
+    bytes: AtomicU64,
+    buffers: AtomicU32,
+    textures: AtomicU32,
+}
+
+impl GpuAllocCounters {
+    pub fn snapshot(&self) -> EndureGpuLiveAllocations {
+        EndureGpuLiveAllocations {
+            bytes: self.bytes.load(Ordering::SeqCst),
+            buffer_count: self.buffers.load(Ordering::SeqCst),
+            texture_count: self.textures.load(Ordering::SeqCst),
+        }
+    }
+}
+
+struct GpuAllocGuard {
+    counters: Arc<GpuAllocCounters>,
+    bytes: u64,
+    buffers: u32,
+    textures: u32,
+}
+
+impl GpuAllocGuard {
+    fn new(counters: &Arc<GpuAllocCounters>, bytes: u64, buffers: u32, textures: u32) -> Self {
+        if bytes > 0 {
+            counters.bytes.fetch_add(bytes, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_BYTES.fetch_add(bytes, Ordering::SeqCst);
+        }
+        if buffers > 0 {
+            counters.buffers.fetch_add(buffers, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_BUFFERS.fetch_add(buffers, Ordering::SeqCst);
+        }
+        if textures > 0 {
+            counters.textures.fetch_add(textures, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_TEXTURES.fetch_add(textures, Ordering::SeqCst);
+        }
+        Self {
+            counters: Arc::clone(counters),
+            bytes,
+            buffers,
+            textures,
+        }
+    }
+}
+
+impl Drop for GpuAllocGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counters.bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_BYTES.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+        if self.buffers > 0 {
+            self.counters.buffers.fetch_sub(self.buffers, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_BUFFERS.fetch_sub(self.buffers, Ordering::SeqCst);
+        }
+        if self.textures > 0 {
+            self.counters.textures.fetch_sub(self.textures, Ordering::SeqCst);
+            LIVE_ENDURE_GPU_TEXTURES.fetch_sub(self.textures, Ordering::SeqCst);
+        }
+    }
+}
 
 const BUILDING_CAMERA_BYTES: u64 = 144;
 const TILE_UNIFORM_BYTES: u64 = 80;
@@ -309,6 +391,15 @@ enum EndureBuildingLiftsStore {
     DataTexture(DataTextureBuffer),
 }
 
+impl Drop for EndureBuildingLiftsStore {
+    fn drop(&mut self) {
+        match self {
+            Self::Storage(buf) => buf.destroy(),
+            Self::DataTexture(tex) => tex.destroy(),
+        }
+    }
+}
+
 fn resolve_tile_relief<'a>(
     tile_key: &str,
     tile_lat: f64,
@@ -426,12 +517,28 @@ struct ProceduralBuildingTile {
     cached_lift_max_m: f32,
     relief_uniform_buffer: wgpu::Buffer,
     _relief_lifts_store: Option<EndureBuildingLiftsStore>,
+    _relief_lifts_guard: Option<GpuAllocGuard>,
     relief_bind_group: Option<wgpu::BindGroup>,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     cpu_vertices: Vec<f32>,
     cpu_opaque_indices: Vec<u32>,
     byte_size: u64,
     last_used: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for ProceduralBuildingTile {
+    fn drop(&mut self) {
+        self.vertex_buffer.destroy();
+        if let Some(ib) = &self.opaque_index_buffer {
+            ib.destroy();
+        }
+        if let Some(cb) = &self.contact_index_buffer {
+            cb.destroy();
+        }
+        self.tile_uniform_buffer.destroy();
+        self.relief_uniform_buffer.destroy();
+    }
 }
 
 struct GroundWaterTile {
@@ -448,6 +555,16 @@ struct GroundWaterTile {
     cached_center_lift_world_z: f64,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for GroundWaterTile {
+    fn drop(&mut self) {
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+        self.tile_uniform_buffer.destroy();
+        self.relief_uniform_buffer.destroy();
+    }
 }
 
 struct RegisteredInstancedMesh {
@@ -458,11 +575,31 @@ struct RegisteredInstancedMesh {
     texture_group: wgpu::BindGroup,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for RegisteredInstancedMesh {
+    fn drop(&mut self) {
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+        if let Some(tex) = &self._texture {
+            tex.destroy();
+        }
+    }
 }
 
 enum KitInstanceStore {
     Storage(wgpu::Buffer),
     DataTexture(DataTextureBuffer),
+}
+
+impl Drop for KitInstanceStore {
+    fn drop(&mut self) {
+        match self {
+            Self::Storage(buf) => buf.destroy(),
+            Self::DataTexture(tex) => tex.destroy(),
+        }
+    }
 }
 
 struct InstancedBatch {
@@ -475,12 +612,20 @@ struct InstancedBatch {
     active_count: u32,
     has_wind: bool,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
 }
 
 struct SharedKitPalette {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for SharedKitPalette {
+    fn drop(&mut self) {
+        self._texture.destroy();
+    }
 }
 
 struct LoadedImmKitPack {
@@ -490,6 +635,7 @@ struct LoadedImmKitPack {
 
 fn create_kit_module_mesh_from_raw_bytes(
     device: &wgpu::Device,
+    counters: &Arc<GpuAllocCounters>,
     is_webgl2: bool,
     palette_id: String,
     vertex_bytes: &[u8],
@@ -551,6 +697,9 @@ fn create_kit_module_mesh_from_raw_bytes(
         (shared, None, index_offset, bytes)
     };
 
+    let buf_count = if index_buffer.is_some() { 2 } else { 1 };
+    let alloc_guard = GpuAllocGuard::new(counters, byte_size, buf_count, 0);
+
     Some(KitModuleMesh {
         palette_id,
         buffer,
@@ -563,6 +712,7 @@ fn create_kit_module_mesh_from_raw_bytes(
         night_index_count,
         byte_size,
         last_used_frame,
+        _alloc_guard: alloc_guard,
     })
 }
 
@@ -578,6 +728,16 @@ struct KitModuleMesh {
     night_index_count: u32,
     byte_size: u64,
     last_used_frame: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for KitModuleMesh {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        if let Some(ib) = &self.index_buffer {
+            ib.destroy();
+        }
+    }
 }
 
 impl KitModuleMesh {
@@ -637,6 +797,14 @@ struct KitTileInstances {
     cached_terrain_key: Option<(TileKey, u64)>,
     cached_center_lift_world_z: f64,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for KitTileInstances {
+    fn drop(&mut self) {
+        self.instance_buffer.destroy();
+        self.relief_uniform_buffer.destroy();
+    }
 }
 
 /// Per-frame draw schedule for one visible pack-building kit tile (post zoom-thinning & 600 m AABB cull).
@@ -678,6 +846,14 @@ struct DynamicMeshBuffer {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     byte_size: u64,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for DynamicMeshBuffer {
+    fn drop(&mut self) {
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -695,6 +871,7 @@ pub struct EndureWorldSubsystem {
     device: wgpu::Device,
     queue: wgpu::Queue,
     is_webgl2: bool,
+    alloc_counters: Arc<GpuAllocCounters>,
     env: EndureEnvironmentConfig,
     env_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -730,6 +907,7 @@ pub struct EndureWorldSubsystem {
     _facade_tex: wgpu::Texture,
     facade_view: wgpu::TextureView,
     building_textures_bytes: u64,
+    building_textures_guard: Option<GpuAllocGuard>,
     building_opaque_pipeline: wgpu::RenderPipeline,
     building_contact_pipeline: wgpu::RenderPipeline,
     building_shadow_pipeline: wgpu::RenderPipeline,
@@ -792,6 +970,7 @@ pub struct EndureWorldSubsystem {
     cloud_dome_ib: wgpu::Buffer,
     cloud_dome_index_count: u32,
     lightning_vb: Option<wgpu::Buffer>,
+    lightning_guard: Option<GpuAllocGuard>,
     lightning_vertex_count: u32,
 
     // Terrain-draped routes & 3D overlay volumes
@@ -1798,10 +1977,18 @@ impl EndureWorldSubsystem {
             cache: None,
         });
 
+        let alloc_counters = Arc::new(GpuAllocCounters::default());
+        let building_textures_guard = Some(GpuAllocGuard::new(
+            &alloc_counters,
+            pal_bytes + fac_bytes,
+            0,
+            2,
+        ));
         Self {
             device: device.clone(),
             queue: queue.clone(),
             is_webgl2,
+            alloc_counters,
             env,
             env_buffer,
             sampler,
@@ -1833,6 +2020,7 @@ impl EndureWorldSubsystem {
             _facade_tex: facade_tex,
             facade_view,
             building_textures_bytes: pal_bytes + fac_bytes,
+            building_textures_guard,
             building_opaque_pipeline,
             building_contact_pipeline,
             building_shadow_pipeline,
@@ -1887,6 +2075,7 @@ impl EndureWorldSubsystem {
             cloud_dome_ib,
             cloud_dome_index_count: dome_i.len() as u32,
             lightning_vb: None,
+            lightning_guard: None,
             lightning_vertex_count: 0,
             overlay_camera_buffer,
             overlay_camera_group,
@@ -1956,11 +2145,19 @@ impl EndureWorldSubsystem {
             create_srgb_texture_no_mips(&self.device, &self.queue, "endure palette", palette_rgba, pal_w, pal_h);
         let (fac_tex, fac_view, fac_bytes) =
             create_srgb_straight_alpha_mipmapped_texture(&self.device, &self.queue, "endure facade atlas v2", facade_rgba, fac_w, fac_h);
+        self._palette_tex.destroy();
+        self._facade_tex.destroy();
         self._palette_tex = pal_tex;
         self.palette_view = pal_view;
         self._facade_tex = fac_tex;
         self.facade_view = fac_view;
         self.building_textures_bytes = pal_bytes + fac_bytes;
+        self.building_textures_guard = Some(GpuAllocGuard::new(
+            &self.alloc_counters,
+            self.building_textures_bytes,
+            0,
+            2,
+        ));
         self.building_camera_world_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
@@ -2063,6 +2260,10 @@ impl EndureWorldSubsystem {
             + ENDURE_BUILDING_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_BUILDING_VERTEX_FLOATS);
         let anchor_len = (building_anchors.len() / 6) * 6;
+        let buf_count = 3u32
+            + u32::from(opaque_index_buffer.is_some())
+            + u32::from(contact_index_buffer.is_some());
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, buf_count, 0);
         self.building_tiles.insert(
             key.clone(),
             ProceduralBuildingTile {
@@ -2084,12 +2285,14 @@ impl EndureWorldSubsystem {
                 cached_lift_max_m: 0.0,
                 relief_uniform_buffer,
                 _relief_lifts_store: None,
+                _relief_lifts_guard: None,
                 relief_bind_group: None,
                 local_aabb,
                 cpu_vertices: vertices.to_vec(),
                 cpu_opaque_indices: opaque_indices.to_vec(),
                 byte_size,
                 last_used: self.building_lru_clock,
+                _alloc_guard: alloc_guard,
             },
         );
 
@@ -2165,6 +2368,7 @@ impl EndureWorldSubsystem {
             + TILE_UNIFORM_BYTES
             + ENDURE_SURFACE_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_WATER_VERTEX_FLOATS);
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 4, 0);
         self.water_tiles.insert(
             key,
             GroundWaterTile {
@@ -2181,6 +2385,7 @@ impl EndureWorldSubsystem {
                 cached_center_lift_world_z: 0.0,
                 local_aabb,
                 byte_size,
+                _alloc_guard: alloc_guard,
             },
         );
     }
@@ -2231,6 +2436,8 @@ impl EndureWorldSubsystem {
         };
         let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + tex_bytes;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_KIT_VERTEX_FLOATS);
+        let tex_count = u32::from(tex_opt.is_some());
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, tex_count);
         self.instanced_meshes.insert(
             asset_id,
             RegisteredInstancedMesh {
@@ -2241,6 +2448,7 @@ impl EndureWorldSubsystem {
                 texture_group,
                 local_aabb,
                 byte_size,
+                _alloc_guard: alloc_guard,
             },
         );
     }
@@ -2282,6 +2490,11 @@ impl EndureWorldSubsystem {
             });
             (KitInstanceStore::Storage(instance_buffer), instance_group, byte_size)
         };
+        let (buf_c, tex_c) = match &instance_store {
+            KitInstanceStore::Storage(_) => (1, 0),
+            KitInstanceStore::DataTexture(_) => (0, 1),
+        };
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, buf_c, tex_c);
         self.content_version = self.content_version.wrapping_add(1);
         let n = instances.len();
         self.instanced_batches.insert(
@@ -2296,6 +2509,7 @@ impl EndureWorldSubsystem {
                 active_count: 0,
                 has_wind,
                 byte_size,
+                _alloc_guard: alloc_guard,
             },
         );
     }
@@ -2329,12 +2543,14 @@ impl EndureWorldSubsystem {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.palette_sampler) },
             ],
         });
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 0, 1);
         self.kit_palettes.insert(
             palette_id,
             SharedKitPalette {
                 _texture: tex,
                 bind_group,
                 byte_size,
+                _alloc_guard: alloc_guard,
             },
         );
     }
@@ -2360,6 +2576,7 @@ impl EndureWorldSubsystem {
         let last_used_frame = self.kit_module_clock;
         let Some(mesh) = create_kit_module_mesh_from_raw_bytes(
             &self.device,
+            &self.alloc_counters,
             self.is_webgl2,
             palette_id,
             vertex_bytes,
@@ -2439,6 +2656,7 @@ impl EndureWorldSubsystem {
         let last_used_frame = self.kit_module_clock + 1;
         let Some(mesh) = create_kit_module_mesh_from_raw_bytes(
             &self.device,
+            &self.alloc_counters,
             self.is_webgl2,
             palette_id,
             vertex_bytes,
@@ -2649,6 +2867,7 @@ impl EndureWorldSubsystem {
             contents: &[0u8; ENDURE_SURFACE_RELIEF_UNIFORM_BYTES as usize],
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, 0);
         self.content_version = self.content_version.wrapping_add(1);
         self.kit_tiles.insert(
             tile_key,
@@ -2667,6 +2886,7 @@ impl EndureWorldSubsystem {
                 cached_terrain_key: None,
                 cached_center_lift_world_z: 0.0,
                 byte_size,
+                _alloc_guard: alloc_guard,
             },
         );
         if replaced.is_some() {
@@ -2733,12 +2953,85 @@ impl EndureWorldSubsystem {
         self.weather = weather;
     }
 
-    /// Returns `true` when dynamic weather, water animation, or wind sway requires continuous frames.
-    pub fn needs_continuous_redraw(&self) -> bool {
+    /// Returns `true` when ambient animated effects (water waves, clouds/weather, wind sway,
+    /// or draped route glow) exist. Used by the 3-tier render-on-demand policy (20 fps idle -> 0 fps after 10 s).
+    pub fn has_ambient_animation(&self) -> bool {
         self.weather.is_animating()
             || !self.water_tiles.is_empty()
             || self.instanced_batches.values().any(|b| b.has_wind)
             || !self.routes.is_empty()
+    }
+
+    /// Returns `true` when dynamic weather, water animation, or wind sway requires continuous frames.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.has_ambient_animation()
+    }
+
+    /// Returns a shareable handle to this subsystem's live GPU allocation counters.
+    pub fn alloc_counters(&self) -> Arc<GpuAllocCounters> {
+        Arc::clone(&self.alloc_counters)
+    }
+
+    /// Releases all dynamic GPU resources owned by `EndureWorldSubsystem` (buildings, water,
+    /// kits, props, routes, volumes, lightning) and resets custom building textures to fallback.
+    pub fn clear(&mut self) {
+        self.building_tiles.clear();
+        self.water_tiles.clear();
+        self.instanced_meshes.clear();
+        self.instanced_batches.clear();
+        self.kit_palettes.clear();
+        self.kit_modules.clear();
+        self.kit_module_refcounts.clear();
+        self.kit_modules_drawn_this_frame.clear();
+        self.kit_immkit_packs.clear();
+        self.kit_tiles.clear();
+        self.kit_tile_draws.clear();
+        self.kit_tile_uniform_slot_count = 0;
+        self.kit_drawn_instances_last_frame = 0;
+        self.routes.clear();
+        self.route_mesh = None;
+        self.volumes.clear();
+        self.volume_mesh = None;
+        if let Some(vb) = self.lightning_vb.take() {
+            vb.destroy();
+        }
+        self.lightning_guard = None;
+        self.lightning_vertex_count = 0;
+        self.weather = EndureWeatherConfig::default();
+        self.last_camera = None;
+        self.has_flat_frame = false;
+        self.content_version = self.content_version.wrapping_add(1);
+
+        // Reset custom building textures back to 1x1 fallbacks so large atlases are freed immediately.
+        let (pal_tex, pal_view, pal_bytes) =
+            create_srgb_texture_no_mips(&self.device, &self.queue, "endure palette fallback", &[210, 210, 215, 255], 1, 1);
+        let (fac_tex, fac_view, fac_bytes) =
+            create_srgb_straight_alpha_mipmapped_texture(&self.device, &self.queue, "endure facade fallback", &[200, 200, 200, 0], 1, 1);
+        self._palette_tex.destroy();
+        self._facade_tex.destroy();
+        self._palette_tex = pal_tex;
+        self.palette_view = pal_view;
+        self._facade_tex = fac_tex;
+        self.facade_view = fac_view;
+        self.building_textures_bytes = pal_bytes + fac_bytes;
+        self.building_textures_guard = Some(GpuAllocGuard::new(
+            &self.alloc_counters,
+            self.building_textures_bytes,
+            0,
+            2,
+        ));
+        self.building_camera_world_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+        );
+        self.building_camera_near_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_near_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+        );
+        self.building_camera_far_group = Self::make_building_camera_group(
+            &self.device, &self.building_camera_layout, &self.building_camera_far_buffer, &self.env_buffer,
+            &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+        );
     }
 
     /// Sets terrain-draped 3D route ribbons.
@@ -2785,6 +3078,7 @@ impl EndureWorldSubsystem {
                 let vb = f32_slice_as_bytes(&all_v);
                 let ib = u32_slice_as_bytes(&all_i);
                 let byte_size = (vb.len() + ib.len()) as u64;
+                let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, 0);
                 self.route_mesh = Some(DynamicMeshBuffer {
                     vertex_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("endure draped routes vb"),
@@ -2798,6 +3092,7 @@ impl EndureWorldSubsystem {
                     }),
                     index_count: all_i.len() as u32,
                     byte_size,
+                    _alloc_guard: alloc_guard,
                 });
             }
         }
@@ -2823,6 +3118,7 @@ impl EndureWorldSubsystem {
                 let vb = f32_slice_as_bytes(&all_v);
                 let ib = u32_slice_as_bytes(&all_i);
                 let byte_size = (vb.len() + ib.len()) as u64;
+                let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, 0);
                 self.volume_mesh = Some(DynamicMeshBuffer {
                     vertex_buffer: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("endure overlay volumes vb"),
@@ -2836,6 +3132,7 @@ impl EndureWorldSubsystem {
                     }),
                     index_count: all_i.len() as u32,
                     byte_size,
+                    _alloc_guard: alloc_guard,
                 });
             }
         }
@@ -2972,6 +3269,10 @@ impl EndureWorldSubsystem {
                     });
                     (EndureBuildingLiftsStore::Storage(buf), bg)
                 };
+                let (lift_bytes, lift_bufs, lift_texs) = match &store {
+                    EndureBuildingLiftsStore::Storage(buf) => (buf.size(), 1u32, 0u32),
+                    EndureBuildingLiftsStore::DataTexture(tex) => (tex.byte_size(), 0u32, 1u32),
+                };
                 btile.cached_lifts = lifts;
                 btile.cached_terrain_key = Some(terrain_key);
                 btile.cached_subrect = rview.subrect;
@@ -2979,6 +3280,12 @@ impl EndureWorldSubsystem {
                 btile.cached_lift_min_m = min_m;
                 btile.cached_lift_max_m = max_m;
                 btile._relief_lifts_store = Some(store);
+                btile._relief_lifts_guard = Some(GpuAllocGuard::new(
+                    &self.alloc_counters,
+                    lift_bytes,
+                    lift_bufs,
+                    lift_texs,
+                ));
                 btile.relief_bind_group = Some(bind_group);
             }
             write_building_relief_uniform(
@@ -3323,6 +3630,9 @@ impl EndureWorldSubsystem {
             + kit_tile_instance_bytes
             + props_and_other_bytes;
 
+        let live = self.alloc_counters.snapshot();
+        let tile_count = (self.building_tiles.len() + self.water_tiles.len() + self.kit_tiles.len()) as u32;
+
         EndureGpuStats {
             building_and_water_bytes,
             kit_palette_bytes,
@@ -3338,6 +3648,11 @@ impl EndureWorldSubsystem {
             kit_module_refcounted_count,
             props_and_other_bytes,
             total_bytes,
+            gpu_memory_bytes: total_bytes,
+            buffer_count: live.buffer_count,
+            texture_count: live.texture_count,
+            tile_count,
+            frame_count: 0,
         }
     }
 
@@ -4016,18 +4331,34 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     }
                 }
                 if bolt_v.is_empty() {
-                    self.lightning_vb = None;
+                    if let Some(vb) = self.lightning_vb.take() {
+                        vb.destroy();
+                    }
+                    self.lightning_guard = None;
                     self.lightning_vertex_count = 0;
                 } else {
+                    if let Some(vb) = self.lightning_vb.take() {
+                        vb.destroy();
+                    }
+                    let bolt_bytes = f32_slice_as_bytes(&bolt_v);
                     self.lightning_vertex_count = (bolt_v.len() / 4) as u32;
+                    self.lightning_guard = Some(GpuAllocGuard::new(
+                        &self.alloc_counters,
+                        bolt_bytes.len() as u64,
+                        1,
+                        0,
+                    ));
                     self.lightning_vb = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("endure lightning vb"),
-                        contents: &f32_slice_as_bytes(&bolt_v),
+                        contents: &bolt_bytes,
                         usage: wgpu::BufferUsages::VERTEX,
                     }));
                 }
             } else {
-                self.lightning_vb = None;
+                if let Some(vb) = self.lightning_vb.take() {
+                    vb.destroy();
+                }
+                self.lightning_guard = None;
                 self.lightning_vertex_count = 0;
             }
         }
@@ -4367,7 +4698,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
                 // 4. Cloud strata dome
-                if self.weather.cloud_cover > 0.02 {
+                if self.weather.cloud_cover > 0.01 {
                     pass.set_pipeline(&self.cloud_pipeline);
                     pass.set_bind_group(0, &self.weather_camera_group, &[]);
                     pass.set_vertex_buffer(0, self.cloud_dome_vb.slice(..));
@@ -4396,6 +4727,50 @@ impl RenderSubsystem for EndureWorldSubsystem {
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for EndureWorldSubsystem {
+    fn drop(&mut self) {
+        self.building_tiles.clear();
+        self.water_tiles.clear();
+        self.instanced_meshes.clear();
+        self.instanced_batches.clear();
+        self.kit_palettes.clear();
+        self.kit_modules.clear();
+        self.kit_module_refcounts.clear();
+        self.kit_modules_drawn_this_frame.clear();
+        self.kit_immkit_packs.clear();
+        self.kit_tiles.clear();
+        self.kit_tile_draws.clear();
+        self.routes.clear();
+        self.route_mesh = None;
+        self.volumes.clear();
+        self.volume_mesh = None;
+        if let Some(vb) = self.lightning_vb.take() {
+            vb.destroy();
+        }
+        self.lightning_guard = None;
+        self.building_textures_guard = None;
+        self._palette_tex.destroy();
+        self._facade_tex.destroy();
+        self._white_tex.destroy();
+        self._relief_zero_tex.destroy();
+        self.env_buffer.destroy();
+        self._empty_building_relief_uniform.destroy();
+        self._empty_surface_relief_uniform.destroy();
+        self.building_camera_world_buffer.destroy();
+        self.building_camera_near_buffer.destroy();
+        self.building_camera_far_buffer.destroy();
+        self.kit_camera_world_buffer.destroy();
+        self.kit_camera_near_buffer.destroy();
+        self.kit_camera_far_buffer.destroy();
+        self.kit_tile_uniforms_buf.destroy();
+        self.water_camera_buffer.destroy();
+        self.weather_camera_buffer.destroy();
+        self.cloud_dome_vb.destroy();
+        self.cloud_dome_ib.destroy();
+        self.overlay_camera_buffer.destroy();
     }
 }
 

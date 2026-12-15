@@ -26,7 +26,7 @@ pub use immkit::{
 };
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
-pub use subsystem::EndureWorldSubsystem;
+pub use subsystem::{EndureWorldSubsystem, GpuAllocCounters, live_gpu_allocations};
 pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT,
@@ -37,10 +37,10 @@ pub use types::{
     ENDURE_KIT_TILE_SLOT_BYTES, ENDURE_KIT_TILE_VERTEX_FLOATS, ENDURE_KIT_TILE_VERTEX_STRIDE,
     ENDURE_KIT_VERTEX_FLOATS, ENDURE_KIT_VERTEX_STRIDE, ENDURE_SURFACE_RELIEF_UNIFORM_BYTES,
     ENDURE_WATER_VERTEX_FLOATS, ENDURE_WATER_VERTEX_STRIDE, EndureDrapedRoute,
-    EndureEnvironmentConfig, EndureGpuStats, EndureGroundContactReport, EndureGroundContactSample,
-    EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt, EndureOverlayVolume,
-    EndureOverlayVolumeKind, EndurePickKind, EndurePickResult, EndurePrecipSpecies,
-    EndureWeatherConfig, KitTileRange,
+    EndureEnvironmentConfig, EndureGpuLiveAllocations, EndureGpuStats, EndureGroundContactReport,
+    EndureGroundContactSample, EndureInstanceInput, EndureKitBuildingPickSpan, EndureLightningBolt,
+    EndureOverlayVolume, EndureOverlayVolumeKind, EndurePickKind, EndurePickResult,
+    EndurePrecipSpecies, EndureWeatherConfig, KitTileRange,
 };
 pub use types2d::{
     EndureCircle2D, EndureMvtRouteHit, EndureMvtRouteOverlayConfig, EndurePin2D, EndurePolygon2D,
@@ -2050,5 +2050,325 @@ mod tests {
             assert!(engine.remove_scene_model(7));
             assert_eq!(engine.scene_model_local_bounds(7), None);
         }
+    }
+
+    fn seed_fayette_arms_world(engine: &mut crate::engine::MapEngine) {
+        let lat = 37.40458;
+        let lng = -122.11191;
+        engine
+            .set_camera_position(lat, lng, 16.0, 180.0_f64.to_radians(), 55.0_f64.to_radians())
+            .expect("Fayette Arms camera");
+
+        // Custom building textures (16x16 palette + 32x32 mipmapped facade)
+        let pal = vec![190u8; 16 * 16 * 4];
+        let fac = vec![210u8; 32 * 32 * 4];
+        engine.set_procedural_building_textures(&pal, 16, 16, &fac, 32, 32);
+
+        // Procedural building tile
+        let bv = |x: f32, y: f32, z: f32| -> [f32; ENDURE_BUILDING_VERTEX_FLOATS] {
+            [x, y, z, 0.0, 0.0, 1.0, 0.5, 0.5, -1.0, 0.0, 0.42, 1.0, 3.0, 0.0]
+        };
+        let mut b_verts = Vec::new();
+        b_verts.extend_from_slice(&bv(-15.0, -15.0, 14.0));
+        b_verts.extend_from_slice(&bv(15.0, -15.0, 14.0));
+        b_verts.extend_from_slice(&bv(15.0, 15.0, 14.0));
+        b_verts.extend_from_slice(&bv(-15.0, 15.0, 14.0));
+        engine.upsert_procedural_building_tile_with_anchors(
+            "15/5269/12708".to_owned(),
+            lat,
+            lng,
+            &b_verts,
+            &[0, 1, 2, 0, 2, 3],
+            &[0, 1, 2],
+            &[0.0, 0.0, -15.0, -15.0, 15.0, 15.0],
+            64 * 1024 * 1024,
+        );
+
+        // Pack-building kit palette + module + tile instances
+        let kit_pal = vec![180u8; 32 * 32 * 4];
+        engine.set_kit_palette_rgba("mv-pack".to_owned(), &kit_pal, 32, 32);
+        let kit_verts: Vec<f32> = vec![
+            -4.0, -4.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25,
+             4.0, -4.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.25,
+             0.0,  4.0, 8.0, 0.0, 0.0, 1.0, 0.50, 0.75,
+        ];
+        engine.register_kit_module(
+            "mv-pack:gable".to_owned(),
+            "mv-pack".to_owned(),
+            &kit_verts,
+            &[0, 1, 2],
+            &[],
+        );
+        #[rustfmt::skip]
+        let kit_inst: [f32; 16] = [
+            1.0, 0.0, 0.0, 40.0,
+            0.0, 1.0, 0.0, 30.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.33, 0.0, 0.0,
+        ];
+        engine.upsert_kit_tile_instances(
+            "15/5269/12708".to_owned(),
+            lat,
+            lng,
+            &kit_inst,
+            vec![KitTileRange {
+                module_key: "mv-pack:gable".to_owned(),
+                first_instance: 0,
+                instance_count: 1,
+            }],
+        );
+
+        // Instanced prop mesh + wind-swaying batch
+        let prop_verts: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+             1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+             0.0,  1.0, 4.0, 0.0, 0.0, 1.0, 0.5, 1.0, 1.0,
+        ];
+        let prop_tex = vec![90u8, 160, 80, 255].repeat(16); // 4x4 RGBA
+        engine.register_instanced_mesh(
+            "fayette-tree".to_owned(),
+            &prop_verts,
+            &[0, 1, 2],
+            Some((&prop_tex, 4, 4)),
+        );
+        engine.set_instanced_batch(
+            "fayette-trees".to_owned(),
+            "fayette-tree".to_owned(),
+            vec![EndureInstanceInput {
+                lng: lng + 0.0002,
+                lat: lat - 0.0001,
+                flags: ENDURE_FLAG_WIND_ENABLED,
+                pick_id: 7001,
+                ..Default::default()
+            }],
+        );
+
+        // Ground water tile (Fayette Arms pool / creek)
+        let wv = |x: f32, y: f32| -> [f32; ENDURE_WATER_VERTEX_FLOATS] {
+            [x, y, 0.0, 0.0, 0.0, 1.0, 0.1, 0.4, 0.7, 44.0]
+        };
+        let mut w_verts = Vec::new();
+        w_verts.extend_from_slice(&wv(-25.0, -25.0));
+        w_verts.extend_from_slice(&wv(25.0, -25.0));
+        w_verts.extend_from_slice(&wv(0.0, 25.0));
+        engine.upsert_ground_water_tile(
+            "15/5269/12708".to_owned(),
+            lat,
+            lng,
+            &w_verts,
+            &[0, 1, 2],
+        );
+
+        // Clouds (cloud_cover > 0.01) + draped route + overlay volume
+        engine.set_weather_state(EndureWeatherConfig {
+            cloud_cover: 0.25,
+            ..Default::default()
+        });
+        engine.set_draped_routes(vec![EndureDrapedRoute {
+            id: "fayette-loop".to_owned(),
+            points: vec![[lng - 0.0002, lat - 0.0002, 1.0], [lng + 0.0002, lat + 0.0002, 1.0]],
+            width_m: 4.0,
+            color_rgba: [0.2, 0.8, 1.0, 0.9],
+            active_progress: 0.5,
+            elev_offset_m: 1.0,
+        }]);
+        engine.set_overlay_volumes(vec![EndureOverlayVolume {
+            id: "fayette-aqi".to_owned(),
+            kind: EndureOverlayVolumeKind::AqiColumn,
+            ring_lng_lat: Vec::new(),
+            center_lng_lat: [lng, lat],
+            base_elev_m: 0.0,
+            height_m: 30.0,
+            radius_m: 8.0,
+            color_rgba: [0.2, 0.7, 0.4, 0.4],
+        }]);
+    }
+
+    #[test]
+    fn fayette_arms_30s_idle_render_on_demand_before_vs_after() {
+        use crate::render_policy::{RenderDemandInputs, RenderDemandPolicy, RenderDemandTier};
+
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+
+        println!();
+        println!("### Fayette Arms 30 s Idle Render-on-Demand Proof (Before vs After)");
+        println!("| Mode | Policy | 0..10 s Frames | 10..30 s Frames | Total 30 s Frames | Avg 30 s FPS | Post-10 s FPS | Surface Detached Frames |");
+        println!("|------|--------|----------------|-----------------|-------------------|--------------|---------------|-------------------------|");
+
+        for is_webgl2 in [false, true] {
+            let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                256, 256, &tiles, &settings, is_webgl2,
+            ))
+            .expect("offscreen engine");
+            seed_fayette_arms_world(&mut engine);
+            // Settle initial frame before starting 30 s idle measurement.
+            engine.set_frame_time(Some(0.0));
+            engine.render().expect("initial settle frame");
+            let base_frames = engine.frame_count();
+            assert!(engine.has_ambient_animation(), "Fayette Arms has water + wind + clouds");
+            assert!(engine.needs_continuous_redraw());
+
+            // BEFORE policy: always drew on every 60 Hz vsync while `needs_continuous_redraw()` was true.
+            let dt = 1.0 / 60.0;
+            let mut before_0_10 = 0u32;
+            let mut before_10_30 = 0u32;
+            for tick in 0..1800u32 {
+                let t = f64::from(tick) * dt;
+                if engine.needs_continuous_redraw() {
+                    if t < 10.0 - 1e-6 {
+                        before_0_10 += 1;
+                    } else {
+                        before_10_30 += 1;
+                    }
+                }
+            }
+            let before_total = before_0_10 + before_10_30;
+            assert_eq!(before_total, 1800);
+
+            // AFTER policy: 3-tier RenderDemandPolicy driving real `engine.render()` calls.
+            let mut policy = RenderDemandPolicy::new(0.0);
+            // Simulate scene already settled right before t = 0.0 idle window begins.
+            let settle_inputs = RenderDemandInputs {
+                has_ambient_effects: engine.has_ambient_animation(),
+                ..Default::default()
+            };
+            let _ = policy.schedule_after_render(-0.05, settle_inputs);
+
+            let mut after_0_10 = 0u32;
+            let mut after_10_30 = 0u32;
+            for tick in 0..1800u32 {
+                let t = f64::from(tick) * dt;
+                let decision = policy.evaluate(
+                    t,
+                    RenderDemandInputs {
+                        camera_animating: false,
+                        gesture_active: false,
+                        avatar_animating: false,
+                        tiles_loading: false,
+                        tiles_fading: false,
+                        has_ambient_effects: engine.has_ambient_animation(),
+                    },
+                );
+                if decision.should_render_now {
+                    engine.set_frame_time(Some(t));
+                    engine.render().expect("throttled idle frame");
+                    if t < 10.0 - 1e-6 {
+                        after_0_10 += 1;
+                    } else {
+                        after_10_30 += 1;
+                    }
+                }
+            }
+            let after_total = after_0_10 + after_10_30;
+            let actual_gpu_frames = engine.frame_count() - base_frames;
+            assert_eq!(actual_gpu_frames, u64::from(after_total));
+            assert_eq!(after_0_10, 200, "20 fps for first 10 s idle");
+            assert_eq!(after_10_30, 0, "0 fps after 10 s idle");
+            assert_eq!(policy.tier(), RenderDemandTier::Paused);
+
+            // Verify detach_surface() (Android onPause / surfaceDestroyed) produces 0 GPU submissions.
+            let pre_detach_frames = engine.frame_count();
+            assert!(engine.detach_surface());
+            assert!(!engine.is_surface_attached());
+            for _ in 0..30 {
+                engine.render().expect("detached render is a zero-GPU no-op");
+            }
+            let detached_frames = engine.frame_count() - pre_detach_frames;
+            assert_eq!(detached_frames, 0, "zero GPU submissions while surface detached");
+
+            // Re-attach and confirm rendering resumes on wake.
+            engine.attach_offscreen_texture(256, 256);
+            assert!(engine.is_surface_attached());
+            policy.mark_activity(31.0);
+            let wake = policy.evaluate(31.0, settle_inputs);
+            assert!(wake.should_render_now);
+            assert_eq!(wake.tier, RenderDemandTier::Full);
+            engine.render().expect("resumed render");
+            assert_eq!(engine.frame_count(), pre_detach_frames + 1);
+
+            let label = if is_webgl2 { "WebGL2-mode" } else { "Native/Standard" };
+            println!(
+                "| {label} | Before (always 60 fps) | {before_0_10} | {before_10_30} | {before_total} | {:.2} | {:.2} | - |",
+                f64::from(before_total) / 30.0,
+                f64::from(before_10_30) / 20.0,
+            );
+            println!(
+                "| {label} | After (3-tier RoD) | {after_0_10} | {after_10_30} | {after_total} | {:.2} | {:.2} | {detached_frames} |",
+                f64::from(after_total) / 30.0,
+                f64::from(after_10_30) / 20.0,
+            );
+        }
+        println!();
+    }
+
+    #[test]
+    fn endure_10x_create_destroy_gpu_memory_leak_check() {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+
+        println!();
+        println!("### 10x Create/Destroy GPU Memory Leak Check (Standard + WebGL2-mode)");
+        println!("| Mode | Cycle | Loaded GPU Bytes | Loaded Buffers | Loaded Textures | Loaded Tiles | Frames | After Destroy Bytes | After Destroy Buffers | After Destroy Textures | Verdict |");
+        println!("|------|-------|------------------|----------------|-----------------|--------------|--------|---------------------|-----------------------|------------------------|---------|");
+
+        for is_webgl2 in [false, true] {
+            let label = if is_webgl2 { "WebGL2-mode" } else { "Native/Standard" };
+            let mut expected_loaded_bytes = None;
+            for cycle in 1..=10u32 {
+                let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                    192, 192, &tiles, &settings, is_webgl2,
+                ))
+                .expect("offscreen engine");
+                let counters = engine.endure_alloc_counters();
+
+                seed_fayette_arms_world(&mut engine);
+                engine.render().expect("cycle render 1");
+                engine.render().expect("cycle render 2");
+
+                let stats = engine.endure_gpu_stats();
+                let live_loaded = counters.snapshot();
+                assert!(stats.gpu_memory_bytes > 0, "cycle {cycle}: expected non-zero GPU memory");
+                assert!(stats.buffer_count > 0, "cycle {cycle}: expected non-zero buffer count");
+                assert!(stats.texture_count > 0, "cycle {cycle}: expected non-zero texture count");
+                assert!(stats.tile_count >= 3, "cycle {cycle}: expected >= 3 loaded tiles");
+                assert_eq!(stats.frame_count, 2, "cycle {cycle}: expected 2 rendered frames");
+                assert_eq!(live_loaded.buffer_count, stats.buffer_count);
+                assert_eq!(live_loaded.texture_count, stats.texture_count);
+
+                if let Some(prev) = expected_loaded_bytes {
+                    assert_eq!(
+                        stats.gpu_memory_bytes, prev,
+                        "{label} cycle {cycle}: loaded GPU bytes drifted ({} vs {prev})",
+                        stats.gpu_memory_bytes
+                    );
+                } else {
+                    expected_loaded_bytes = Some(stats.gpu_memory_bytes);
+                }
+
+                // Destroy the entire MapEngine and verify every GPU buffer/texture/byte counter returns to 0.
+                drop(engine);
+                let after = counters.snapshot();
+                println!(
+                    "| {label} | {cycle}/10 | {} | {} | {} | {} | {} | {} | {} | {} | PASS |",
+                    stats.gpu_memory_bytes,
+                    stats.buffer_count,
+                    stats.texture_count,
+                    stats.tile_count,
+                    stats.frame_count,
+                    after.bytes,
+                    after.buffer_count,
+                    after.texture_count,
+                );
+                assert_eq!(after.bytes, 0, "{label} cycle {cycle}: leaked GPU bytes");
+                assert_eq!(after.buffer_count, 0, "{label} cycle {cycle}: leaked GPU buffers");
+                assert_eq!(after.texture_count, 0, "{label} cycle {cycle}: leaked GPU textures");
+            }
+        }
+        println!();
     }
 }

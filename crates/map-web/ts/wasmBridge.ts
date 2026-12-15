@@ -22,6 +22,8 @@ export interface WasmRenderStats {
   readonly isLoading: boolean;
   readonly isFading: boolean;
   readonly needsContinuousRedraw: boolean;
+  readonly hasAmbientAnimation?: boolean;
+  readonly frameCount?: number;
   readonly spherical: boolean;
   readonly targetZoom: number;
   readonly reliefRevision: number;
@@ -33,6 +35,9 @@ export interface WasmMapEngine {
   resize(w: number, h: number, dpr: number): void;
   backend_name(): string;
   destroy(): void;
+  free?(): void;
+  frame_count?(): number;
+  has_ambient_animation?(): boolean;
   advance_animations(now_sec: number): boolean;
 
   set_style_bytes(bytes: Uint8Array): void;

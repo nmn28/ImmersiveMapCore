@@ -472,6 +472,8 @@ export interface ImmKitV2Directory {
   readonly entries: Readonly<Record<string, ImmKitV2DirEntry>>;
 }
 
+export type RenderDemandTier = 'full' | 'ambient20fps' | 'paused';
+
 export interface EndureGpuStats {
   readonly buildingAndWaterBytes: number;
   readonly kitPaletteBytes: number;
@@ -487,6 +489,11 @@ export interface EndureGpuStats {
   readonly kitModuleRefcountedCount: number;
   readonly propsAndOtherBytes: number;
   readonly totalBytes: number;
+  readonly gpuMemoryBytes: number;
+  readonly bufferCount: number;
+  readonly textureCount: number;
+  readonly tileCount: number;
+  readonly frameCount: number;
 }
 
 export type EndureInstanceCategory = 'prop' | 'tree' | 'kit' | 'landmark';

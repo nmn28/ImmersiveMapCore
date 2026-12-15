@@ -257,6 +257,12 @@ impl MapWebEngine {
             "needsContinuousRedraw",
             JsValue::from_bool(engine.needs_continuous_redraw()),
         );
+        set_prop(
+            &obj,
+            "hasAmbientAnimation",
+            JsValue::from_bool(engine.has_ambient_animation()),
+        );
+        set_prop(&obj, "frameCount", JsValue::from_f64(engine.frame_count() as f64));
         set_prop(&obj, "spherical", JsValue::from_bool(stats.spherical));
         set_prop(&obj, "targetZoom", JsValue::from_f64(f64::from(stats.target_zoom)));
         set_prop(
@@ -281,7 +287,22 @@ impl MapWebEngine {
     }
 
     pub fn destroy(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.clear_endure_resources();
+        }
         self.engine = None;
+    }
+
+    pub fn frame_count(&self) -> f64 {
+        self.engine
+            .as_ref()
+            .map_or(0.0, |e| e.frame_count() as f64)
+    }
+
+    pub fn has_ambient_animation(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(MapEngine::has_ambient_animation)
     }
 
     pub fn advance_animations(&mut self, _now_sec: f64) -> bool {

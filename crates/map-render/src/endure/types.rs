@@ -321,7 +321,7 @@ impl Default for EndureWeatherConfig {
 impl EndureWeatherConfig {
     pub fn is_animating(&self) -> bool {
         (self.precip_species != EndurePrecipSpecies::None && self.precip_intensity > 0.01)
-            || self.cloud_cover > 0.02
+            || self.cloud_cover > 0.01
             || self.lightning_flash > 0.01
             || !self.lightning_bolts.is_empty()
     }
@@ -417,6 +417,15 @@ pub struct KitTileRange {
     pub instance_count: u32,
 }
 
+/// Process-wide live dynamic GPU allocations owned by `EndureWorldSubsystem` instances.
+/// Used by leak tests and memory telemetry to verify create/destroy cycles return to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EndureGpuLiveAllocations {
+    pub bytes: u64,
+    pub buffer_count: u32,
+    pub texture_count: u32,
+}
+
 /// Separate-category resident GPU memory stats for `EndureWorldSubsystem`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EndureGpuStats {
@@ -439,4 +448,14 @@ pub struct EndureGpuStats {
     pub kit_module_refcounted_count: u32,
     pub props_and_other_bytes: u64,
     pub total_bytes: u64,
+    /// Total live GPU memory bytes (matches `total_bytes`, exposed as `gpuMemoryBytes` to clients).
+    pub gpu_memory_bytes: u64,
+    /// Live dynamic GPU buffer count across buildings, water, kits, props, and overlays.
+    pub buffer_count: u32,
+    /// Live dynamic GPU texture count across palettes, facades, props, and WebGL2 data textures.
+    pub texture_count: u32,
+    /// Total resident tile count (procedural buildings + water + kit tiles + basemap flat tiles).
+    pub tile_count: u32,
+    /// Total rendered GPU frames on this engine instance.
+    pub frame_count: u64,
 }

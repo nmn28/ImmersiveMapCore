@@ -21,6 +21,7 @@ import { ImmersiveMapSettings, type ImmersiveMapSettingsSource } from './setting
 import type {
   CameraBoundsInput,
   CameraFitBoundsOptions,
+  EndureGpuStats,
   EndureStylePreset,
   FrameEvent,
   ImmersiveMapBackend,
@@ -29,6 +30,7 @@ import type {
   ImmersiveMapPinTapEvent,
   ImmersiveMapSceneModelTapEvent,
   MapView,
+  RenderDemandTier,
 } from './types.js';
 import {
   ensureWasmLoaded,
@@ -185,6 +187,171 @@ const MATERIALIZE_BUDGET_MS = 6.0;
 const MAX_TILES_MATERIALIZED_PER_TICK = 3;
 const MAX_TERRAIN_MATERIALIZED_PER_TICK = 2;
 
+/** Target ambient idle frame rate (20 fps -> 50 ms interval). */
+export const IDLE_AMBIENT_FPS = 20;
+/** Minimum interval between ambient idle frames in milliseconds. */
+export const IDLE_AMBIENT_INTERVAL_MS = 50;
+/** Idle duration (ms) after which ambient rendering pauses completely to 0 fps. */
+export const IDLE_PAUSE_AFTER_MS = 10_000;
+
+export interface RenderDemandInputs {
+  readonly cameraAnimating: boolean;
+  readonly gestureActive: boolean;
+  readonly avatarAnimating: boolean;
+  readonly tilesLoading: boolean;
+  readonly tilesFading: boolean;
+  readonly hasAmbientEffects: boolean;
+}
+
+export interface RenderScheduleDecision {
+  readonly tier: RenderDemandTier;
+  readonly shouldRenderNow: boolean;
+  readonly nextFrameDelayMs: number | null;
+}
+
+/**
+ * 3-tier Render-on-Demand scheduler matching `map_render::RenderDemandPolicy`:
+ * - `full`: only while camera is moving/animating, gestures are active, avatar is actively animating, or tiles are loading/fading.
+ * - `ambient20fps`: idle < 10 s with ambient animated effects (water, clouds, wind, routes, location pulse) -> max 20 fps (50 ms interval).
+ * - `paused`: idle >= 10 s OR `document.hidden` / `webglcontextlost` -> 0 GPU frames until activity or resume.
+ */
+export class WebRenderDemandPolicy {
+  private lastActivityMs: number;
+  private lastRenderedMs: number | null = null;
+  private pausedExternal = false;
+  private dirty = true;
+  private currentTier: RenderDemandTier = 'full';
+
+  constructor(nowMs: number) {
+    this.lastActivityMs = nowMs;
+  }
+
+  get tier(): RenderDemandTier {
+    return this.currentTier;
+  }
+
+  get isPaused(): boolean {
+    return this.pausedExternal;
+  }
+
+  idleMs(nowMs: number): number {
+    return Math.max(0, nowMs - this.lastActivityMs);
+  }
+
+  markActivity(nowMs: number): void {
+    this.lastActivityMs = nowMs;
+    this.dirty = true;
+    if (!this.pausedExternal) {
+      this.currentTier = 'full';
+    }
+  }
+
+  setPaused(paused: boolean, nowMs: number): void {
+    const wasPaused = this.pausedExternal;
+    this.pausedExternal = paused;
+    if (paused) {
+      this.currentTier = 'paused';
+    } else if (wasPaused) {
+      this.lastActivityMs = nowMs;
+      this.lastRenderedMs = null;
+      this.dirty = true;
+      this.currentTier = 'full';
+    }
+  }
+
+  evaluate(nowMs: number, inputs: RenderDemandInputs): RenderScheduleDecision {
+    if (this.pausedExternal) {
+      this.currentTier = 'paused';
+      return { tier: 'paused', shouldRenderNow: false, nextFrameDelayMs: null };
+    }
+
+    const fullWork =
+      inputs.cameraAnimating ||
+      inputs.gestureActive ||
+      inputs.avatarAnimating ||
+      inputs.tilesLoading ||
+      inputs.tilesFading;
+
+    if (fullWork || this.dirty) {
+      this.lastActivityMs = nowMs;
+      this.lastRenderedMs = nowMs;
+      this.dirty = false;
+      this.currentTier = 'full';
+      const nextFrameDelayMs = fullWork
+        ? 0
+        : inputs.hasAmbientEffects
+          ? IDLE_AMBIENT_INTERVAL_MS
+          : null;
+      return { tier: 'full', shouldRenderNow: true, nextFrameDelayMs };
+    }
+
+    const idle = Math.max(0, nowMs - this.lastActivityMs);
+    if (idle + 1e-3 >= IDLE_PAUSE_AFTER_MS || !inputs.hasAmbientEffects) {
+      this.currentTier = 'paused';
+      return { tier: 'paused', shouldRenderNow: false, nextFrameDelayMs: null };
+    }
+
+    this.currentTier = 'ambient20fps';
+    const shouldRenderNow =
+      this.lastRenderedMs === null || nowMs - this.lastRenderedMs + 1e-3 >= IDLE_AMBIENT_INTERVAL_MS;
+
+    if (shouldRenderNow) {
+      this.lastRenderedMs = nowMs;
+      const nextIdle = nowMs + IDLE_AMBIENT_INTERVAL_MS - this.lastActivityMs;
+      const nextFrameDelayMs =
+        nextIdle + 1e-3 >= IDLE_PAUSE_AFTER_MS ? null : IDLE_AMBIENT_INTERVAL_MS;
+      return { tier: 'ambient20fps', shouldRenderNow: true, nextFrameDelayMs };
+    }
+
+    const elapsed = nowMs - (this.lastRenderedMs ?? nowMs);
+    const remaining = Math.min(
+      IDLE_AMBIENT_INTERVAL_MS,
+      Math.max(1, Math.ceil(IDLE_AMBIENT_INTERVAL_MS - elapsed)),
+    );
+    return { tier: 'ambient20fps', shouldRenderNow: false, nextFrameDelayMs: remaining };
+  }
+
+  scheduleAfterRender(nowMs: number, inputs: RenderDemandInputs): RenderScheduleDecision {
+    this.lastRenderedMs = nowMs;
+    this.dirty = false;
+
+    if (this.pausedExternal) {
+      this.currentTier = 'paused';
+      return { tier: 'paused', shouldRenderNow: false, nextFrameDelayMs: null };
+    }
+
+    const fullWork =
+      inputs.cameraAnimating ||
+      inputs.gestureActive ||
+      inputs.avatarAnimating ||
+      inputs.tilesLoading ||
+      inputs.tilesFading;
+
+    if (fullWork) {
+      this.lastActivityMs = nowMs;
+      this.currentTier = 'full';
+      return { tier: 'full', shouldRenderNow: true, nextFrameDelayMs: 0 };
+    }
+
+    const idle = Math.max(0, nowMs - this.lastActivityMs);
+    if (!inputs.hasAmbientEffects || idle + IDLE_AMBIENT_INTERVAL_MS + 1e-3 > IDLE_PAUSE_AFTER_MS) {
+      this.currentTier = 'paused';
+      return { tier: 'paused', shouldRenderNow: false, nextFrameDelayMs: null };
+    }
+
+    this.currentTier = 'ambient20fps';
+    return {
+      tier: 'ambient20fps',
+      shouldRenderNow: false,
+      nextFrameDelayMs: IDLE_AMBIENT_INTERVAL_MS,
+    };
+  }
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.hidden);
+}
+
 /**
  * Drop-in `ImmersiveMap` backed by `ImmersiveMapCore`'s unified Rust `map-render`
  * engine compiled to WebAssembly with automatic WebGPU -> WebGL2 fallback.
@@ -213,6 +380,9 @@ export class ImmersiveMap {
   private lastFrameSec = 0;
   private lastReliefRevision = 0;
   private rafId: number | null = null;
+  private ambientTimerId: ReturnType<typeof setTimeout> | null = null;
+  private readonly renderPolicy: WebRenderDemandPolicy;
+  private contextLost = false;
   private dirty = false;
   private destroyed = false;
   private activeFlightCompletion: CameraCompletion | null = null;
@@ -224,6 +394,8 @@ export class ImmersiveMap {
   private readonly layerTapListeners = new Set<(event: ImmersiveMapLayerTapEvent) => void>();
   private readonly sceneModelTapListeners = new Set<(event: ImmersiveMapSceneModelTapEvent) => void>();
   private readonly longPressListeners = new Set<(event: ImmersiveMapLongPressEvent) => void>();
+  private readonly contextLostListeners = new Set<(event: Event) => void>();
+  private readonly contextRestoredListeners = new Set<(event: Event) => void>();
 
   private resizeObserver: ResizeObserver | null = null;
   private readonly cleanupDomListeners: Array<() => void> = [];
@@ -358,14 +530,41 @@ export class ImmersiveMap {
     this.attachResizeObserver();
     this.attachGestures();
 
-    this.lastFrameSec = performance.now() / 1000;
+    const initNowMs = performance.now();
+    this.renderPolicy = new WebRenderDemandPolicy(initNowMs);
+    this.lastFrameSec = initNowMs / 1000;
     this.lastReliefRevision = this.engine.relief_revision();
-    this.requestFrame();
+    this.attachLifecycleListeners();
+    if (!isDocumentHidden()) {
+      this.requestFrame();
+    } else {
+      this.renderPolicy.setPaused(true, initNowMs);
+    }
   }
 
   /** Active GPU backend (`"webgpu"` or `"webgl2"`). */
   get backendName(): string {
     return this.engine?.backend_name() ?? 'destroyed';
+  }
+
+  /** Total GPU frames rendered by this map instance. */
+  get frameCount(): number {
+    return this.engine?.frame_count?.() ?? this.frameNumber;
+  }
+
+  /** Current 3-tier render-on-demand state (`'full'`, `'ambient20fps'`, or `'paused'`). */
+  get renderTier(): RenderDemandTier {
+    return this.renderPolicy.tier;
+  }
+
+  /** Whether the underlying WebGL2 context is currently lost. */
+  get isContextLost(): boolean {
+    return this.contextLost;
+  }
+
+  /** Live GPU memory, buffer, texture, tile, and frame counters. */
+  getGpuStats(): EndureGpuStats {
+    return this.endure.getGpuStats();
   }
 
   get settings(): ImmersiveMapSettings {
@@ -456,6 +655,22 @@ export class ImmersiveMap {
     };
   }
 
+  /** Subscribes to WebGL2 `webglcontextlost` events on the map canvas. */
+  onContextLost(listener: (event: Event) => void): () => void {
+    this.contextLostListeners.add(listener);
+    return () => {
+      this.contextLostListeners.delete(listener);
+    };
+  }
+
+  /** Subscribes to WebGL2 `webglcontextrestored` events on the map canvas. */
+  onContextRestored(listener: (event: Event) => void): () => void {
+    this.contextRestoredListeners.add(listener);
+    return () => {
+      this.contextRestoredListeners.delete(listener);
+    };
+  }
+
   projectCoordinate(coord: {
     readonly lng: number;
     readonly lat: number;
@@ -489,9 +704,42 @@ export class ImmersiveMap {
     return { lng: geo[0], lat: geo[1] };
   }
 
+  private cancelScheduledTicks(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.ambientTimerId !== null) {
+      clearTimeout(this.ambientTimerId);
+      this.ambientTimerId = null;
+    }
+  }
+
+  private scheduleAmbientTick(delayMs: number): void {
+    if (this.destroyed || !this.engine || this.contextLost || isDocumentHidden()) return;
+    if (this.rafId !== null || this.ambientTimerId !== null) return;
+    this.ambientTimerId = setTimeout(() => {
+      this.ambientTimerId = null;
+      if (this.destroyed || !this.engine || this.contextLost || isDocumentHidden()) return;
+      if (this.rafId === null) {
+        this.rafId = requestAnimationFrame(this.tick);
+      }
+    }, Math.max(1, Math.round(delayMs)));
+  }
+
   requestFrame(): void {
     if (this.destroyed || !this.engine) return;
+    const nowMs = performance.now();
+    this.renderPolicy.markActivity(nowMs);
     this.dirty = true;
+    if (this.contextLost || isDocumentHidden()) {
+      this.cancelScheduledTicks();
+      return;
+    }
+    if (this.ambientTimerId !== null) {
+      clearTimeout(this.ambientTimerId);
+      this.ambientTimerId = null;
+    }
     if (this.rafId === null) {
       this.rafId = requestAnimationFrame(this.tick);
     }
@@ -500,10 +748,7 @@ export class ImmersiveMap {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.cancelScheduledTicks();
     this.resolveFlightCompletion(false);
     for (const p of this.activePointers.values()) {
       if (p.longPressTimer !== null) clearTimeout(p.longPressTimer);
@@ -526,13 +771,19 @@ export class ImmersiveMap {
     this.layerTapListeners.clear();
     this.sceneModelTapListeners.clear();
     this.longPressListeners.clear();
+    this.contextLostListeners.clear();
+    this.contextRestoredListeners.clear();
 
     this.workerPool?.dispose();
     this.workerPool = null;
     this.pendingMaterializations.length = 0;
 
-    this.engine?.destroy();
+    const eng = this.engine;
     this.engine = null;
+    if (eng) {
+      eng.destroy();
+      eng.free?.();
+    }
     if (this.canvas.parentElement === this.container) {
       this.container.removeChild(this.canvas);
     }
@@ -987,6 +1238,11 @@ export class ImmersiveMap {
   private readonly tick = (nowMs: number): void => {
     this.rafId = null;
     if (this.destroyed || !this.engine) return;
+    if (this.contextLost || isDocumentHidden()) {
+      this.renderPolicy.setPaused(true, nowMs);
+      this.cancelScheduledTicks();
+      return;
+    }
 
     const nowSec = nowMs / 1000;
     const dtSec = Math.min(0.1, Math.max(0.001, nowSec - this.lastFrameSec));
@@ -1003,7 +1259,7 @@ export class ImmersiveMap {
     this.flushMaterializations();
 
     const stats = this.engine.render();
-    this.frameNumber += 1;
+    this.frameNumber = stats.frameCount ?? this.frameNumber + 1;
 
     this.pumpWorkerJobs();
 
@@ -1037,18 +1293,84 @@ export class ImmersiveMap {
       for (const cb of this.frameListeners) cb(ev);
     }
 
-    if (
-      this.dirty ||
-      animating ||
-      this.pendingMaterializations.length > 0 ||
-      stats.isLoading ||
-      stats.isFading ||
-      stats.needsContinuousRedraw ||
-      this.endure.needsContinuousRendering
-    ) {
+    if (this.dirty) {
+      this.renderPolicy.markActivity(nowMs);
       this.rafId = requestAnimationFrame(this.tick);
+      return;
+    }
+
+    const decision = this.renderPolicy.scheduleAfterRender(nowMs, {
+      cameraAnimating: animating || this.flightActive,
+      gestureActive: this.activePointers.size > 0,
+      avatarAnimating: this.endure.isContinuousRenderingRequested,
+      tilesLoading:
+        stats.isLoading ||
+        this.pendingMaterializations.length > 0 ||
+        this.inFlightWorkerJobs > 0,
+      tilesFading: stats.isFading,
+      hasAmbientEffects: stats.hasAmbientAnimation ?? this.endure.hasAmbientAnimation,
+    });
+
+    if (decision.nextFrameDelayMs === 0) {
+      this.rafId = requestAnimationFrame(this.tick);
+    } else if (decision.nextFrameDelayMs !== null) {
+      this.scheduleAmbientTick(decision.nextFrameDelayMs);
     }
   };
+
+  // ── Internal: Visibility & WebGL2 Context Loss Recovery ───────────────────
+
+  private attachLifecycleListeners(): void {
+    const onVisibilityChange = () => {
+      if (this.destroyed) return;
+      const nowMs = performance.now();
+      const hidden = isDocumentHidden();
+      if (hidden) {
+        this.renderPolicy.setPaused(true, nowMs);
+        this.cancelScheduledTicks();
+      } else if (!this.contextLost) {
+        this.renderPolicy.setPaused(false, nowMs);
+        this.requestFrame();
+      }
+    };
+
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      if (this.destroyed) return;
+      this.contextLost = true;
+      this.renderPolicy.setPaused(true, performance.now());
+      this.cancelScheduledTicks();
+      for (const cb of this.contextLostListeners) cb(event);
+      this.endure._fireContextLost(event);
+    };
+
+    const onContextRestored = (event: Event) => {
+      if (this.destroyed) return;
+      this.contextLost = false;
+      const nowMs = performance.now();
+      const hidden = isDocumentHidden();
+      this.renderPolicy.setPaused(hidden, nowMs);
+      for (const cb of this.contextRestoredListeners) cb(event);
+      this.endure._fireContextRestored(event);
+      if (!hidden) {
+        this.requestFrame();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    this.canvas.addEventListener('webglcontextlost', onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+    this.cleanupDomListeners.push(() => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      this.canvas.removeEventListener('webglcontextlost', onContextLost);
+      this.canvas.removeEventListener('webglcontextrestored', onContextRestored);
+    });
+  }
 
   // ── Internal: ResizeObserver ──────────────────────────────────────────────
 

@@ -330,10 +330,11 @@ pub struct FrameStats {
     pub labels_on_roofs: usize,
 }
 
-/// Where the frames go: a window's surface, or a texture for a host with no window.
+/// Where the frames go: a window's surface, an offscreen texture, or detached (paused / surface destroyed).
 enum Target {
     Surface { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
     Texture(wgpu::Texture),
+    Detached,
 }
 
 pub struct MapEngine {
@@ -1751,14 +1752,100 @@ impl MapEngine {
         let other_2d = self.endure_2d.gpu_bytes();
         stats.props_and_other_bytes += other_2d;
         stats.total_bytes += other_2d;
+        stats.gpu_memory_bytes = stats.total_bytes;
+        stats.tile_count = stats.tile_count.saturating_add(self.flat_tiles.stats().resident as u32);
+        stats.frame_count = self.frame_number;
         stats
+    }
+
+    /// Returns a shareable handle to `EndureWorldSubsystem`'s live GPU allocation counters.
+    pub fn endure_alloc_counters(&self) -> std::sync::Arc<crate::endure::GpuAllocCounters> {
+        self.endure.alloc_counters()
+    }
+
+    /// Releases all dynamic Endure GPU resources (buildings, water, kits, props, routes, volumes).
+    pub fn clear_endure_resources(&mut self) {
+        self.endure.clear();
+    }
+
+    /// Total GPU frames rendered on this `MapEngine` instance.
+    pub fn frame_count(&self) -> u64 {
+        self.frame_number
+    }
+
+    /// Returns `true` when ambient animated effects (water waves, `cloud_cover > 0.01`,
+    /// precipitation, lightning, wind-swaying batches, draped routes, or pulsing user location)
+    /// are present. Used by the 3-tier render-on-demand policy (20 fps idle -> 0 fps after 10 s).
+    pub fn has_ambient_animation(&self) -> bool {
+        self.endure.has_ambient_animation() || self.endure_2d.needs_continuous_redraw()
     }
 
     /// Returns `true` when dynamic weather, water, wind sway, user-location pulse, or active routes require continuous redraws.
     pub fn needs_continuous_redraw(&self) -> bool {
-        self.endure.needs_continuous_redraw()
-            || self.endure_2d.needs_continuous_redraw()
-            || self.is_fading()
+        self.has_ambient_animation() || self.is_fading()
+    }
+
+    /// Detaches and drops any active `wgpu::Surface` (e.g. on Android `onPause` or `surfaceDestroyed`).
+    /// While detached, [`Self::render`] performs zero GPU submissions and returns immediately.
+    /// Returns `true` if a surface or offscreen texture was detached.
+    pub fn detach_surface(&mut self) -> bool {
+        let was_attached = !matches!(self.target, Target::Detached);
+        self.target = Target::Detached;
+        was_attached
+    }
+
+    /// Re-attaches a newly created `wgpu::Surface` (e.g. on Android `surfaceCreated` / `onResume`)
+    /// using the existing `wgpu::Device`, verifying surface format compatibility.
+    pub fn attach_surface(
+        &mut self,
+        adapter: &wgpu::Adapter,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), EngineError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut config = surface
+            .get_default_config(adapter, w, h)
+            .ok_or_else(|| EngineError::Surface("the adapter has no format for the new surface".to_owned()))?;
+        let caps = surface.get_capabilities(adapter);
+        if !caps.formats.contains(&self.formats.color) {
+            return Err(EngineError::Surface(format!(
+                "new surface does not support existing color format {:?}",
+                self.formats.color
+            )));
+        }
+        config.format = self.formats.color;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        surface.configure(&self.gpu.device, &config);
+        self.width = w;
+        self.height = h;
+        self.target = Target::Surface { surface, config };
+        Ok(())
+    }
+
+    /// Re-attaches an offscreen texture target after [`Self::detach_surface`] (primarily for lifecycle tests).
+    pub fn attach_offscreen_texture(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.width = w;
+        self.height = h;
+        self.target = Target::Texture(texture);
+    }
+
+    /// Whether a render target (`Surface` or offscreen `Texture`) is currently attached.
+    pub fn is_surface_attached(&self) -> bool {
+        !matches!(self.target, Target::Detached)
     }
 
     /// Configures the PMTiles 3D model archive URL (HTTP(S), `file://`, or local path).
@@ -2231,6 +2318,20 @@ impl MapEngine {
 
     /// Draws a frame and shows it.
     pub fn render(&mut self) -> Result<FrameStats, EngineError> {
+        if matches!(self.target, Target::Detached) {
+            // Surface is detached (e.g. Android onPause / surfaceDestroyed): zero GPU submissions.
+            return Ok(FrameStats {
+                tiles: 0,
+                target_zoom: 0,
+                coverage_version: 0,
+                tile_stats: TileStats::default(),
+                spherical: false,
+                labels_shown: 0,
+                road_names_shown: 0,
+                surface_names_shown: 0,
+                labels_on_roofs: 0,
+            });
+        }
         // Ingest newly decoded relief tiles before resolving view coverage & datum.
         self.flat_tiles.poll_relief(&self.gpu.queue);
         let camera_state = self.camera.camera_state();
@@ -2255,6 +2356,7 @@ impl MapEngine {
                 other => return Err(EngineError::Surface(format!("{other:?}"))),
             },
             Target::Texture(texture) => (None, texture.create_view(&wgpu::TextureViewDescriptor::default())),
+            Target::Detached => unreachable!("detached target handled before surface acquisition"),
         };
         // The GPU's far plane is far past the CPU's, which the coverage is cut by.
         let gpu_pv = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view);

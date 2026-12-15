@@ -106,6 +106,7 @@ impl DataTextureBuffer {
         if rows_needed > self.height {
             let new_height = rows_needed.next_power_of_two();
             let (texture, view) = Self::create_texture(device, &self.label, new_height);
+            self.texture.destroy();
             self.texture = texture;
             self.view = view;
             self.height = new_height;
@@ -143,6 +144,16 @@ impl DataTextureBuffer {
 
     pub fn byte_size(&self) -> u64 {
         (self.height as u64) * (DATA_TEX_ROW_BYTES as u64)
+    }
+
+    pub fn destroy(&self) {
+        self.texture.destroy();
+    }
+}
+
+impl Drop for DataTextureBuffer {
+    fn drop(&mut self) {
+        self.texture.destroy();
     }
 }
 
@@ -211,6 +222,7 @@ impl DynamicDrawBuffer {
         let mut recreated = false;
         if needed as u64 > self.buffer.size() {
             let new_slots = (count as u64).next_power_of_two().max(16);
+            self.buffer.destroy();
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&self.label),
                 size: new_slots * u64::from(self.stride),
@@ -228,5 +240,11 @@ impl DynamicDrawBuffer {
         }
         queue.write_buffer(&self.buffer, 0, &self.scratch);
         recreated
+    }
+}
+
+impl Drop for DynamicDrawBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
     }
 }

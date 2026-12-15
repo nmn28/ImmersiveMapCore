@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // requires: endure-common.wgsl
 
-// Procedural Endure water shader covering all 4 regimes:
+// Procedural Endure water shader covering all 4 water regimes + architectural pool trim:
 //   material_id = 16: Lake (2-cascade wind ripples + deep tint)
 //   material_id = 17: Pool (Snell-refracted 1.6m ceramic tile grid 0.28m, dual Voronoi caustics,
 //                     Beer-Lambert absorption, night underwater glow)
@@ -10,6 +10,8 @@
 //   material_id = 40/41: Ocean / Dynamic ocean (3 rotated wave cascades 160m/53m/17m,
 //                     crest emerald SSS, wind-scaled whitecap foam, Schlick Fresnel F0=0.02
 //                     physical sky reflection, GGX sun glint, moon shimmer)
+//   material_id = 43: PoolCoping (solid matte architectural stone border)
+//   material_id = 44: PoolTile (solid matte ceramic pool inner trim)
 // Plus procedural seasonal ice (Voronoi parallax cracks, glacial Beer-Lambert tint, snow blanket)
 // and outer distance feather (540m..860m).
 
@@ -121,6 +123,19 @@ fn ggxGlint(n: vec3f, v: vec3f, l: vec3f, roughness: f32) -> f32 {
     return d * ndl;
 }
 
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn linear_to_srgb(c: vec3f) -> vec3f {
+    return vec3f(
+        linear_to_srgb_channel(c.r),
+        linear_to_srgb_channel(c.g),
+        linear_to_srgb_channel(c.b),
+    );
+}
+
 @vertex
 fn vs_main(in: WaterVertexIn) -> WaterVertexOut {
     var worldPos4 = tile.model * vec4f(in.pos, 1.0);
@@ -154,11 +169,8 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     let uDusk = clamp(env.sunColorAndDusk.w, 0.0, 1.0);
     let t = env.fogParams.w;
     let snowDepth = clamp(env.fogParams.y, 0.0, 1.0);
+    let wetness = clamp(env.fogParams.z, 0.0, 1.0);
     let lightningFlash = max(env.fxParams.z, 0.0);
-
-    let windSpeed = max(env.waterParams1.x, 0.5);
-    let swellHeight = clamp(env.waterParams1.y, 0.0, 5.0);
-    let rainIntensity = clamp(env.waterParams1.z, 0.0, 1.0);
 
     let sunDir = normalize(env.sunDirAndNight.xyz);
     let viewVecWorld = camera.cameraPos.xyz - in.worldPos;
@@ -166,6 +178,42 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     let viewDir = viewVecWorld / max(distWorld, 1e-6);
     let metersPerUnit = select(1.0, camera.cameraPos.w, camera.cameraPos.w > 0.0);
     let camDist = distWorld * metersPerUnit;
+    let outerFeather = 1.0 - smoothstep(540.0, 860.0, camDist);
+
+    // Matte architectural stone coping (43) & ceramic pool tile (44):
+    // solid opaque shading from linear in.baseColor + worldNormal with directional sun,
+    // hemisphere ambient, subtle night readability floor, distance fog, and outer feather
+    // (no wave ripples, refraction, Fresnel reflection, or ice).
+    if (in.materialId == 43u || in.materialId == 44u) {
+        let n = normalize(in.worldNormal);
+        var albedo = in.baseColor;
+
+        let upMask = smoothstep(0.45, 0.85, n.z);
+        let snowFactor = select(0.0, clamp(snowDepth * upMask * 0.90, 0.0, 0.85), in.materialId == 43u);
+        albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
+        albedo *= (1.0 - 0.14 * wetness * (1.0 - snowFactor));
+
+        let ndotl = max(dot(n, sunDir), 0.0);
+        let hemi = 0.55 + 0.45 * n.z;
+        let direct = env.sunColorAndDusk.rgb * ndotl;
+        let ambient = env.ambientColorAndHour.rgb * hemi;
+        let flash = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(n.z, 0.0));
+
+        let dayLit = albedo * (ambient + direct + flash);
+
+        let nightFill = mix(vec3f(0.48, 0.55, 0.68), vec3f(0.76, 0.82, 0.92), hemi * 0.65 + ndotl * 0.35);
+        let nightLight = max(ambient + direct, nightFill * 0.65) + flash;
+        let nightAlbedo = mix(albedo * vec3f(0.28, 0.33, 0.44), vec3f(0.08, 0.11, 0.17), 0.20);
+        let nightLit = nightAlbedo * nightLight;
+
+        let litLinear = mix(dayLit, nightLit, uNight);
+        let fogged = endureDistanceFog(linear_to_srgb(litLinear), camDist, env);
+        return vec4f(fogged, outerFeather);
+    }
+
+    let windSpeed = max(env.waterParams1.x, 0.5);
+    let swellHeight = clamp(env.waterParams1.y, 0.0, 5.0);
+    let rainIntensity = clamp(env.waterParams1.z, 0.0, 1.0);
 
     let p = in.metrePos;
     let windDir = normalize(env.windVecAndPad.xy + vec2f(0.8, 0.6));
@@ -294,6 +342,5 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     }
 
     surfaceColor = endureDistanceFog(surfaceColor, camDist, env);
-    let outerFeather = 1.0 - smoothstep(540.0, 860.0, camDist);
     return vec4f(surfaceColor, outerFeather);
 }

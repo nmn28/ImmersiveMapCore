@@ -985,4 +985,393 @@ mod tests {
         assert!(engine.remove_scene_model(2));
         assert!(!engine.remove_scene_model(1));
     }
+
+    fn render_quantized_skinned_with_tiny_scales(is_webgl2: bool, light_dir_z: f32) -> [u8; 4] {
+        use crate::tiles::pipelines::{CAMERA_BYTES, GROUND_FOG_BYTES, SHADOW_BYTES};
+        use crate::tiles::buildings::TREE_FRAME_BYTES;
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("GPU adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("GPU device");
+
+        let parsed = parse_glb(&super::super::glb::test_helpers::quantized_skinned_glb())
+            .expect("parse quantized skinned GLB");
+        let prim = &parsed.primitives[0];
+
+        let standing_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test standing frame"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(CAMERA_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(GROUND_FOG_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(SHADOW_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(GROUND_FOG_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(TREE_FRAME_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let model_scale: f32 = 2.5e-8;
+        // Camera maps world (x, y, z) -> NDC (x / (0.6 * model_scale), z / (1.1 * model_scale), 0.5, 1.0)
+        // so the quantized triangle (after skinMat ~1.95 m tall and draw.model scale 2.5e-8) covers center pixels.
+        let sx = 1.0 / (0.6 * model_scale);
+        let sz = 1.0 / (1.1 * model_scale);
+        let cam_floats: [f32; 20] = [
+            // col 0       col 1           col 2           col 3
+            sx,  0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, sz,  0.0, 0.0,
+            0.0, 0.0, 0.5, 1.0,
+            // eye (vec3f) + pad
+            0.0, -10.0, 10.0, 0.0,
+        ];
+        let cam_bytes: Vec<u8> = cam_floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test cam"),
+            contents: &cam_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let fog_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test fog"),
+            contents: &[0u8; GROUND_FOG_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let tree_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test tree"),
+            contents: &[0u8; TREE_FRAME_BYTES as usize],
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        // Shadow uniform with strength = 0.8 and active near fade so sampleShadowFactor executes on worldNormal.
+        // uvMinimum > uvMaximum disables texture lookup while still running geometric self-shadowing (dot(N, L)).
+        let mut shadow_floats = [0.0f32; (SHADOW_BYTES / 4) as usize];
+        shadow_floats[17] = 1e5; // near.fadeStartDistance
+        shadow_floats[19] = 2e5; // near.fadeEndDistance
+        shadow_floats[20] = 2.0; // near.uvMinimum.x > uvMaximum.x => outside shadow window (mapVisibility = 1)
+        shadow_floats[21] = 2.0;
+        shadow_floats[22] = -1.0;
+        shadow_floats[23] = -1.0;
+        shadow_floats[28 + 20] = 2.0; // far disabled
+        shadow_floats[28 + 22] = -1.0;
+        // eyeAndStrength: camera above (+Z) so surface normal (0,0,+1) faces camera; strength = 0.8
+        shadow_floats[56] = 0.0;
+        shadow_floats[57] = -10.0;
+        shadow_floats[58] = 10.0;
+        shadow_floats[59] = 0.8;
+        // lightDirection
+        shadow_floats[60] = 0.0;
+        shadow_floats[61] = 0.0;
+        shadow_floats[62] = light_dir_z;
+        shadow_floats[63] = 0.0;
+        // tint
+        shadow_floats[64] = 0.0;
+        shadow_floats[65] = 0.0;
+        shadow_floats[66] = 0.0;
+        shadow_floats[67] = 1.0;
+        let shadow_bytes: Vec<u8> = shadow_floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let shadow_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test shadow"),
+            contents: &shadow_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test shadow map"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let standing_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test standing group"),
+            layout: &standing_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: fog_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: fog_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: tree_buf.as_entire_binding() },
+            ],
+        });
+
+        let formats = FrameFormats {
+            color: wgpu::TextureFormat::Rgba8Unorm,
+            world_depth_stencil: wgpu::TextureFormat::Depth24PlusStencil8,
+            overlay_depth: wgpu::TextureFormat::Depth32Float,
+        };
+        let mut subsystem = SceneModelSubsystem::new(
+            &device,
+            &queue,
+            formats,
+            (standing_layout, standing_group),
+            false,
+            is_webgl2,
+        );
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quantized skinned vertices"),
+            contents: &prim.vertex_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_bytes: Vec<u8> = prim.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quantized skinned indices"),
+            contents: &index_bytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // skinMat = T(-0.4875, -0.95, 0.0) * S(0.00011904762): exact quantized IBM scale ~0.000119.
+        let qs: f32 = 1.95 / 16380.0;
+        let skin_mat: [f32; 16] = [
+            qs,   0.0,  0.0, 0.0,
+            0.0,  qs,   0.0, 0.0,
+            0.0,  0.0,  qs,  0.0,
+            -0.4875, -0.95, 0.0, 1.0,
+        ];
+        // draw.model = Rx(+PI/2) * S(2.5e-8): maps glTF +Y (normal) -> map +Z, with worldUnitsPerMeter = 2.5e-8.
+        let draw_model: [f32; 16] = [
+            model_scale, 0.0,         0.0,         0.0,
+            0.0,         0.0,         model_scale, 0.0,
+            0.0,        -model_scale, 0.0,         0.0,
+            0.0,         0.0,         0.0,         1.0,
+        ];
+
+        let mut draw_bytes = Vec::with_capacity(SKINNED_SCENE_MODEL_DRAW_BYTES as usize);
+        for f in draw_model {
+            draw_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in [0.0f32, 0.0, 0.0, 0.0] {
+            draw_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in [0.0f32, 0.0, 1.0, 0.0] {
+            draw_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in prim.base_color {
+            draw_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for u in [0u32, 1u32, 0u32, 0u32] {
+            draw_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let joint_bytes: Vec<u8> = skin_mat.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+        match &mut subsystem.draws_store {
+            SkinnedDrawsStore::Storage(buf) => queue.write_buffer(buf, 0, &draw_bytes),
+            SkinnedDrawsStore::Dynamic(dyn_buf) => {
+                if dyn_buf.write_packed_records(&device, &queue, &draw_bytes) {
+                    subsystem.draws_group = SceneModelSubsystem::make_draws_group(
+                        &device,
+                        &subsystem.draws_layout,
+                        &subsystem.draws_store,
+                        &subsystem.joints_store,
+                    );
+                }
+            }
+        }
+        match &mut subsystem.joints_store {
+            JointsStore::Storage(buf) => queue.write_buffer(buf, 0, &joint_bytes),
+            JointsStore::DataTexture(tex) => {
+                if tex.write_bytes(&device, &queue, &joint_bytes) {
+                    subsystem.draws_group = SceneModelSubsystem::make_draws_group(
+                        &device,
+                        &subsystem.draws_layout,
+                        &subsystem.draws_store,
+                        &subsystem.joints_store,
+                    );
+                }
+            }
+        }
+
+        let size = 64u32;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test color"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test depth"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats.world_depth_stencil,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("quantized skinned test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&subsystem.pipeline_double_sided);
+            pass.set_bind_group(0, &subsystem.standing_group, &[]);
+            match &subsystem.draws_store {
+                SkinnedDrawsStore::Storage(_) => pass.set_bind_group(1, &subsystem.draws_group, &[]),
+                SkinnedDrawsStore::Dynamic(dyn_buf) => {
+                    pass.set_bind_group(1, &subsystem.draws_group, &[dyn_buf.offset_of(0)]);
+                }
+            }
+            pass.set_bind_group(2, &subsystem.white_texture_group, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..prim.indices.len() as u32, 0, 0..1);
+        }
+
+        let bytes_per_row = 256u32;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test readback"),
+            size: u64::from(bytes_per_row * size),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            color_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(size),
+                },
+            },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("map recv").expect("map ok");
+        let data = slice.get_mapped_range().expect("mapped range");
+        // Sample center pixel (32, 32) which lies well inside the rendered triangle.
+        let off = (32 * bytes_per_row + 32 * 4) as usize;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    }
+
+    #[test]
+    fn quantized_skinned_mesh_normal_does_not_underflow_on_webgpu_or_webgl2() {
+        for is_webgl2 in [false, true] {
+            let backend = if is_webgl2 { "WebGL2" } else { "WebGPU" };
+            // Sun overhead (+Z): matches transformed world normal (0, 0, +1) -> fully lit baseColor (0.9, 0.5, 0.2).
+            let lit = render_quantized_skinned_with_tiny_scales(is_webgl2, 1.0);
+            assert!(
+                lit[0] >= 210 && lit[1] >= 115 && lit[2] >= 40 && lit[3] == 255,
+                "{backend}: expected properly lit non-black pixel for skinMat scale=0.000119 & draw.model scale=2.5e-8, got {lit:?}"
+            );
+
+            // Sun below (-Z): back-lit normal (0, 0, +1) self-shadows smoothly without NaN/black collapse.
+            let shaded = render_quantized_skinned_with_tiny_scales(is_webgl2, -1.0);
+            assert!(
+                shaded[0] >= 130 && shaded[0] + 30 < lit[0] && shaded[3] == 255,
+                "{backend}: expected smooth self-shadowed pixel (non-black, darker than lit={lit:?}), got {shaded:?}"
+            );
+        }
+    }
 }

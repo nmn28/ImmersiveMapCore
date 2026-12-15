@@ -82,6 +82,12 @@ pub struct ParsedGlb {
     pub images: Vec<Option<DecodedImage>>,
     /// Number of joints in the primary skin (0 for unskinned assets).
     pub joint_count: usize,
+    /// Scene-space axis-aligned bounding box minimum across all primitives
+    /// (transformed by each mesh node's scene world matrix, including
+    /// `KHR_mesh_quantization` scale and translation on skinned nodes).
+    pub bounds_min: [f32; 3],
+    /// Scene-space axis-aligned bounding box maximum across all primitives.
+    pub bounds_max: [f32; 3],
 }
 
 #[derive(Deserialize)]
@@ -557,6 +563,17 @@ fn identity_mat4() -> [f64; 16] {
     ]
 }
 
+fn transform_point(m: &[f64; 16], p: [f32; 3]) -> [f32; 3] {
+    let x = f64::from(p[0]);
+    let y = f64::from(p[1]);
+    let z = f64::from(p[2]);
+    [
+        (m[0] * x + m[4] * y + m[8] * z + m[12]) as f32,
+        (m[1] * x + m[5] * y + m[9] * z + m[13]) as f32,
+        (m[2] * x + m[6] * y + m[10] * z + m[14]) as f32,
+    ]
+}
+
 fn decode_image_bytes(bytes: &[u8], mime_type: Option<&str>) -> Result<DecodedImage, SceneModelError> {
     let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n") || mime_type == Some("image/png");
     let is_webp = (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || mime_type == Some("image/webp");
@@ -767,6 +784,8 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
 
     let mut joint_count = root.skins.first().map_or(0, |s| s.joints.len());
     let mut primitives = Vec::new();
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
 
     for (mesh_idx, skin_idx, world_transform) in mesh_instances {
         let Some(mesh) = root.meshes.get(mesh_idx) else {
@@ -839,6 +858,17 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
                 let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
                 let j = joints.get(i).copied().unwrap_or([0; 4]);
                 let w = weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                // Always transform positions by the node's scene world matrix when
+                // accumulating scene-space bounds so KHR_mesh_quantization scale &
+                // translation on skinned mesh nodes yield meter-scale bounds rather
+                // than raw quantized integer coordinates [0..16380].
+                let scene_p = transform_point(&world_transform, p);
+                for axis in 0..3 {
+                    if scene_p[axis].is_finite() {
+                        bounds_min[axis] = bounds_min[axis].min(scene_p[axis]);
+                        bounds_max[axis] = bounds_max[axis].max(scene_p[axis]);
+                    }
+                }
                 for f in p {
                     vertex_bytes.extend_from_slice(&f.to_le_bytes());
                 }
@@ -885,7 +915,14 @@ pub fn parse_glb(bytes: &[u8]) -> Result<ParsedGlb, SceneModelError> {
         return Err(SceneModelError::UnsupportedAsset("GLB contains no triangle mesh primitives".to_owned()));
     }
 
-    Ok(ParsedGlb { primitives, images, joint_count })
+    for axis in 0..3 {
+        if !bounds_min[axis].is_finite() || !bounds_max[axis].is_finite() {
+            bounds_min[axis] = 0.0;
+            bounds_max[axis] = 0.0;
+        }
+    }
+
+    Ok(ParsedGlb { primitives, images, joint_count, bounds_min, bounds_max })
 }
 
 #[cfg(test)]
@@ -1040,6 +1077,142 @@ pub(crate) mod test_helpers {
         glb.extend_from_slice(&bin);
         glb
     }
+
+    /// Builds a `KHR_mesh_quantization` skinned GLB with `UNSIGNED_SHORT`
+    /// positions in `[0..16380]` and a mesh node carrying `scale ≈ 0.000119`
+    /// and `translation = [-0.4875, -0.95, 0.0]` (`min_y = -0.95 m`,
+    /// `max_y = +1.00 m`, height `= 1.95 m`).
+    pub fn quantized_skinned_glb() -> Vec<u8> {
+        let positions: [[u16; 3]; 3] = [[0, 0, 0], [8190, 0, 0], [4095, 16380, 0]];
+        let normals: [[i8; 3]; 3] = [[0, 127, 0]; 3];
+        let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let joints: [[u8; 4]; 3] = [[0, 0, 0, 0]; 3];
+        let weights: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0]; 3];
+        let indices: [u16; 3] = [0, 1, 2];
+
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        for p in &positions {
+            for u in p {
+                bin.extend_from_slice(&u.to_le_bytes());
+            }
+            bin.extend_from_slice(&0u16.to_le_bytes()); // 4-byte aligned stride (8B)
+        }
+        let pos_len = bin.len() - pos_off;
+
+        let norm_off = bin.len();
+        for n in &normals {
+            for b in n {
+                bin.push(*b as u8);
+            }
+            bin.push(0u8); // 4-byte aligned stride (4B)
+        }
+        let norm_len = bin.len() - norm_off;
+
+        let uv_off = bin.len();
+        for uv in &uvs {
+            for f in uv {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv_len = bin.len() - uv_off;
+
+        let joints_off = bin.len();
+        for j in &joints {
+            bin.extend_from_slice(j);
+        }
+        let joints_len = bin.len() - joints_off;
+
+        let weights_off = bin.len();
+        for w in &weights {
+            for f in w {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let weights_len = bin.len() - weights_off;
+
+        let idx_off = bin.len();
+        for i in &indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_off;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let quant_scale = 1.95f64 / 16380.0; // ≈ 0.00011904762
+        let json_obj = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                {
+                    "mesh": 0,
+                    "skin": 0,
+                    "scale": [quant_scale, quant_scale, quant_scale],
+                    "translation": [-0.4875, -0.95, 0.0]
+                },
+                { "name": "hips" }
+            ],
+            "skins": [{ "joints": [1] }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": 0,
+                        "NORMAL": 1,
+                        "TEXCOORD_0": 2,
+                        "JOINTS_0": 3,
+                        "WEIGHTS_0": 4
+                    },
+                    "indices": 5,
+                    "material": 0
+                }]
+            }],
+            "materials": [{
+                "doubleSided": true,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.9, 0.5, 0.2, 1.0]
+                }
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4" },
+                { "bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "byteStride": 8 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "byteStride": 4 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+                { "buffer": 0, "byteOffset": joints_off, "byteLength": joints_len },
+                { "buffer": 0, "byteOffset": weights_off, "byteLength": weights_len },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&json_obj).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
 }
 
 #[cfg(test)]
@@ -1061,5 +1234,66 @@ mod tests {
         let img = parsed.images[0].as_ref().expect("decoded PNG");
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(&img.rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(parsed.bounds_min, [0.0, 0.0, 0.0]);
+        assert_eq!(parsed.bounds_max, [1.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn quantized_skinned_glb_computes_scene_space_bounds_and_keeps_identity_local_transform() {
+        let glb = test_helpers::quantized_skinned_glb();
+        let parsed = parse_glb(&glb).expect("parse quantized skinned GLB");
+        assert_eq!(parsed.primitives.len(), 1);
+        let prim = &parsed.primitives[0];
+        assert!(prim.is_skinned);
+        // Per glTF 2.0 §3.7.3.1, skinned meshes keep identity local_transform for rendering
+        // (skinMat = jointWorld * IBM already carries the de-quantization transform).
+        assert_eq!(prim.local_transform, identity_mat4());
+
+        // Bounds MUST be transformed by the mesh node's scene world matrix (~1.95 m tall),
+        // NOT raw quantized integer coordinates [0..16380].
+        let height = parsed.bounds_max[1] - parsed.bounds_min[1];
+        assert!(
+            (parsed.bounds_min[1] - (-0.95)).abs() < 1e-3,
+            "expected min_y ≈ -0.95 m, got {}",
+            parsed.bounds_min[1]
+        );
+        assert!(
+            (parsed.bounds_max[1] - 1.00).abs() < 1e-3,
+            "expected max_y ≈ +1.00 m, got {}",
+            parsed.bounds_max[1]
+        );
+        assert!(
+            (height - 1.95).abs() < 1e-3,
+            "expected height ≈ 1.95 m (not 16380), got {height}"
+        );
+    }
+
+    #[test]
+    fn production_nick_default_avatar_quantized_bounds_if_present() {
+        let path = std::path::Path::new("/Volumes/EndureUE/tmp/nick_default_avatar.glb");
+        if !path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read nick_default_avatar.glb");
+        let parsed = parse_glb(&bytes).expect("parse nick_default_avatar.glb");
+        assert!(!parsed.primitives.is_empty());
+        for prim in &parsed.primitives {
+            if prim.is_skinned {
+                assert_eq!(prim.local_transform, identity_mat4());
+            }
+        }
+        let height = parsed.bounds_max[1] - parsed.bounds_min[1];
+        assert!(
+            (1.5..=2.5).contains(&height),
+            "nick_default_avatar.glb bounds height must be ~1.95 m (not [0..16380]), got min={:?} max={:?} height={height}",
+            parsed.bounds_min,
+            parsed.bounds_max
+        );
+        assert!(
+            (-1.2..=-0.6).contains(&parsed.bounds_min[1]) && (0.7..=1.3).contains(&parsed.bounds_max[1]),
+            "expected min_y ≈ -0.95 m and max_y ≈ +1.00 m, got min_y={} max_y={}",
+            parsed.bounds_min[1],
+            parsed.bounds_max[1]
+        );
     }
 }

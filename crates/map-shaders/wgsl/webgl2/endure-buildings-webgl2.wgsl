@@ -183,6 +183,9 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     let floorH = max(in.seed_facade.z, 0.1);
 
     let paletteColor = textureSampleLevel(paletteTex, paletteSampler, in.uv, 0.0).rgb;
+    // Palette v4 rows 7 (day) / 8 (night) hold REAL colours: OSM colour tags and roofs measured
+    // from aerial imagery (endure-character-core palette.rs TAG_RGB / DARK_TAG_RGB).
+    let isTagColour = in.uv.y >= (7.0 / 16.0) && in.uv.y < (9.0 / 16.0);
 
     let bayW = facadeBayWidth(ft);
     let span = facadeSpan(ft);
@@ -222,7 +225,8 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     var litColor = vec3f(0.0);
     if (isBasement) {
         let stone = paletteColor * 0.72;
-        let nightStone = mix(stone * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25);
+        // Real colours keep their hue at night (row 8 is already darkened): no blue-grey wash.
+        let nightStone = select(mix(stone * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(stone * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
         let wetScale = 1.0 - 0.18 * wetness;
         let dayBasement = stone * wetScale * dayLight;
         let nightBasement = nightStone * wetScale * nightLight;
@@ -235,7 +239,7 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         roofAlbedo *= (1.0 - 0.16 * wetness * (1.0 - snowFactor));
         let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
         let dayRoof = roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
-        let nightRoofTint = mix(roofAlbedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25);
+        let nightRoofTint = select(mix(roofAlbedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(roofAlbedo * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
         let nightRoof = nightRoofTint * nightLight;
         litColor = mix(dayRoof, nightRoof, uNight);
     } else {
@@ -268,7 +272,14 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
             }
         }
 
-        var dayColor = facadeSample.rgb;
+        // Real wall colour (tag rows): recolour the masonry with the building's colour while keeping the
+        // facade's light/dark detail (frames, sills); glass is untouched. Untagged buildings unchanged.
+        let lumW = vec3f(0.2126, 0.7152, 0.0722);
+        let facadeLum = dot(facadeSample.rgb, lumW);
+        let palLum = max(dot(paletteColor, lumW), 0.02);
+        let tintedMasonry = paletteColor * mix(facadeLum / palLum, 1.0, 0.5);
+        let masonry = select(facadeSample.rgb, tintedMasonry, isTagColour && !isGlass);
+        var dayColor = masonry;
         if (isGlass) {
             dayColor = mix(dayColor, vec3f(0.7, 0.8, 0.95), 0.15);
         }
@@ -284,7 +295,7 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
 
         let litWinColor = mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(seed * 3.7));
         let unlitGlass = vec3f(0.15, 0.17, 0.22);
-        let nightWall = mix(facadeSample.rgb * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25);
+        let nightWall = select(mix(masonry * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(masonry * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
 
         let nDotV = max(dot(normal, viewDir), 0.0);
         let fresnel = 0.04 + 0.96 * pow(1.0 - nDotV, 5.0);

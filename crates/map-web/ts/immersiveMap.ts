@@ -526,14 +526,14 @@ export class ImmersiveMap {
       this.syncCameraSnapshot(false);
     }
 
-    this.attachControllers();
-    this.attachResizeObserver();
-    this.attachGestures();
-
     const initNowMs = performance.now();
     this.renderPolicy = new WebRenderDemandPolicy(initNowMs);
     this.lastFrameSec = initNowMs / 1000;
     this.lastReliefRevision = this.engine.relief_revision();
+
+    this.attachControllers();
+    this.attachResizeObserver();
+    this.attachGestures();
     this.attachLifecycleListeners();
     if (!isDocumentHidden()) {
       this.requestFrame();

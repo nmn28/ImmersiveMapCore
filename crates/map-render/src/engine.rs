@@ -1948,6 +1948,11 @@ impl MapEngine {
         self.model_tiles.drawn_count()
     }
 
+    /// Returns `(draw_calls, triangles)` submitted by 3D model tiles in the most recent frame.
+    pub fn model_tile_drawn_stats(&self) -> (usize, usize) {
+        self.model_tiles.drawn_stats()
+    }
+
     /// Whether the most recently drawn model tiles used native ASTC (`Some(true)`)
     /// or CPU-decoded RGBA8 (`Some(false)`).
     pub fn model_tile_drawn_uses_astc(&self) -> Option<bool> {

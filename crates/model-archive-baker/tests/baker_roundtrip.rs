@@ -210,7 +210,13 @@ fn lod_simplification_reduces_high_poly_grid() {
             let x = i as f32;
             let y = j as f32;
             let z = ((x * 0.3).sin() * (y * 0.3).cos()) * 2.0;
-            verts.push(ModelVertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], uv: [x / 24.0, y / 24.0] });
+            verts.push(ModelVertex {
+                pos: [x, y, z],
+                normal: [0.0, 0.0, 1.0],
+                uv: [x / 24.0, y / 24.0],
+                night_emissive: 0,
+                night_floodlight: 0,
+            });
         }
     }
     let mut indices = Vec::new();

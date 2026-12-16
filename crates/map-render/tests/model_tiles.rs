@@ -320,8 +320,10 @@ fn hidden_building_index_buffers_omit_replaced_buildings_and_preserve_quarter_al
     assert!(matches!(hidden.indices_for(&tile_key), BuildingIndices::Whole));
 }
 
-/// Builds a v6 IMMT tile with a single gray box whose model id is `model_id`.
-fn build_labeled_gray_model_tile(
+/// Builds a v6 IMMT tile with a single gray box whose model id is `model_id`,
+/// with optional per-vertex `(night_emissive, night_floodlight)` bytes 14 & 15.
+#[allow(clippy::too_many_arguments)]
+fn build_labeled_gray_model_tile_with_night(
     z: u32,
     x: u32,
     y: u32,
@@ -329,6 +331,8 @@ fn build_labeled_gray_model_tile(
     lon: f64,
     model_id: &str,
     replaced_way_id: u64,
+    night_emissive: u8,
+    night_floodlight: u8,
 ) -> Vec<u8> {
     let min = [512.0f32, 512.0, 0.0];
     let max = [3584.0f32, 3584.0, 1200.0];
@@ -338,7 +342,8 @@ fn build_labeled_gray_model_tile(
         let base = (vertices.len() / 16) as u32;
         let uvs = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
         for (pos, uv) in corners.iter().zip(uvs.iter()) {
-            let mut v = ModelTileVertex::new(normal, 0, *uv);
+            let mut v = ModelTileVertex::new(normal, 0, *uv)
+                .with_night_lighting(night_emissive, night_floodlight);
             v.place(*pos, min, max);
             v.append_to(&mut vertices);
         }
@@ -388,6 +393,19 @@ fn build_labeled_gray_model_tile(
         },
     }
     .serialized()
+}
+
+/// Builds a v6 IMMT tile with a single gray box whose model id is `model_id`.
+fn build_labeled_gray_model_tile(
+    z: u32,
+    x: u32,
+    y: u32,
+    lat: f64,
+    lon: f64,
+    model_id: &str,
+    replaced_way_id: u64,
+) -> Vec<u8> {
+    build_labeled_gray_model_tile_with_night(z, x, y, lat, lon, model_id, replaced_way_id, 0, 0)
 }
 
 /// Builds a mixed v6 IMMT tile containing one regular `photo_*` box and one `lmk_*` box.
@@ -598,6 +616,118 @@ fn offscreen_landmark_night_uplight_is_warmer_and_brighter_on_webgpu_and_webgl2(
             lmk_warmth > reg_warmth + 12.0,
             "landmark should be strictly warmer (R-B) at night (is_webgl2={is_webgl2}): lmk={lmk_warmth:.1} vs reg={reg_warmth:.1}"
         );
+    }
+}
+
+#[test]
+fn offscreen_per_vertex_night_emissive_and_floodlight_glow_at_night_and_match_in_daylight() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    let make_archive = |id: &str, emissive: u8, flood: u8| -> std::sync::Arc<[u8]> {
+        let immt = build_labeled_gray_model_tile_with_night(
+            14, tx, ty, center_lat, center_lon, id, 20_001, emissive, flood,
+        );
+        pmtiles::write_archive(
+            vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&immt) }],
+            pmtiles::Compression::Gzip,
+            pmtiles::TileType::Unknown,
+        )
+        .expect("archive")
+        .into()
+    };
+
+    let plain_archive = make_archive("photo_plain", 0, 0);
+    let emissive_archive = make_archive("photo_window", 255, 0);
+    let flood_archive = make_archive("photo_flood", 0, 255);
+    let both_archive = make_archive("photo_both", 255, 255);
+
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    for is_webgl2 in [false, true] {
+        let mut settings = MapSettings::day("en");
+        settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+        let mut engine = match pollster::block_on(MapEngine::offscreen_with_webgl2(256, 256, &tiles, &settings, is_webgl2)) {
+            Ok(engine) => engine,
+            Err(EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter, skipping per-vertex night emissive test (is_webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+
+        engine.set_camera_position(center_lat, center_lon, 15.0, 0.0, 0.45).expect("camera");
+        engine.set_frame_time(Some(0.0));
+        engine.set_model_tile_use_astc(false);
+
+        // 1. Daylight: flagged (255, 255) must render identically to unflagged (0, 0).
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 0.0,
+            fog_near_m: 20_000.0,
+            fog_far_m: 40_000.0,
+            ..Default::default()
+        });
+        engine.set_model_archive_memory("day-plain", plain_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let day_plain = engine.read_pixels().expect("day plain");
+
+        engine.set_model_archive_memory("day-both", both_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let day_both = engine.read_pixels().expect("day both");
+        assert_eq!(
+            day_plain, day_both,
+            "flagged night_emissive/floodlight vertices must be identical to unflagged in daylight (is_webgl2={is_webgl2})"
+        );
+
+        // 2. Night: emissive glows warm window gold, floodlight warms & brightens wall.
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 1.0,
+            fog_near_m: 20_000.0,
+            fog_far_m: 40_000.0,
+            ..Default::default()
+        });
+        engine.set_model_archive(None);
+        validated_frame(&mut engine);
+        let baseline = engine.read_pixels().expect("night baseline");
+
+        engine.set_model_archive_memory("night-plain", plain_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let (plain_rgb, plain_n) = mean_changed_rgb(&baseline, &engine.read_pixels().expect("night plain"));
+        assert!(plain_n > 500);
+
+        engine.set_model_archive_memory("night-flood", flood_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let (flood_rgb, flood_n) = mean_changed_rgb(&baseline, &engine.read_pixels().expect("night flood"));
+        assert!(flood_n > 500);
+
+        engine.set_model_archive_memory("night-emissive", emissive_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let (em_rgb, em_n) = mean_changed_rgb(&baseline, &engine.read_pixels().expect("night emissive"));
+        assert!(em_n > 500);
+
+        let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let plain_l = luma(plain_rgb);
+        let flood_l = luma(flood_rgb);
+        let em_l = luma(em_rgb);
+        let plain_w = plain_rgb[0] - plain_rgb[2];
+        let flood_w = flood_rgb[0] - flood_rgb[2];
+        let em_w = em_rgb[0] - em_rgb[2];
+
+        println!(
+            "[per-vertex night is_webgl2={is_webgl2}] plain=({:.1},{:.1},{:.1}) L={:.1} R-B={:.1} | flood=({:.1},{:.1},{:.1}) L={:.1} R-B={:.1} | emissive=({:.1},{:.1},{:.1}) L={:.1} R-B={:.1}",
+            plain_rgb[0], plain_rgb[1], plain_rgb[2], plain_l, plain_w,
+            flood_rgb[0], flood_rgb[1], flood_rgb[2], flood_l, flood_w,
+            em_rgb[0], em_rgb[1], em_rgb[2], em_l, em_w,
+        );
+
+        assert!(flood_l > plain_l + 40.0, "floodlight should brighten at night (is_webgl2={is_webgl2})");
+        assert!(flood_w > plain_w + 15.0, "floodlight should warm at night (is_webgl2={is_webgl2})");
+        assert!(em_l > plain_l + 90.0, "emissive window should glow bright at night (is_webgl2={is_webgl2})");
+        assert!(em_w > plain_w + 60.0, "emissive window should glow warm gold (R-B) at night (is_webgl2={is_webgl2})");
     }
 }
 

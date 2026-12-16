@@ -57,13 +57,15 @@ struct ModelTileDraw {
 // The 16-byte vertex of a model tile, read through the formats WebGPU has:
 // the position as three of four unsigned normalized shorts (the fourth the
 // texture's u), the texture coordinate as the middle two of the four from
-// byte 4, the normal as two signed normalized bytes and one, the layer.
+// byte 4, the normal as two signed normalized bytes and one, the layer, and
+// two unsigned normalized bytes at offset 14 for night emissive & floodlight.
 struct ModelTileVertexIn {
     @location(0) position: vec4f,
     @location(1) shortsFromFour: vec4f,
     @location(2) normalXY: vec2f,
     @location(3) normalZ: f32,
     @location(4) layer: u32,
+    @location(5) nightLight: vec2f,
 }
 
 struct ModelTileVertexOut {
@@ -73,6 +75,7 @@ struct ModelTileVertexOut {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
     @location(4) lightingParams: vec4f,
+    @location(5) nightLight: vec2f,
     @builtin(clip_distances) groundClip: array<f32, 1>, // clip-distances
 }
 
@@ -82,6 +85,7 @@ struct ModelTileFragmentIn {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
     @location(4) lightingParams: vec4f,
+    @location(5) nightLight: vec2f,
 }
 
 @vertex
@@ -99,6 +103,7 @@ fn modelTileVertex(in: ModelTileVertexIn, @builtin(instance_index) drawIndex: u3
     out.uv = in.shortsFromFour.yz;
     out.layer = in.layer;
     out.lightingParams = vec4f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark, draw.groundZ);
+    out.nightLight = in.nightLight;
     out.groundClip[0] = select(1.0, worldPosition.z - draw.groundZ, kModelTileClipsBelowGround); // clip-distances
     return out;
 }
@@ -134,6 +139,22 @@ fn modelTileFragment(in: ModelTileFragmentIn) -> @location(0) vec4f {
     if (landmarkUplight > 0.01) {
         // Warm architectural floodlight uplighting matching MapLibreEnvPropsLayer.ts:395 & endure-kits.wgsl:143.
         lit += base.rgb * vec3f(0.58, 0.50, 0.42) * landmarkUplight;
+    }
+    if (nightFactor > 0.01) {
+        let nightEmissive = clamp(in.nightLight.x, 0.0, 1.0) * nightFactor;
+        let nightFlood = clamp(in.nightLight.y, 0.0, 1.0) * nightFactor;
+        if (nightFlood > 0.005) {
+            lit += base.rgb * vec3f(0.75, 0.66, 0.52) * nightFlood;
+        }
+        if (nightEmissive > 0.005) {
+            let cMax = max(max(base.r, base.g), base.b);
+            let cMin = min(min(base.r, base.g), base.b);
+            let isNeonLike = step(0.18, cMax - cMin);
+            let warmWindow = vec3f(1.0, 0.84, 0.56) * 0.92;
+            let neonGlow = max(base.rgb * 1.45, vec3f(0.35));
+            let emissiveCol = mix(warmWindow, neonGlow, isNeonLike);
+            lit = mix(lit, emissiveCol, nightEmissive);
+        }
     }
     let fogged = applyGroundFog(lit, in.worldPosition, buildingFog);
     let finalColor = select(fogged, mix(lit, fogged, 0.45), isLandmark > 0.5);

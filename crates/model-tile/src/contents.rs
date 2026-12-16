@@ -95,7 +95,8 @@
 //!     6   u16 x 2  texture coordinate, unsigned normalized, V down
 //!     10  i8 x 3   normal, signed normalized, tile space
 //!     13  u8       texture layer
-//!     14  u16      reserved, 0
+//!     14  u8       night emissive, unsigned normalized (0 = normal, 255 = self-lit at night)
+//!     15  u8       night floodlight, unsigned normalized (0..255 from _FLOODLIGHT)
 //! ```
 //!
 //! A position is a place in the tile's bounding box, the header's: 0 on an
@@ -286,6 +287,8 @@ impl ModelTileContents {
     pub const TEXTURE_COORDINATE_OFFSET: usize = 6;
     pub const NORMAL_OFFSET: usize = 10;
     pub const LAYER_OFFSET: usize = 13;
+    pub const NIGHT_EMISSIVE_OFFSET: usize = 14;
+    pub const NIGHT_FLOODLIGHT_OFFSET: usize = 15;
     /// What the vertex, index and texture blocks each start on a multiple
     /// of, and the tile ends on: a page of the devices' memory.
     pub const BLOCK_ALIGNMENT: usize = 16_384;

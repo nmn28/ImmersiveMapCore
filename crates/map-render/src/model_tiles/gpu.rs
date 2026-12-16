@@ -73,13 +73,14 @@ pub fn partition_model_index_ranges(
 /// Stride of a model-tile vertex (`ModelTileContents::VERTEX_STRIDE`), 16 bytes.
 pub const MODEL_TILE_VERTEX_STRIDE: u64 = 16;
 
-/// Vertex attributes matching `ModelTileVertexIn` in `model-tile.wgsl` and Web's `model-pipelines.ts`.
-const MODEL_TILE_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+/// Vertex attributes matching `ModelTileVertexIn` in `model-tile.wgsl` and `model-tile-webgl2.wgsl`.
+const MODEL_TILE_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm16x4, offset: 0, shader_location: 0 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm16x4, offset: 4, shader_location: 1 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm8x2, offset: 10, shader_location: 2 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm8, offset: 12, shader_location: 3 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint8, offset: 13, shader_location: 4 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x2, offset: 14, shader_location: 5 },
 ];
 
 /// Maps an IMMT ASTC block edge (4, 5, 6, 8, 10, 12) to a `wgpu::TextureFormat`.

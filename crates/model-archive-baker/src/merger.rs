@@ -49,6 +49,8 @@ struct TileSpaceVertex {
     normal: [f32; 3],
     uv: [f32; 2],
     layer: u8,
+    night_emissive: u8,
+    night_floodlight: u8,
 }
 
 /// Intermediate model in tile space before final packing.
@@ -286,7 +288,9 @@ fn assemble_tile(
                             (vb[11] as i8) as f32 / 127.0,
                             (vb[12] as i8) as f32 / 127.0,
                         ];
-                        let orig_layer = vb[13];
+                        let orig_layer = vb[ModelTileContents::LAYER_OFFSET];
+                        let night_emissive = vb[ModelTileContents::NIGHT_EMISSIVE_OFFSET];
+                        let night_floodlight = vb[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET];
                         let new_layer = if let Some(&nl) = upstream_layer_remap.get(&orig_layer) {
                             nl
                         } else {
@@ -316,7 +320,14 @@ fn assemble_tile(
                             m_max[axis] = m_max[axis].max(pos[axis]);
                         }
                         let vi = m_verts.len() as u32;
-                        m_verts.push(TileSpaceVertex { pos, normal, uv, layer: new_layer });
+                        m_verts.push(TileSpaceVertex {
+                            pos,
+                            normal,
+                            uv,
+                            layer: new_layer,
+                            night_emissive,
+                            night_floodlight,
+                        });
                         local_v_remap.insert(orig_vi, vi);
                         vi
                     };
@@ -434,6 +445,8 @@ fn assemble_tile(
                     normal: v.normal,
                     uv: override_uv.unwrap_or(v.uv),
                     layer,
+                    night_emissive: v.night_emissive,
+                    night_floodlight: v.night_floodlight,
                 });
             }
             for &i in &sm.indices {
@@ -497,7 +510,8 @@ fn assemble_tile(
         let first_vertex = cursor_v;
         let first_index = cursor_i;
         for v in &m.vertices {
-            let mut packed = ModelTileVertex::new(v.normal, v.layer, v.uv);
+            let mut packed = ModelTileVertex::new(v.normal, v.layer, v.uv)
+                .with_night_lighting(v.night_emissive, v.night_floodlight);
             packed.place(v.pos, tile_min, tile_max);
             packed.append_to(&mut vertex_bytes);
         }
@@ -577,4 +591,83 @@ pub fn gzip_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
     enc.write_all(input)
         .map_err(|e| format!("gzip write: {e}"))?;
     enc.finish().map_err(|e| format!("gzip finish: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glb::{ModelSubmesh, ModelVertex};
+
+    #[test]
+    fn bake_single_tile_round_trips_night_bytes_for_endure_and_upstream_merge() {
+        let lat = 40.7549;
+        let lng = -73.9840;
+        let (tx, ty, _, _) = lat_lon_to_tile_and_local(lat, lng, 14);
+
+        let make_model = |id: &str, emissive: u8, flood: u8| {
+            let mut lods = BTreeMap::new();
+            lods.insert(
+                14,
+                LoadedModel {
+                    submeshes: vec![ModelSubmesh {
+                        material: SubmeshMaterial::SolidColor([210, 200, 190, 255]),
+                        vertices: vec![
+                            ModelVertex { pos: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.2, 0.2], night_emissive: emissive, night_floodlight: flood },
+                            ModelVertex { pos: [10.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.8, 0.2], night_emissive: emissive, night_floodlight: flood },
+                            ModelVertex { pos: [5.0, 10.0, 10.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 0.8], night_emissive: emissive, night_floodlight: flood },
+                        ],
+                        indices: vec![0, 1, 2],
+                    }],
+                },
+            );
+            PreparedEndureModel {
+                id: id.to_owned(),
+                source: "test".to_owned(),
+                pack: None,
+                lat,
+                lng,
+                altitude_m: 0.0,
+                replaced_buildings: Vec::new(),
+                lods,
+            }
+        };
+
+        // 1. Bake initial tile with bm_a (night_emissive=255, night_floodlight=200).
+        let bm_a = make_model("bm_a", 255, 200);
+        let outcome_a = bake_single_tile(14, tx, ty, None, &HashSet::new(), &[&bm_a], Preset::Fastest)
+            .expect("bake bm_a")
+            .expect("tile");
+        let raw_a = decompress_if_needed(&outcome_a.writer_tile.data, Compression::Gzip).unwrap();
+        let contents_a = ModelTileContents::decode(&raw_a).unwrap();
+        let verts_a = &raw_a[contents_a.vertex_range.clone()];
+        for v in verts_a.chunks_exact(ModelTileContents::VERTEX_STRIDE) {
+            assert_eq!(v[ModelTileContents::NIGHT_EMISSIVE_OFFSET], 255);
+            assert_eq!(v[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 200);
+        }
+
+        // 2. Feed that tile back in as an upstream tile and merge with bm_b (emissive=0, flood=77).
+        let upstream = UpstreamTile {
+            z: 14,
+            x: tx,
+            y: ty,
+            raw_compressed: outcome_a.writer_tile.data,
+            tile_compression: Compression::Gzip,
+            contents: contents_a,
+        };
+        let bm_b = make_model("bm_b", 0, 77);
+        let outcome_merged = bake_single_tile(14, tx, ty, Some(&upstream), &HashSet::new(), &[&bm_b], Preset::Fastest)
+            .expect("merge tile")
+            .expect("merged");
+        let raw_m = decompress_if_needed(&outcome_merged.writer_tile.data, Compression::Gzip).unwrap();
+        let contents_m = ModelTileContents::decode(&raw_m).unwrap();
+        let verts_m = &raw_m[contents_m.vertex_range.clone()];
+        assert_eq!(contents_m.models.len(), 2);
+
+        let pairs: Vec<(u8, u8)> = verts_m
+            .chunks_exact(ModelTileContents::VERTEX_STRIDE)
+            .map(|v| (v[ModelTileContents::NIGHT_EMISSIVE_OFFSET], v[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET]))
+            .collect();
+        // First 3 verts come from surviving upstream bm_a; next 3 from newly merged bm_b.
+        assert_eq!(pairs, vec![(255, 200), (255, 200), (255, 200), (0, 77), (0, 77), (0, 77)]);
+    }
 }

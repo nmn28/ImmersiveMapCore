@@ -139,3 +139,54 @@ fn vertices_of_one_place_and_surface_are_equal() {
     assert_ne!(first, other);
     assert_eq!(HashSet::from([first, second, other]).len(), 2);
 }
+
+#[test]
+fn night_lighting_bytes_round_trip_and_distinguish_vertices() {
+    let minimum = [0.0, 0.0, 0.0];
+    let maximum = [100.0, 100.0, 100.0];
+
+    let mut plain = ModelTileVertex::new([0.0, 0.0, 1.0], 0, [0.25, 0.75]);
+    plain.place([50.0, 50.0, 25.0], minimum, maximum);
+
+    let mut lit = plain.with_night_lighting(255, 180);
+    let mut flood_only = plain.with_night_lighting(0, 180);
+    lit.place([50.0, 50.0, 25.0], minimum, maximum);
+    flood_only.place([50.0, 50.0, 25.0], minimum, maximum);
+
+    // Vertex dedup must never merge lit & unlit vertices.
+    assert_ne!(plain, lit);
+    assert_ne!(plain, flood_only);
+    assert_ne!(lit, flood_only);
+    assert_eq!(HashSet::from([plain, lit, flood_only]).len(), 3);
+
+    let mut block = Vec::new();
+    plain.append_to(&mut block);
+    lit.append_to(&mut block);
+    flood_only.append_to(&mut block);
+    assert_eq!(block.len(), 3 * ModelTileContents::VERTEX_STRIDE);
+
+    // Plain vertex keeps bytes 14 & 15 at 0 (backward compatible with legacy v6 tiles).
+    assert_eq!(block[ModelTileContents::NIGHT_EMISSIVE_OFFSET], 0);
+    assert_eq!(block[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 0);
+
+    // Lit vertex stores emissive in byte 14 and floodlight in byte 15.
+    let v1 = &block[ModelTileContents::VERTEX_STRIDE..2 * ModelTileContents::VERTEX_STRIDE];
+    assert_eq!(v1[ModelTileContents::NIGHT_EMISSIVE_OFFSET], 255);
+    assert_eq!(v1[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 180);
+
+    let v2 = &block[2 * ModelTileContents::VERTEX_STRIDE..3 * ModelTileContents::VERTEX_STRIDE];
+    assert_eq!(v2[ModelTileContents::NIGHT_EMISSIVE_OFFSET], 0);
+    assert_eq!(v2[ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 180);
+
+    // Round-trip through full serialized IMMT tile + decode + check_geometry.
+    let mut tile = make_tile();
+    tile.vertices = block;
+    let bytes = tile.serialized();
+    let contents = ModelTileContents::decode(&bytes).unwrap();
+    let verts = &bytes[contents.vertex_range.clone()];
+    contents.check_geometry(verts, &bytes[contents.index_range.clone()]).unwrap();
+    assert_eq!(verts[ModelTileContents::VERTEX_STRIDE + ModelTileContents::NIGHT_EMISSIVE_OFFSET], 255);
+    assert_eq!(verts[ModelTileContents::VERTEX_STRIDE + ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 180);
+    assert_eq!(verts[2 * ModelTileContents::VERTEX_STRIDE + ModelTileContents::NIGHT_EMISSIVE_OFFSET], 0);
+    assert_eq!(verts[2 * ModelTileContents::VERTEX_STRIDE + ModelTileContents::NIGHT_FLOODLIGHT_OFFSET], 180);
+}

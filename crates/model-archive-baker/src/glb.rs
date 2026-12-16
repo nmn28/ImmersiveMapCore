@@ -25,6 +25,39 @@ pub struct ModelVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Per-vertex night emissive flag (`0` = normal, `255` = self-lit at night).
+    pub night_emissive: u8,
+    /// Per-vertex architectural night floodlight intensity (`0..=255` from `_FLOODLIGHT`).
+    pub night_floodlight: u8,
+}
+
+/// Classifies a glTF material name into IMMT byte 14 (`night_emissive`).
+/// Returns `255` for Barrelman self-lit night material prefixes (`window*`,
+/// `neon*`, `entrance*`, `lamp*`, case-insensitive); `glass*` and all other
+/// materials return `0`.
+pub fn classify_night_emissive_material(name: Option<&str>) -> u8 {
+    let Some(raw) = name else {
+        return 0;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("window")
+        || lower.starts_with("neon")
+        || lower.starts_with("entrance")
+        || lower.starts_with("lamp")
+    {
+        255
+    } else {
+        0
+    }
+}
+
+/// Quantizes a scalar `_FLOODLIGHT` vertex attribute into IMMT byte 15 (`0..=255`).
+pub fn quantize_night_floodlight(value: f32) -> u8 {
+    if value.is_finite() {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        0
+    }
 }
 
 /// One submesh sharing a single material.
@@ -302,6 +335,12 @@ pub fn load_glb_from_bytes(
                 None
             };
 
+            let raw_floodlight = if let Some(fl_idx) = attrs.get("_FLOODLIGHT").and_then(|v| v.as_u64()) {
+                Some(read_accessor_scalar(accessors, &buffer_views, fl_idx as usize)?)
+            } else {
+                None
+            };
+
             let mut indices = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
                 read_accessor_indices(accessors, &buffer_views, idx_acc as usize)?
             } else {
@@ -318,9 +357,10 @@ pub fn load_glb_from_bytes(
                 }
             }
 
-            // Resolve material + optional KHR_texture_transform.
+            // Resolve material + optional KHR_texture_transform + night emissive flag.
             let mat_idx = prim.get("material").and_then(|v| v.as_u64()).map(|i| i as usize);
-            let (material, tex_transform) = resolve_material(mat_idx, materials_json, textures_json, &images);
+            let (material, tex_transform, night_emissive) =
+                resolve_material(mat_idx, materials_json, textures_json, &images);
 
             // Transform positions & normals into local ENU meters.
             let mut verts_pos = Vec::with_capacity(positions.len());
@@ -367,10 +407,17 @@ pub fn load_glb_from_bytes(
 
             let mut vertices = Vec::with_capacity(verts_pos.len());
             for i in 0..verts_pos.len() {
+                let night_floodlight = raw_floodlight
+                    .as_ref()
+                    .and_then(|vals| vals.get(i).copied())
+                    .map(quantize_night_floodlight)
+                    .unwrap_or(0);
                 vertices.push(ModelVertex {
                     pos: verts_pos[i],
                     normal: verts_norm.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
                     uv: verts_uv.get(i).copied().unwrap_or([0.5, 0.5]),
+                    night_emissive,
+                    night_floodlight,
                 });
             }
 
@@ -655,6 +702,38 @@ fn read_accessor_vec2(
     Ok(out)
 }
 
+fn read_accessor_scalar(
+    accessors: &[Value],
+    bvs: &[DecodedBufferView],
+    acc_idx: usize,
+) -> Result<Vec<f32>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("accessor {acc_idx} out of bounds"))?;
+    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let comp_type = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+    let normalized = acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let csize = component_size(comp_type)?;
+    let Some(bv_idx) = acc.get("bufferView").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+        return Ok(vec![0.0; count]);
+    };
+    let bv = bvs
+        .get(bv_idx)
+        .ok_or_else(|| format!("accessor {acc_idx}: bufferView {bv_idx} out of bounds"))?;
+    let offset = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let stride = bv.byte_stride.unwrap_or(csize).max(csize);
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = offset + i * stride;
+        if base + csize > bv.data.len() {
+            return Err(format!("accessor {acc_idx}: out of bounds at element {i}"));
+        }
+        out.push(read_component_f32(&bv.data[base..], comp_type, normalized)?);
+    }
+    Ok(out)
+}
+
 fn read_accessor_indices(
     accessors: &[Value],
     bvs: &[DecodedBufferView],
@@ -809,10 +888,11 @@ fn resolve_material(
     materials: Option<&Vec<Value>>,
     textures: Option<&Vec<Value>>,
     images: &[Option<(u64, RgbaImage)>],
-) -> (SubmeshMaterial, TexTransform) {
+) -> (SubmeshMaterial, TexTransform, u8) {
     let Some(mat) = mat_idx.and_then(|i| materials.and_then(|m| m.get(i))) else {
-        return (SubmeshMaterial::SolidColor([204, 204, 204, 255]), TexTransform::default());
+        return (SubmeshMaterial::SolidColor([204, 204, 204, 255]), TexTransform::default(), 0);
     };
+    let night_emissive = classify_night_emissive_material(mat.get("name").and_then(|v| v.as_str()));
     let pbr = mat.get("pbrMetallicRoughness");
     let factor = pbr
         .and_then(|p| p.get("baseColorFactor"))
@@ -868,9 +948,9 @@ fn resolve_material(
                             px[3] = 255;
                         }
                         let new_hash = fnv1a_64(tinted.as_raw());
-                        return (SubmeshMaterial::Texture { hash: new_hash, image: tinted }, tt);
+                        return (SubmeshMaterial::Texture { hash: new_hash, image: tinted }, tt, night_emissive);
                     }
-                    return (SubmeshMaterial::Texture { hash: *hash, image: img.clone() }, tt);
+                    return (SubmeshMaterial::Texture { hash: *hash, image: img.clone() }, tt, night_emissive);
                 }
             }
         }
@@ -882,7 +962,7 @@ fn resolve_material(
         linear_to_srgb_u8(factor[2]),
         255,
     ];
-    (SubmeshMaterial::SolidColor(rgba), TexTransform::default())
+    (SubmeshMaterial::SolidColor(rgba), TexTransform::default(), night_emissive)
 }
 
 pub fn linear_to_srgb_u8(c: f32) -> u8 {
@@ -1145,22 +1225,26 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
 
 fn weld_vertices(vertices: &[ModelVertex], indices: &[u32]) -> (Vec<ModelVertex>, Vec<u32>) {
     #[derive(Hash, PartialEq, Eq)]
-    struct Key([u32; 8]);
+    struct Key([u32; 8], u8, u8);
     let mut map: HashMap<Key, u32> = HashMap::with_capacity(vertices.len());
     let mut out_v: Vec<ModelVertex> = Vec::with_capacity(vertices.len());
     let mut out_i: Vec<u32> = Vec::with_capacity(indices.len());
     for &idx in indices {
         let Some(&v) = vertices.get(idx as usize) else { continue };
-        let key = Key([
-            v.pos[0].to_bits(),
-            v.pos[1].to_bits(),
-            v.pos[2].to_bits(),
-            v.normal[0].to_bits(),
-            v.normal[1].to_bits(),
-            v.normal[2].to_bits(),
-            v.uv[0].to_bits(),
-            v.uv[1].to_bits(),
-        ]);
+        let key = Key(
+            [
+                v.pos[0].to_bits(),
+                v.pos[1].to_bits(),
+                v.pos[2].to_bits(),
+                v.normal[0].to_bits(),
+                v.normal[1].to_bits(),
+                v.normal[2].to_bits(),
+                v.uv[0].to_bits(),
+                v.uv[1].to_bits(),
+            ],
+            v.night_emissive,
+            v.night_floodlight,
+        );
         let mapped = *map.entry(key).or_insert_with(|| {
             let id = out_v.len() as u32;
             out_v.push(v);
@@ -1193,4 +1277,163 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_glb(json: &Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = bin.to_vec();
+        while !bin_bytes.len().is_multiple_of(4) {
+            bin_bytes.push(0);
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin_bytes.len();
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total_len as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // JSON
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // BIN
+        out.extend_from_slice(&bin_bytes);
+        out
+    }
+
+    #[test]
+    fn classify_night_emissive_material_matches_barrelman_prefixes() {
+        for lit in [
+            "window",
+            "window_warm",
+            "Window_Office_01",
+            "NEON_SIGN",
+            "neonRed",
+            "entrance",
+            "Entrance_Lobby",
+            "lamp",
+            "lamp_post_warm",
+        ] {
+            assert_eq!(classify_night_emissive_material(Some(lit)), 255, "expected lit for {lit}");
+        }
+        for unlit in ["glass", "glass_curtain", "GLASS_DARK", "stone", "brick_red", "roof_metal", ""] {
+            assert_eq!(classify_night_emissive_material(Some(unlit)), 0, "expected unlit for {unlit}");
+        }
+        assert_eq!(classify_night_emissive_material(None), 0);
+    }
+
+    #[test]
+    fn glb_reads_night_emissive_and_floodlight_and_preserves_through_simplify() {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0]];
+        let floodlight: [f32; 3] = [0.0, 0.5, 1.0];
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        for p in positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_off;
+        let fl_off = bin.len();
+        for f in floodlight {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let fl_len = bin.len() - fl_off;
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": fl_off, "byteLength": fl_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [10, 10, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR" }
+            ],
+            "materials": [
+                { "name": "window_warm", "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 1.0] } },
+                { "name": "neon_sign", "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.1, 0.2, 1.0] } },
+                { "name": "entrance", "pbrMetallicRoughness": { "baseColorFactor": [0.9, 0.8, 0.6, 1.0] } },
+                { "name": "lamp_street", "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.9, 0.7, 1.0] } },
+                { "name": "glass_curtain", "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.3, 0.4, 1.0] } },
+                { "name": "stone_facade", "pbrMetallicRoughness": { "baseColorFactor": [0.6, 0.6, 0.55, 1.0] } }
+            ],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0 }, "material": 0 },
+                    { "attributes": { "POSITION": 0 }, "material": 1 },
+                    { "attributes": { "POSITION": 0 }, "material": 2 },
+                    { "attributes": { "POSITION": 0 }, "material": 3 },
+                    { "attributes": { "POSITION": 0 }, "material": 4 },
+                    { "attributes": { "POSITION": 0, "_FLOODLIGHT": 1 }, "material": 5 }
+                ]
+            }]
+        });
+
+        let glb = build_glb(&json, &bin);
+        let loaded = load_glb_from_bytes(&glb, 1.0, 0.0, 0.0).expect("load GLB");
+        assert_eq!(loaded.submeshes.len(), 6);
+
+        for idx in 0..4 {
+            for v in &loaded.submeshes[idx].vertices {
+                assert_eq!(v.night_emissive, 255, "submesh {idx}");
+                assert_eq!(v.night_floodlight, 0, "submesh {idx}");
+            }
+        }
+        for v in &loaded.submeshes[4].vertices {
+            assert_eq!(v.night_emissive, 0);
+            assert_eq!(v.night_floodlight, 0);
+        }
+        let fl_vals: Vec<u8> = loaded.submeshes[5].vertices.iter().map(|v| v.night_floodlight).collect();
+        assert_eq!(fl_vals, vec![0, 128, 255]);
+        for v in &loaded.submeshes[5].vertices {
+            assert_eq!(v.night_emissive, 0);
+        }
+
+        // Verify simplify_for_zoom preserves night_emissive & night_floodlight on a large mesh (>300 tris).
+        let mut grid_verts = Vec::new();
+        let mut grid_indices = Vec::new();
+        let n = 16usize;
+        for y in 0..=n {
+            for x in 0..=n {
+                grid_verts.push(ModelVertex {
+                    pos: [x as f32, y as f32, ((x + y) % 3) as f32 * 0.1],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [x as f32 / n as f32, y as f32 / n as f32],
+                    night_emissive: 255,
+                    night_floodlight: ((y as f32 / n as f32) * 255.0).round() as u8,
+                });
+            }
+        }
+        for y in 0..n {
+            for x in 0..n {
+                let a = (y * (n + 1) + x) as u32;
+                let b = a + 1;
+                let c = a + (n + 1) as u32;
+                let d = c + 1;
+                grid_indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let big = LoadedModel {
+            submeshes: vec![ModelSubmesh {
+                material: SubmeshMaterial::SolidColor([200, 180, 160, 255]),
+                vertices: grid_verts,
+                indices: grid_indices,
+            }],
+        };
+        let (simplified, _) = big.simplify_for_zoom(14);
+        assert!(simplified.triangle_count() < big.triangle_count());
+        assert!(!simplified.submeshes[0].vertices.is_empty());
+        assert!(simplified.submeshes[0].vertices.iter().all(|v| v.night_emissive == 255));
+        assert!(simplified.submeshes[0].vertices.iter().any(|v| v.night_floodlight > 128));
+    }
 }

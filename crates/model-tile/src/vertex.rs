@@ -24,6 +24,10 @@ pub struct ModelTileVertex {
     pub normal: [i8; 3],
     /// The layer of the tile's texture array.
     pub layer: u8,
+    /// Per-vertex night emissive weight (`0` = normal, `255` = self-lit at night).
+    pub night_emissive: u8,
+    /// Per-vertex architectural night floodlight weight (`0..=255` from `_FLOODLIGHT`).
+    pub night_floodlight: u8,
 }
 
 impl ModelTileVertex {
@@ -38,7 +42,16 @@ impl ModelTileVertex {
             v: unsigned(coordinate[1]),
             normal: normal.map(signed),
             layer,
+            night_emissive: 0,
+            night_floodlight: 0,
         }
+    }
+
+    /// Sets the per-vertex nocturnal emissive and floodlight weights (bytes 14 and 15).
+    pub fn with_night_lighting(mut self, emissive: u8, floodlight: u8) -> Self {
+        self.night_emissive = emissive;
+        self.night_floodlight = floodlight;
+        self
     }
 
     /// Sets the position, given in tile space, as a place in the tile's
@@ -60,8 +73,8 @@ impl ModelTileVertex {
     }
 
     /// The vertex's bytes, appended to a vertex block: the fields in the
-    /// tile's order, each little-endian, with the reserved two bytes that
-    /// make the stride a multiple of four.
+    /// tile's order, each little-endian, followed by the per-vertex night
+    /// emissive and floodlight bytes (making the stride 16 bytes, a multiple of four).
     pub fn append_to(&self, block: &mut Vec<u8>) {
         let start = block.len();
         for value in [self.x, self.y, self.z, self.u, self.v] {
@@ -69,7 +82,7 @@ impl ModelTileVertex {
         }
         block.extend(self.normal.map(|component| component as u8));
         block.push(self.layer);
-        block.extend_from_slice(&[0, 0]);
+        block.extend_from_slice(&[self.night_emissive, self.night_floodlight]);
         debug_assert_eq!(block.len() - start, ModelTileContents::VERTEX_STRIDE);
     }
 }

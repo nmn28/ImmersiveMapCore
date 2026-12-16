@@ -283,6 +283,26 @@ impl ModelTileSubsystem {
         self.draw_items.len()
     }
 
+    /// Returns `(draw_calls, triangles)` submitted by model tiles in the most recent frame.
+    pub fn drawn_stats(&self) -> (usize, usize) {
+        let mut draw_calls = 0usize;
+        let mut triangles = 0usize;
+        for item in &self.draw_items {
+            let ranges = if item.is_landmark {
+                &item.mesh.landmark_index_ranges
+            } else {
+                &item.mesh.regular_index_ranges
+            };
+            for range in ranges {
+                if range.end > range.start {
+                    draw_calls += 1;
+                    triangles += (range.end - range.start) as usize / 3;
+                }
+            }
+        }
+        (draw_calls, triangles)
+    }
+
     /// Ray-picks currently drawn archive/landmark models at their exact lifted world placement,
     /// returning the nearest positive hit `(t_world, EndurePickResult)`.
     pub fn pick_models(

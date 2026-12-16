@@ -1149,17 +1149,17 @@ struct KitBuildingSpanWire {
     osm_id: Option<IdWire>,
     #[serde(default)]
     seed: f32,
-    #[serde(alias = "minX", alias = "min_x")]
+    #[serde(alias = "minX", alias = "min_x", default)]
     min_x: f32,
-    #[serde(alias = "minY", alias = "min_y")]
+    #[serde(alias = "minY", alias = "min_y", default)]
     min_y: f32,
     #[serde(alias = "minZ", alias = "min_z", default)]
     min_z: f32,
-    #[serde(alias = "maxX", alias = "max_x")]
+    #[serde(alias = "maxX", alias = "max_x", default)]
     max_x: f32,
-    #[serde(alias = "maxY", alias = "max_y")]
+    #[serde(alias = "maxY", alias = "max_y", default)]
     max_y: f32,
-    #[serde(alias = "maxZ", alias = "max_z")]
+    #[serde(alias = "maxZ", alias = "max_z", default)]
     max_z: f32,
 }
 

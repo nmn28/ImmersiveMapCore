@@ -524,6 +524,29 @@ pub fn raycast_building_tile_local_with_lifts(
     datum_metres: f64,
     lift_to_local_z: f64,
 ) -> Option<(f64, f32, f32)> {
+    raycast_building_tile_local_with_lifts_and_ordinal(
+        local_origin,
+        local_dir,
+        vertices,
+        indices,
+        lifts,
+        datum_metres,
+        lift_to_local_z,
+    )
+    .map(|(t, seed, elev_m, _, _)| (t, seed, elev_m))
+}
+
+/// Raycasts a local-space procedural building tile accounting for per-building cached `[upperLiftM, baseLiftM]`
+/// relief lifts, returning `(t_local, seed, hit_elev_m, building_ordinal, hit_local_xy)`.
+pub fn raycast_building_tile_local_with_lifts_and_ordinal(
+    local_origin: [f64; 3],
+    local_dir: [f64; 3],
+    vertices: &[f32],
+    indices: &[u32],
+    lifts: &[[f32; 2]],
+    datum_metres: f64,
+    lift_to_local_z: f64,
+) -> Option<(f64, f32, f32, usize, [f32; 2])> {
     let apply_lifts = !lifts.is_empty() && lift_to_local_z > 0.0;
     let lifted_vertex = |idx: usize| -> ([f64; 3], f32) {
         let x = f64::from(vertices[idx]);
@@ -539,7 +562,7 @@ pub fn raycast_building_tile_local_with_lifts(
             ([x, y, z], 0.0)
         }
     };
-    let mut best: Option<(f64, f32, f32)> = None;
+    let mut best: Option<(f64, f32, f32, usize, [f32; 2])> = None;
     for tri in indices.chunks_exact(3) {
         let i0 = tri[0] as usize * ENDURE_BUILDING_VERTEX_FLOATS;
         let i1 = tri[1] as usize * ENDURE_BUILDING_VERTEX_FLOATS;
@@ -554,9 +577,12 @@ pub fn raycast_building_tile_local_with_lifts(
         let (v1, _) = lifted_vertex(i1);
         let (v2, _) = lifted_vertex(i2);
         if let Some(t) = ray_triangle_intersect(local_origin, local_dir, v0, v1, v2)
-            && best.is_none_or(|(bt, _, _)| t < bt)
+            && best.is_none_or(|(bt, _, _, _, _)| t < bt)
         {
             let seed = vertices[i0 + 10]; // seed_facade.x
+            let ordinal = (vertices[i0 + 13].max(0.0) + 0.5) as usize; // seed_facade.w
+            let hit_local_x = (local_origin[0] + local_dir[0] * t) as f32;
+            let hit_local_y = (local_origin[1] + local_dir[1] * t) as f32;
             let hit_local_z = local_origin[2] + local_dir[2] * t;
             let elev_m = if apply_lifts {
                 let lift_offset = (f64::from(upper0) - datum_metres) * lift_to_local_z;
@@ -564,7 +590,7 @@ pub fn raycast_building_tile_local_with_lifts(
             } else {
                 hit_local_z as f32
             };
-            best = Some((t, seed, elev_m));
+            best = Some((t, seed, elev_m, ordinal, [hit_local_x, hit_local_y]));
         }
     }
     best

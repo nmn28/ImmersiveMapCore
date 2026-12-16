@@ -1187,6 +1187,10 @@ export class ImmersiveMapEndureController {
     if (tile.buildingSpans) {
       this.buildingSpansByTile.set(tile.key, tile.buildingSpans);
     }
+    const spansJson =
+      tile.buildingSpans && tile.buildingSpans.length > 0
+        ? JSON.stringify(tile.buildingSpans)
+        : undefined;
     this.engine?.upsert_procedural_building_tile(
       tile.key,
       tile.tileLat,
@@ -1196,6 +1200,7 @@ export class ImmersiveMapEndureController {
       tile.contactIndices,
       tile.byteBudgetBytes ?? 128 * 1024 * 1024,
       tile.buildingAnchors,
+      spansJson,
     );
     this.requestFrameFn?.();
   }

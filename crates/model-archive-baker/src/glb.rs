@@ -3,6 +3,7 @@ use std::path::Path;
 
 use image::RgbaImage;
 use meshopt::{SimplifyOptions, VertexDataAdapter, ffi as meshopt_ffi};
+use model_tile::ModelTileVertex;
 use serde_json::Value;
 
 /// Material appearance for a submesh.
@@ -25,29 +26,37 @@ pub struct ModelVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    /// Per-vertex night emissive flag (`0` = normal, `255` = self-lit at night).
+    /// Per-vertex night emissive class stored in IMMT byte 14:
+    /// `0` = none, `1` = `window*`, `2` = `neon*`, `3` = `entrance*`, `4` = `lamp*`.
     pub night_emissive: u8,
     /// Per-vertex architectural night floodlight intensity (`0..=255` from `_FLOODLIGHT`).
     pub night_floodlight: u8,
 }
 
-/// Classifies a glTF material name into IMMT byte 14 (`night_emissive`).
-/// Returns `255` for Barrelman self-lit night material prefixes (`window*`,
-/// `neon*`, `entrance*`, `lamp*`, case-insensitive); `glass*` and all other
-/// materials return `0`.
+/// Classifies a glTF material name into IMMT byte 14 (`night_emissive` class):
+/// - `0` = none (default, including `glass*` and unlit architectural materials)
+/// - `1` = `window*` (curtain wall / windows — vertical-face procedural window grid at night)
+/// - `2` = `neon*` (neon signs — solid night emissive)
+/// - `3` = `entrance*` (entrances — solid night emissive)
+/// - `4` = `lamp*` (lamps/lights — solid night emissive)
+///
+/// Matching is case-insensitive after trimming ASCII whitespace. Precedence checks
+/// `neon`, `entrance`, `lamp`, `window` in order (mutually exclusive prefixes).
 pub fn classify_night_emissive_material(name: Option<&str>) -> u8 {
     let Some(raw) = name else {
-        return 0;
+        return ModelTileVertex::EMISSIVE_CLASS_NONE;
     };
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("window")
-        || lower.starts_with("neon")
-        || lower.starts_with("entrance")
-        || lower.starts_with("lamp")
-    {
-        255
+    if lower.starts_with("neon") {
+        ModelTileVertex::EMISSIVE_CLASS_NEON
+    } else if lower.starts_with("entrance") {
+        ModelTileVertex::EMISSIVE_CLASS_ENTRANCE
+    } else if lower.starts_with("lamp") {
+        ModelTileVertex::EMISSIVE_CLASS_LAMP
+    } else if lower.starts_with("window") {
+        ModelTileVertex::EMISSIVE_CLASS_WINDOW
     } else {
-        0
+        ModelTileVertex::EMISSIVE_CLASS_NONE
     }
 }
 
@@ -1308,23 +1317,42 @@ mod tests {
 
     #[test]
     fn classify_night_emissive_material_matches_barrelman_prefixes() {
-        for lit in [
-            "window",
-            "window_warm",
-            "Window_Office_01",
-            "NEON_SIGN",
-            "neonRed",
-            "entrance",
-            "Entrance_Lobby",
-            "lamp",
-            "lamp_post_warm",
-        ] {
-            assert_eq!(classify_night_emissive_material(Some(lit)), 255, "expected lit for {lit}");
+        for w in ["window", "window_warm", "Window_Office_01", "  WINDOW_CURTAIN  "] {
+            assert_eq!(
+                classify_night_emissive_material(Some(w)),
+                ModelTileVertex::EMISSIVE_CLASS_WINDOW,
+                "expected class 1 (window) for {w}"
+            );
+        }
+        for n in ["neon", "NEON_SIGN", "neonRed", "  neon_pink"] {
+            assert_eq!(
+                classify_night_emissive_material(Some(n)),
+                ModelTileVertex::EMISSIVE_CLASS_NEON,
+                "expected class 2 (neon) for {n}"
+            );
+        }
+        for e in ["entrance", "Entrance_Lobby", "ENTRANCE_MAIN"] {
+            assert_eq!(
+                classify_night_emissive_material(Some(e)),
+                ModelTileVertex::EMISSIVE_CLASS_ENTRANCE,
+                "expected class 3 (entrance) for {e}"
+            );
+        }
+        for l in ["lamp", "lamp_post_warm", "LAMP_01"] {
+            assert_eq!(
+                classify_night_emissive_material(Some(l)),
+                ModelTileVertex::EMISSIVE_CLASS_LAMP,
+                "expected class 4 (lamp) for {l}"
+            );
         }
         for unlit in ["glass", "glass_curtain", "GLASS_DARK", "stone", "brick_red", "roof_metal", ""] {
-            assert_eq!(classify_night_emissive_material(Some(unlit)), 0, "expected unlit for {unlit}");
+            assert_eq!(
+                classify_night_emissive_material(Some(unlit)),
+                ModelTileVertex::EMISSIVE_CLASS_NONE,
+                "expected class 0 (none) for {unlit}"
+            );
         }
-        assert_eq!(classify_night_emissive_material(None), 0);
+        assert_eq!(classify_night_emissive_material(None), ModelTileVertex::EMISSIVE_CLASS_NONE);
     }
 
     #[test]
@@ -1383,9 +1411,15 @@ mod tests {
         let loaded = load_glb_from_bytes(&glb, 1.0, 0.0, 0.0).expect("load GLB");
         assert_eq!(loaded.submeshes.len(), 6);
 
-        for idx in 0..4 {
+        let expected_classes = [
+            ModelTileVertex::EMISSIVE_CLASS_WINDOW,
+            ModelTileVertex::EMISSIVE_CLASS_NEON,
+            ModelTileVertex::EMISSIVE_CLASS_ENTRANCE,
+            ModelTileVertex::EMISSIVE_CLASS_LAMP,
+        ];
+        for (idx, &expected) in expected_classes.iter().enumerate() {
             for v in &loaded.submeshes[idx].vertices {
-                assert_eq!(v.night_emissive, 255, "submesh {idx}");
+                assert_eq!(v.night_emissive, expected, "submesh {idx}");
                 assert_eq!(v.night_floodlight, 0, "submesh {idx}");
             }
         }
@@ -1409,7 +1443,7 @@ mod tests {
                     pos: [x as f32, y as f32, ((x + y) % 3) as f32 * 0.1],
                     normal: [0.0, 0.0, 1.0],
                     uv: [x as f32 / n as f32, y as f32 / n as f32],
-                    night_emissive: 255,
+                    night_emissive: ModelTileVertex::EMISSIVE_CLASS_WINDOW,
                     night_floodlight: ((y as f32 / n as f32) * 255.0).round() as u8,
                 });
             }
@@ -1433,7 +1467,7 @@ mod tests {
         let (simplified, _) = big.simplify_for_zoom(14);
         assert!(simplified.triangle_count() < big.triangle_count());
         assert!(!simplified.submeshes[0].vertices.is_empty());
-        assert!(simplified.submeshes[0].vertices.iter().all(|v| v.night_emissive == 255));
+        assert!(simplified.submeshes[0].vertices.iter().all(|v| v.night_emissive == ModelTileVertex::EMISSIVE_CLASS_WINDOW));
         assert!(simplified.submeshes[0].vertices.iter().any(|v| v.night_floodlight > 128));
     }
 }

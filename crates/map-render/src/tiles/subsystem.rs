@@ -261,12 +261,24 @@ struct CachedBuildingLifts {
     bind_group: wgpu::BindGroup,
 }
 
+/// Per-tile filtered tree instance buffer when archive model footprints suppress
+/// one or more trees in that tile.
+enum TileTreeFilter {
+    Unfiltered,
+    Filtered {
+        buffer: Option<wgpu::Buffer>,
+        count: u32,
+        quarter_starts: Vec<u32>,
+    },
+}
+
 /// A tile's trees in the frame: its uniform slot and the runs of its instances drawn.
 struct TreeDraw {
     tile: TileKey,
     slot: u32,
     ranges: Vec<(u32, u32)>,
     stencil: u32,
+    uses_filtered_buffer: bool,
 }
 
 /// What the tiles did in the last frame.
@@ -455,6 +467,8 @@ pub struct FlatTilesSubsystem {
     linear_sampler: wgpu::Sampler,
     replaced_buildings: Option<SharedReplacedBuildings>,
     hidden_buildings: HiddenBuildingIndexBuffers,
+    filtered_trees: HashMap<TileKey, TileTreeFilter>,
+    filtered_trees_version: u64,
     /// The trees: their pipeline, the model (none when the host ships none,
     /// or it does not read), their frame, the tiles' uniform slots, their
     /// settings, the sun they are lit by and their own rise.
@@ -623,6 +637,7 @@ impl FlatTilesSubsystem {
         self.loader = loader;
         self.resident.clear();
         self.hidden_buildings.clear();
+        self.filtered_trees.clear();
         self.building_lifts.clear();
         self.previous.clear();
         self.planned_frame = 0;
@@ -1264,6 +1279,8 @@ impl FlatTilesSubsystem {
             linear_sampler: linear,
             replaced_buildings: None,
             hidden_buildings: HiddenBuildingIndexBuffers::default(),
+            filtered_trees: HashMap::new(),
+            filtered_trees_version: 0,
             tree_pipelines,
             tree_model,
             tree_frame_buffer,
@@ -1450,6 +1467,7 @@ impl FlatTilesSubsystem {
                         Ok(gpu) => {
                             self.resident.insert(tile_key, Resident { gpu: Some(gpu), last_used: self.use_clock, stale, _glyphs: glyphs });
                             self.hidden_buildings.invalidate_tile(&tile_key);
+                            self.filtered_trees.remove(&tile_key);
                             self.building_lifts.remove(&tile_key);
                             self.retry.register_success(&tile_key, now);
                         }
@@ -1504,6 +1522,7 @@ impl FlatTilesSubsystem {
                 }
                 if let Some(resident) = self.resident.remove(&tile) {
                     self.hidden_buildings.invalidate_tile(&tile);
+                    self.filtered_trees.remove(&tile);
                     self.building_lifts.remove(&tile);
                     total -= bytes(&resident);
                 }
@@ -1965,6 +1984,21 @@ impl FlatTilesSubsystem {
         self.tree_level = if zoom >= settings.near_detail_zoom { 0 } else { 1 };
         let flat = &context.view.presentation.flat;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        let (footprints_version, model_footprints) = match &self.replaced_buildings {
+            Some(shared) => {
+                let rb = shared.lock().expect("not poisoned");
+                if rb.model_footprints.is_empty() {
+                    (rb.footprints_version, Vec::new())
+                } else {
+                    (rb.footprints_version, rb.model_footprints.clone())
+                }
+            }
+            None => (0, Vec::new()),
+        };
+        if footprints_version != self.filtered_trees_version {
+            self.filtered_trees.clear();
+            self.filtered_trees_version = footprints_version;
+        }
         let mut drawn = 0;
         for placement in planned {
             let square = buildings::square(placement.tile, placement.wrap);
@@ -1972,15 +2006,49 @@ impl FlatTilesSubsystem {
             if rise <= 0.0 {
                 continue;
             }
-            let Some(trees) = self.resident.get(&key(placement.tile)).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref()) else {
+            let tile_key = key(placement.tile);
+            let Some(trees) = self.resident.get(&tile_key).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref()) else {
                 continue;
             };
+            if !model_footprints.is_empty() && !self.filtered_trees.contains_key(&tile_key) {
+                let entry = match trees::filter_tree_instances_against_footprints(
+                    placement.tile.z,
+                    placement.tile.x,
+                    placement.tile.y,
+                    &trees.instance_bytes,
+                    trees.count,
+                    &trees.quarter_starts,
+                    &model_footprints,
+                ) {
+                    Some((filtered_bytes, kept_count, filtered_quarters)) => {
+                        let buffer = if kept_count > 0 {
+                            Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("filtered tile trees"),
+                                contents: &filtered_bytes,
+                                usage: wgpu::BufferUsages::VERTEX,
+                            }))
+                        } else {
+                            None
+                        };
+                        TileTreeFilter::Filtered { buffer, count: kept_count, quarter_starts: filtered_quarters }
+                    }
+                    None => TileTreeFilter::Unfiltered,
+                };
+                self.filtered_trees.insert(tile_key, entry);
+            }
+            let (tree_count, quarter_starts, uses_filtered_buffer) = match self.filtered_trees.get(&tile_key) {
+                Some(TileTreeFilter::Filtered { count, quarter_starts, .. }) => (*count, quarter_starts.as_slice(), true),
+                _ => (trees.count, trees.quarter_starts.as_slice(), false),
+            };
+            if tree_count == 0 {
+                continue;
+            }
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, quarter_starts.len() == buildings::QUARTER_COUNT + 1);
             if quarters == 0 {
                 continue;
             }
-            let ranges = trees::instance_ranges(trees.count, &trees.quarter_starts, quarters, share);
+            let ranges = trees::instance_ranges(tree_count, quarter_starts, quarters, share);
             if ranges.is_empty() {
                 continue;
             }
@@ -1988,7 +2056,13 @@ impl FlatTilesSubsystem {
             let slot = self.tree_draws.len() as u32;
             self.tree_slots.extend_from_slice(&trees::tree_tile_bytes([ox, oy], size, rise, model.contents.height_metres));
             self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
-            self.tree_draws.push(TreeDraw { tile: key(placement.tile), slot, ranges, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+            self.tree_draws.push(TreeDraw {
+                tile: tile_key,
+                slot,
+                ranges,
+                stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT,
+                uses_filtered_buffer,
+            });
         }
         self.stats.trees = drawn;
     }
@@ -2022,15 +2096,22 @@ impl FlatTilesSubsystem {
         pass.set_vertex_buffer(0, model.buffer.slice(vertices..vertices + u64::from(level.vertex_count) * trees::TreeModelContents::VERTEX_STRIDE));
         pass.set_index_buffer(model.index_buffer().slice(indices..indices + u64::from(level.index_count) * 2), wgpu::IndexFormat::Uint16);
         for draw in &self.tree_draws {
-            let Some(tree_geometry) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
-            let (gpu, geometry) = tree_geometry;
+            let (instance_buf, base_offset) = if draw.uses_filtered_buffer {
+                let Some(TileTreeFilter::Filtered { buffer: Some(buf), .. }) = self.filtered_trees.get(&draw.tile) else {
+                    continue;
+                };
+                (buf, 0u64)
+            } else {
+                let Some(tree_geometry) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
+                (&tree_geometry.0.buffer, tree_geometry.1.byte_offset)
+            };
             pass.set_bind_group(1, &self.tree_tiles_group, &[draw.slot * trees::TREE_TILE_SLOT_BYTES as u32]);
             pass.set_stencil_reference(draw.stencil);
             // Each run bound from its first tree, so no draw needs a first instance (not every GL device has one).
             for &(start, end) in &draw.ranges {
-                let from = geometry.byte_offset + u64::from(start) * trees::TREE_INSTANCE_STRIDE;
-                let to = geometry.byte_offset + u64::from(end) * trees::TREE_INSTANCE_STRIDE;
-                pass.set_vertex_buffer(1, gpu.buffer.slice(from..to));
+                let from = base_offset + u64::from(start) * trees::TREE_INSTANCE_STRIDE;
+                let to = base_offset + u64::from(end) * trees::TREE_INSTANCE_STRIDE;
+                pass.set_vertex_buffer(1, instance_buf.slice(from..to));
                 pass.draw_indexed(0..level.index_count, 0, 0..end - start);
             }
         }

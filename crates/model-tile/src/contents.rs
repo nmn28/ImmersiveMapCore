@@ -95,7 +95,8 @@
 //!     6   u16 x 2  texture coordinate, unsigned normalized, V down
 //!     10  i8 x 3   normal, signed normalized, tile space
 //!     13  u8       texture layer
-//!     14  u8       night emissive, unsigned normalized (0 = normal, 255 = self-lit at night)
+//!     14  u8       night emissive class (0 = none, 1 = window*, 2 = neon*,
+//!                  3 = entrance*, 4 = lamp*; >4 treated as legacy solid weight)
 //!     15  u8       night floodlight, unsigned normalized (0..255 from _FLOODLIGHT)
 //! ```
 //!
@@ -155,7 +156,8 @@ impl Model {
     /// Resolves the primary raw OSM element ID represented by this model:
     /// 1. First `replaced_buildings` entry at map tile zoom 15 (`element.id()`),
     /// 2. Else first `replaced_buildings` entry at any zoom (`element.id()`),
-    /// 3. Else parses `photo_osm_{way|relation|node}_(\d+)` from `self.id`.
+    /// 3. Else parses an OSM ID from `self.id` (`photo_osm_{way|relation|node}_(\d+)`,
+    ///    `osm_{way|relation|node}_(\d+)`, `{way|relation|node}[/_](\d+)`, or pure numeric `(\d+)`).
     pub fn primary_osm_id(&self) -> Option<u64> {
         if let Some(entry) = self
             .replaced_buildings
@@ -171,7 +173,7 @@ impl Model {
         {
             return Some(entry.element.id());
         }
-        parse_photo_osm_id(&self.id)
+        parse_photo_osm_id(&self.id).or_else(|| parse_model_id_osm_id(&self.id))
     }
 }
 
@@ -179,6 +181,41 @@ impl Model {
 pub fn parse_photo_osm_id(id: &str) -> Option<u64> {
     for prefix in ["photo_osm_way_", "photo_osm_relation_", "photo_osm_node_"] {
         if let Some(rest) = id.strip_prefix(prefix) {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                if let Ok(parsed) = rest[..digits_len].parse::<u64>()
+                    && parsed > 0
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a numeric OSM ID from additional OSM-encoded model IDs (`osm_way_123`,
+/// `way/123`, `way_123`, `relation/123`, `node/123`, or pure numeric `"123"`).
+fn parse_model_id_osm_id(id: &str) -> Option<u64> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok().filter(|&v| v > 0);
+    }
+    for prefix in [
+        "osm_way_",
+        "osm_relation_",
+        "osm_node_",
+        "way/",
+        "relation/",
+        "node/",
+        "way_",
+        "relation_",
+        "node_",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
             let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits_len > 0 {
                 if let Ok(parsed) = rest[..digits_len].parse::<u64>()

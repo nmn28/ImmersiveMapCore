@@ -669,5 +669,31 @@ mod tests {
             .collect();
         // First 3 verts come from surviving upstream bm_a; next 3 from newly merged bm_b.
         assert_eq!(pairs, vec![(255, 200), (255, 200), (255, 200), (0, 77), (0, 77), (0, 77)]);
+
+        // 3. Pure-upstream tile (NO new Endure models) with one excluded upstream ID strips ONLY
+        //    the excluded model and re-bakes cleanly (passthrough == false).
+        let merged_upstream = UpstreamTile {
+            z: 14,
+            x: tx,
+            y: ty,
+            raw_compressed: outcome_merged.writer_tile.data,
+            tile_compression: Compression::Gzip,
+            contents: contents_m,
+        };
+        let drop_one = HashSet::from(["bm_a".to_owned()]);
+        let stripped = bake_single_tile(14, tx, ty, Some(&merged_upstream), &drop_one, &[], Preset::Fastest)
+            .expect("strip one model from pure upstream tile")
+            .expect("tile still has bm_b");
+        assert!(!stripped.passthrough, "tile with dropped upstream id must be re-baked, not passed through");
+        let raw_s = decompress_if_needed(&stripped.writer_tile.data, Compression::Gzip).unwrap();
+        let contents_s = ModelTileContents::decode(&raw_s).unwrap();
+        assert_eq!(contents_s.models.len(), 1);
+        assert_eq!(contents_s.models[0].id, "bm_b");
+
+        // 4. Pure-upstream tile where ALL models are excluded returns Ok(None) (omits empty tile).
+        let drop_all = HashSet::from(["bm_a".to_owned(), "bm_b".to_owned()]);
+        let empty = bake_single_tile(14, tx, ty, Some(&merged_upstream), &drop_all, &[], Preset::Fastest)
+            .expect("strip all models from pure upstream tile");
+        assert!(empty.is_none(), "tile with all upstream models excluded must be omitted");
     }
 }

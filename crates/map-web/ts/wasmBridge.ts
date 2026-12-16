@@ -171,6 +171,7 @@ export interface WasmMapEngine {
     contact_idx: Uint32Array,
     byte_budget: number,
     building_anchors?: Float32Array,
+    building_spans_json?: string,
   ): void;
   endure_debug_ground_contact_error_json(): string;
   remove_procedural_building_tile(key: string): boolean;

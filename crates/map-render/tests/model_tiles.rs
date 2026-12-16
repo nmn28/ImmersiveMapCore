@@ -891,3 +891,330 @@ fn offscreen_engine_hot_loads_tree_model_and_label_assets() {
     assert!(engine.has_labels(), "engine has labels after hot-load");
     validated_frame(&mut engine);
 }
+
+/// Builds a v6 IMMT tile with a single gray box of custom tile-space bounds `[min, max]`
+/// and per-vertex `(night_emissive, night_floodlight)` bytes 14 & 15.
+#[allow(clippy::too_many_arguments)]
+fn build_boxed_gray_model_tile_with_night(
+    z: u32,
+    x: u32,
+    y: u32,
+    lat: f64,
+    lon: f64,
+    model_id: &str,
+    replaced_way_id: u64,
+    min: [f32; 3],
+    max: [f32; 3],
+    night_emissive: u8,
+    night_floodlight: u8,
+) -> Vec<u8> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut push_quad = |corners: [[f32; 3]; 4], normal: [f32; 3]| {
+        let base = (vertices.len() / 16) as u32;
+        let uvs = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
+        for (pos, uv) in corners.iter().zip(uvs.iter()) {
+            let mut v = ModelTileVertex::new(normal, 0, *uv)
+                .with_night_lighting(night_emissive, night_floodlight);
+            v.place(*pos, min, max);
+            v.append_to(&mut vertices);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    push_quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0]);
+    push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0]);
+    push_quad([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [0.0, 1.0, 0.0]);
+    push_quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], [1.0, 0.0, 0.0]);
+    push_quad([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]], [-1.0, 0.0, 0.0]);
+
+    let mip0: Vec<u8> = (0..4).flat_map(|_| GRAY_ASTC_BLOCK).collect();
+    let mip1: Vec<u8> = GRAY_ASTC_BLOCK.to_vec();
+
+    ModelTile {
+        zoom: z,
+        x,
+        y,
+        models: vec![Model {
+            id: model_id.to_owned(),
+            latitude: lat,
+            longitude: lon,
+            altitude_meters: 0.0,
+            replaced_buildings: vec![
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 14 },
+                ReplacedBuilding { element: ModelTileElement::Way(replaced_way_id), map_tile_zoom: 15 },
+            ],
+            first_index: 0,
+            index_count: indices.len() as u32,
+            first_vertex: 0,
+            vertex_count: (vertices.len() / 16) as u32,
+            bounds_minimum: min,
+            bounds_maximum: max,
+        }],
+        bounds_minimum: min,
+        bounds_maximum: max,
+        vertices,
+        indices,
+        texture: Texture {
+            width: 16,
+            height: 16,
+            block_edge: 8,
+            layer_count: 1,
+            levels: vec![vec![mip0], vec![mip1]],
+        },
+    }
+    .serialized()
+}
+
+#[test]
+fn offscreen_emissive_class_window_mask_and_legacy_compat() {
+    let lat = 37.7749;
+    let lon = -122.4194;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    // Skyscraper tower (~280 m x 280 m x 280 m) centered in the z14 tile so a pitched camera
+    // sees dozens of 3.5 m floors x 3.0 m bays on the vertical south facade as well as the roof.
+    let tower_min = [1750.0f32, 1750.0, 0.0];
+    let tower_max = [2350.0f32, 2350.0, 600.0];
+    let make_archive = |id: &str, emissive: u8| -> std::sync::Arc<[u8]> {
+        let immt = build_boxed_gray_model_tile_with_night(
+            14, tx, ty, center_lat, center_lon, id, 30_001, tower_min, tower_max, emissive, 0,
+        );
+        pmtiles::write_archive(
+            vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&immt) }],
+            pmtiles::Compression::Gzip,
+            pmtiles::TileType::Unknown,
+        )
+        .expect("archive")
+        .into()
+    };
+
+    let none_archive = make_archive("bm_none", ModelTileVertex::EMISSIVE_CLASS_NONE);
+    let window_archive = make_archive("bm_window", ModelTileVertex::EMISSIVE_CLASS_WINDOW);
+    let neon_archive = make_archive("bm_neon", ModelTileVertex::EMISSIVE_CLASS_NEON);
+    let entrance_archive = make_archive("bm_entrance", ModelTileVertex::EMISSIVE_CLASS_ENTRANCE);
+    let lamp_archive = make_archive("bm_lamp", ModelTileVertex::EMISSIVE_CLASS_LAMP);
+    let legacy_archive = make_archive("bm_legacy_255", 255);
+
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    for is_webgl2 in [false, true] {
+        let mut settings = MapSettings::day("en");
+        settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+        let mut engine = match pollster::block_on(MapEngine::offscreen_with_webgl2(256, 256, &tiles, &settings, is_webgl2)) {
+            Ok(engine) => engine,
+            Err(EngineError::NoAdapter(why)) => {
+                eprintln!("no GPU adapter, skipping emissive class window mask test (is_webgl2={is_webgl2}): {why}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+
+        // 1. Pitched view showing full-height vertical south wall + roof at night (rise_seconds = 0).
+        let mut scene = engine.scene_settings();
+        scene.extrusion.rise_seconds = 0.0;
+        engine.set_scene_settings(scene);
+        engine.set_camera_position(center_lat, center_lon, 15.0, 0.0, 1.0).expect("camera");
+        engine.set_frame_time(Some(0.0));
+        engine.set_model_tile_use_astc(false);
+        engine.set_endure_environment(EndureEnvironmentConfig {
+            night: 1.0,
+            fog_near_m: 20_000.0,
+            fog_far_m: 40_000.0,
+            ..Default::default()
+        });
+
+        engine.set_model_archive(None);
+        validated_frame(&mut engine);
+        let baseline = engine.read_pixels().expect("baseline");
+
+        engine.set_model_archive_memory("night-none", none_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let none_px = engine.read_pixels().expect("none");
+        let (none_rgb, none_n) = mean_changed_rgb(&baseline, &none_px);
+        assert!(none_n > 500);
+
+        engine.set_model_archive_memory("night-window", window_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let window_px = engine.read_pixels().expect("window");
+        let (window_rgb, window_n) = mean_changed_rgb(&baseline, &window_px);
+        assert!(window_n > 500);
+
+        engine.set_model_archive_memory("night-neon", neon_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let neon_px = engine.read_pixels().expect("neon");
+
+        engine.set_model_archive_memory("night-entrance", entrance_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let entrance_px = engine.read_pixels().expect("entrance");
+        let (entrance_rgb, entrance_n) = mean_changed_rgb(&baseline, &entrance_px);
+        assert!(entrance_n > 500);
+
+        engine.set_model_archive_memory("night-lamp", lamp_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let lamp_px = engine.read_pixels().expect("lamp");
+
+        engine.set_model_archive_memory("night-legacy", legacy_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let legacy_px = engine.read_pixels().expect("legacy");
+        assert_eq!(neon_px, entrance_px, "classes 2 and 3 must both emit solid emissive (is_webgl2={is_webgl2})");
+        assert_eq!(lamp_px, entrance_px, "classes 4 and 3 must both emit solid emissive (is_webgl2={is_webgl2})");
+        assert_eq!(
+            entrance_px, legacy_px,
+            "solid class 3 (entrance) and legacy byte14=255 must render identically (is_webgl2={is_webgl2})"
+        );
+
+        let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        // Class 1 (window*) has partial vertical-face lit cells (~40%) and unlit roof,
+        // so its mean luminance is strictly between unlit class 0 and solid class 3!
+        assert!(
+            luma(window_rgb) > luma(none_rgb) + 10.0,
+            "class 1 window wall must have lit amber cells brighter than class 0 (is_webgl2={is_webgl2}): win={window_rgb:?} none={none_rgb:?}"
+        );
+        assert!(
+            luma(window_rgb) < luma(entrance_rgb) - 20.0,
+            "class 1 window mask must be darker overall than solid emissive class 3 (is_webgl2={is_webgl2}): win={window_rgb:?} solid={entrance_rgb:?}"
+        );
+
+        // 2. Top-down (pitch = 0) sees ONLY the horizontal roof (normal.z == 1.0):
+        //    class 1 roof must stay completely unlit (identical to class 0)!
+        engine.set_camera_position(center_lat, center_lon, 16.0, 0.0, 0.0).expect("camera top-down");
+        engine.set_model_archive_memory("roof-none", none_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let roof_none = engine.read_pixels().expect("roof none");
+
+        engine.set_model_archive_memory("roof-window", window_archive.clone());
+        wait_for_model_draw(&mut engine);
+        let roof_window = engine.read_pixels().expect("roof window");
+        assert_eq!(
+            roof_none, roof_window,
+            "class 1 horizontal roof (|n.z| >= 0.35) must not glow amber at night (is_webgl2={is_webgl2})"
+        );
+    }
+}
+
+#[test]
+fn offscreen_instanced_props_suppressed_inside_archive_model_footprint() {
+    use map_render::{ENDURE_KIT_VERTEX_FLOATS, EndureInstanceInput};
+
+    // London Stadium (51.5387, -0.0166)
+    let lat = 51.5387;
+    let lon = -0.0166;
+    let (tx, ty) = lat_lon_to_tile(lat, lon, 14);
+    let (w, s, e, n) = pmtiles::tile_bounds_deg(14, tx, ty);
+    let center_lat = (s + n) * 0.5;
+    let center_lon = (w + e) * 0.5;
+
+    // Realistic stadium footprint (~260 m x 260 m x 75 m tall) centered in the z14 tile.
+    let immt = build_boxed_gray_model_tile_with_night(
+        14,
+        tx,
+        ty,
+        center_lat,
+        center_lon,
+        "bm_london-stadium",
+        88_001,
+        [1700.0, 1700.0, 0.0],
+        [2400.0, 2400.0, 200.0],
+        0,
+        0,
+    );
+    let archive: std::sync::Arc<[u8]> = pmtiles::write_archive(
+        vec![pmtiles::WriterTile { z: 14, x: tx, y: ty, data: gzip_bytes(&immt) }],
+        pmtiles::Compression::Gzip,
+        pmtiles::TileType::Unknown,
+    )
+    .expect("archive")
+    .into();
+
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent-vector.pmtiles"));
+    let tiles = TileSettings { loader_threads: Some(1), ..TileSettings::new(None) };
+
+    let mut engine = match pollster::block_on(MapEngine::offscreen(256, 256, &tiles, &settings)) {
+        Ok(engine) => engine,
+        Err(EngineError::NoAdapter(why)) => {
+            eprintln!("no GPU adapter, skipping prop suppression test: {why}");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+
+    // Zoom 16.5 puts camera eye ~260 m above ground (well inside 600 m STANDARD_PROP_CULL_METRES).
+    engine.set_camera_position(center_lat, center_lon, 16.5, 0.0, 0.0).expect("camera");
+    engine.set_frame_time(Some(10.0));
+    engine.set_model_tile_use_astc(false);
+
+    let prop_verts: [f32; ENDURE_KIT_VERTEX_FLOATS * 3] = [
+        -3.0, -3.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+         3.0, -3.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+         0.0,  3.0, 8.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0,
+    ];
+    engine.register_instanced_mesh("park_tree".to_owned(), &prop_verts, &[0, 1, 2], None);
+
+    // One prop INSIDE the stadium footprint (tile center, tx = 2048),
+    // one prop JUST OUTSIDE west of the stadium (tx = 1550, ~185 m from center, still well inside 600 m cull).
+    let outside_lon = w + (e - w) * (1550.0 / 4096.0);
+    let two_props = vec![
+        EndureInstanceInput {
+            lng: center_lon,
+            lat: center_lat,
+            elev_m: 0.0,
+            pick_id: 101,
+            ..Default::default()
+        },
+        EndureInstanceInput {
+            lng: outside_lon,
+            lat: center_lat,
+            elev_m: 0.0,
+            pick_id: 102,
+            ..Default::default()
+        },
+    ];
+
+    // Order A: props loaded BEFORE archive model arrives -> initially both draw (2).
+    engine.set_instanced_batch("london_trees".to_owned(), "park_tree".to_owned(), two_props.clone());
+    validated_frame(&mut engine);
+    assert_eq!(engine.endure_drawn_instanced_prop_count(), 2, "both props draw before archive loads");
+
+    // Archive model lands -> inside prop is suppressed immediately, outside prop stays (1).
+    engine.set_model_archive_memory("london-stadium", archive);
+    wait_for_model_draw(&mut engine);
+    assert_eq!(
+        engine.endure_drawn_instanced_prop_count(),
+        1,
+        "inside prop must be suppressed (0 inside) while outside prop stays (1)"
+    );
+
+    // Order B: adding a new batch AFTER archive model is already loaded -> immediately suppressed too!
+    engine.set_instanced_batch(
+        "london_benches".to_owned(),
+        "park_tree".to_owned(),
+        vec![EndureInstanceInput {
+            lng: center_lon,
+            lat: center_lat,
+            elev_m: 0.0,
+            pick_id: 103,
+            ..Default::default()
+        }],
+    );
+    validated_frame(&mut engine);
+    assert_eq!(
+        engine.endure_drawn_instanced_prop_count(),
+        1,
+        "prop added after model tile loaded must also be suppressed"
+    );
+
+    // Unload archive model -> all 3 props cleanly reappear (never permanently deleted!).
+    engine.set_model_archive(None);
+    validated_frame(&mut engine);
+    assert_eq!(
+        engine.endure_drawn_instanced_prop_count(),
+        3,
+        "all props must reappear when archive model unloads"
+    );
+}

@@ -629,7 +629,8 @@ impl MapEngine {
         );
         flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances, is_webgl2);
-        let endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
+        let mut endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
+        endure.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
         let sources = SharedLabelSources::default();
         let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
@@ -1045,6 +1046,7 @@ impl MapEngine {
     /// Uploads or replaces a procedural building tile with per-building footprint anchors
     /// (`6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`)
     /// for GPU displacement-terrain grounding (`EndureReliefLifts`).
+    /// Rejects legacy v1 (12-float) and wrong-stride buffers loudly.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_procedural_building_tile_with_anchors(
         &mut self,
@@ -1067,6 +1069,68 @@ impl MapEngine {
             building_anchors,
             byte_budget_bytes,
         );
+    }
+
+    /// Uploads or replaces a procedural building tile with per-building footprint anchors and
+    /// per-building pick spans (`osm_id`, `seed`, tile-local AABB) for non-zero `osm_id` ray picking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) {
+        self.endure.upsert_procedural_building_tile_with_spans(
+            key,
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            building_anchors,
+            building_spans,
+            byte_budget_bytes,
+        );
+    }
+
+    /// Fallible version of [`Self::upsert_procedural_building_tile_with_spans`] that returns an
+    /// explicit `Err(String)` on legacy v1 (12-float) or malformed/wrong-stride vertex buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) -> Result<(), String> {
+        self.endure.try_upsert_procedural_building_tile_with_spans(
+            key,
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            building_anchors,
+            building_spans,
+            byte_budget_bytes,
+        )
+    }
+
+    /// Total Endure instanced prop/tree instances actively scheduled for drawing in the last frame
+    /// (after distance culling and archive-model footprint suppression).
+    pub fn endure_drawn_instanced_prop_count(&self) -> u32 {
+        self.endure.drawn_instanced_prop_count()
     }
 
     /// Diagnostic proof helper reporting exact ground-contact error `|objectBaseZ - drawnGroundZ|`

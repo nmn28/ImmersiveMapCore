@@ -75,6 +75,10 @@ enum Commands {
         /// Comma-separated zoom levels to bake (subset of 14,15,16; e.g. `--zooms 14`).
         #[arg(long, value_delimiter = ',', default_values_t = vec![14u32, 15, 16])]
         zooms: Vec<u32>,
+        /// Optional newline-delimited list of upstream model IDs to exclude (e.g. Share-Alike audit list).
+        /// Blank lines and `#` comment lines are ignored.
+        #[arg(long)]
+        exclude_upstream_ids_file: Option<PathBuf>,
     },
 }
 
@@ -107,6 +111,14 @@ struct BakeReport {
     oversized_adjusted_tiles: Vec<String>,
     max_uncompressed_tile_bytes: usize,
     endure_models: Vec<LodModelReport>,
+}
+
+fn parse_exclude_upstream_ids(raw: &str) -> HashSet<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn main() {
@@ -173,6 +185,7 @@ fn run() -> Result<(), String> {
             tile_cache_dir,
             astc_preset,
             zooms,
+            exclude_upstream_ids_file,
         } => {
             let started = Instant::now();
             let zoom_set: BTreeSet<u32> = zooms.into_iter().collect();
@@ -351,10 +364,32 @@ fn run() -> Result<(), String> {
                         .push(em.id.clone());
                 }
             }
-            let (dropped_upstream_ids, conflicts) = match &upstream {
+            let (mut dropped_upstream_ids, conflicts) = match &upstream {
                 Some(arc) => arc.find_conflicts(&endure_elements),
                 None => (HashSet::new(), Vec::new()),
             };
+            if let Some(exclude_path) = &exclude_upstream_ids_file {
+                let raw_excludes = std::fs::read_to_string(exclude_path).map_err(|e| {
+                    format!(
+                        "reading --exclude-upstream-ids-file {}: {e}",
+                        exclude_path.display()
+                    )
+                })?;
+                let excluded_ids = parse_exclude_upstream_ids(&raw_excludes);
+                let matched_in_upstream = upstream.as_ref().map_or(0, |arc| {
+                    excluded_ids
+                        .iter()
+                        .filter(|id| arc.unique_model_ids.contains(*id))
+                        .count()
+                });
+                println!(
+                    "Loaded {} excluded upstream IDs from {} ({} matched in upstream archive)",
+                    excluded_ids.len(),
+                    exclude_path.display(),
+                    matched_in_upstream
+                );
+                dropped_upstream_ids.extend(excluded_ids);
+            }
             if conflicts.is_empty() {
                 println!("Conflicts with upstream archive: 0");
             } else {
@@ -458,7 +493,14 @@ fn run() -> Result<(), String> {
                 .as_ref()
                 .map(|arc| arc.unique_model_ids.len())
                 .unwrap_or(0);
-            let surviving_upstream_models = upstream_unique_models.saturating_sub(dropped_upstream_ids.len());
+            let dropped_present_in_upstream = upstream.as_ref().map_or(0, |arc| {
+                dropped_upstream_ids
+                    .iter()
+                    .filter(|id| arc.unique_model_ids.contains(*id))
+                    .count()
+            });
+            let surviving_upstream_models =
+                upstream_unique_models.saturating_sub(dropped_present_in_upstream);
             if surviving_upstream_models > 0 {
                 *models_per_source.entry("upstream-cc0".to_string()).or_insert(0) +=
                     surviving_upstream_models;
@@ -549,6 +591,45 @@ fn run() -> Result<(), String> {
                 report.oversized_adjusted_tiles
             );
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_exclude_upstream_ids_skips_blank_and_comment_lines() {
+        let raw = "\n  # Share-Alike exclusions\n\n  way/12345  \n# another comment\nrelation/999\n\t \nmodel_abc\n";
+        let parsed = parse_exclude_upstream_ids(raw);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("way/12345"));
+        assert!(parsed.contains("relation/999"));
+        assert!(parsed.contains("model_abc"));
+    }
+
+    #[test]
+    fn cli_accepts_exclude_upstream_ids_file_flag() {
+        let cli = Cli::try_parse_from([
+            "bake-models",
+            "bake",
+            "--manifest",
+            "m.json",
+            "--output",
+            "out.pmtiles",
+            "--exclude-upstream-ids-file",
+            "/tmp/excluded_share_alike.txt",
+        ])
+        .expect("CLI parses --exclude-upstream-ids-file");
+        match cli.command {
+            Commands::Bake { exclude_upstream_ids_file, .. } => {
+                assert_eq!(
+                    exclude_upstream_ids_file,
+                    Some(PathBuf::from("/tmp/excluded_share_alike.txt"))
+                );
+            }
+            _ => panic!("expected Bake command"),
         }
     }
 }

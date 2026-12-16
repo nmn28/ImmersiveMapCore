@@ -23,11 +23,11 @@ use crate::tiles::pipelines::stencil;
 use crate::tiles::subsystem::FlatTilesSubsystem;
 use crate::webgl2_data::DynamicDrawBuffer;
 
-use super::gpu::{GpuModelTile, MODEL_TILE_DRAW_BYTES, ModelTilePipelines};
+use super::gpu::{GpuModelTile, MODEL_TILE_DRAW_BYTES, ModelTilePipelines, model_tile_window_seed};
 use super::planner::{ModelTileDetail, ModelTileId, ModelTilePlanner, ModelTileState, WantedTile};
 use super::source::{ModelArchiveLocation, ModelTileSource};
 use super::store::ModelTileStore;
-use super::{ModelArchiveSettings, ReplacedBuildings, SharedReplacedBuildings};
+use super::{ArchiveModelFootprint, ModelArchiveSettings, ReplacedBuildings, SharedReplacedBuildings};
 
 struct ModelTileDrawItem {
     mesh: Arc<GpuModelTile>,
@@ -437,9 +437,12 @@ impl ModelTileSubsystem {
         self.last_drawn_tiles.clear();
         self.pending_tiles.clear();
         let mut replaced_by_zoom: HashMap<u32, HashSet<u64>> = HashMap::new();
+        let mut model_footprints: Vec<ArchiveModelFootprint> = Vec::new();
 
         if self.store.is_none() && self.horizon_store.is_none() {
-            self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
+            let mut rb = self.replaced_buildings.lock().expect("not poisoned");
+            rb.by_map_tile_zoom = replaced_by_zoom;
+            rb.set_model_footprints(model_footprints);
             return;
         }
 
@@ -676,7 +679,9 @@ impl ModelTileSubsystem {
         });
 
         if drawn_entries.is_empty() {
-            self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
+            let mut rb = self.replaced_buildings.lock().expect("not poisoned");
+            rb.by_map_tile_zoom = replaced_by_zoom;
+            rb.set_model_footprints(model_footprints);
             return;
         }
 
@@ -729,7 +734,7 @@ impl ModelTileSubsystem {
                 (min[2] + max[2]) * 0.5 * scale - depth + lift_world_z,
             ];
 
-            // Record replaced buildings only for model tiles actually drawn this frame.
+            // Record replaced buildings & model footprints for model tiles actually drawn this frame.
             if landmarks_only {
                 if named_landmark_tiles.insert(mesh.tile) {
                     for (&zoom, ids) in &mesh.landmark_replaced_buildings {
@@ -737,11 +742,35 @@ impl ModelTileSubsystem {
                             replaced_by_zoom.entry(zoom).or_default().extend(ids.iter().copied());
                         }
                     }
+                    for model in &mesh.models {
+                        if model.is_landmark
+                            && let Some(fp) = ArchiveModelFootprint::from_model_tile_bounds(
+                                mesh.tile.z,
+                                mesh.tile.x,
+                                mesh.tile.y,
+                                model.bounds_min,
+                                model.bounds_max,
+                            )
+                        {
+                            model_footprints.push(fp);
+                        }
+                    }
                 }
             } else if named_full_tiles.insert(mesh.tile) {
                 for (&zoom, ids) in &mesh.replaced_buildings {
                     if !ids.is_empty() {
                         replaced_by_zoom.entry(zoom).or_default().extend(ids.iter().copied());
+                    }
+                }
+                for model in &mesh.models {
+                    if let Some(fp) = ArchiveModelFootprint::from_model_tile_bounds(
+                        mesh.tile.z,
+                        mesh.tile.x,
+                        mesh.tile.y,
+                        model.bounds_min,
+                        model.bounds_max,
+                    ) {
+                        model_footprints.push(fp);
                     }
                 }
             }
@@ -771,6 +800,15 @@ impl ModelTileSubsystem {
             let model_matrix = matrix::multiply(&placement, &mesh.position_matrix);
             let is_rising = height_scale < 1.0;
             let ground_z = lift_world_z as f32;
+            let tile_lat_rad = map_geo::projection::latitude_from_normalized_world_y(
+                (f64::from(mesh.tile.y) + 0.5) / f64::from(1u32 << mesh.tile.z),
+            );
+            let tile_wupm = map_geo::projection::world_units_per_meter(tile_lat_rad, flat.render_map_size);
+            let meters_per_world_unit = (1.0 / tile_wupm.max(1e-12)) as f32;
+            let model_seed = model_tile_window_seed(mesh.tile.z, mesh.tile.x, mesh.tile.y);
+            let tile_origin_x = ox as f32;
+            let tile_origin_y = oy as f32;
+            let tile_origin_z = (-depth + lift_world_z) as f32;
 
             let push_draw = |draw_records: &mut Vec<u8>,
                              draw_items: &mut Vec<ModelTileDrawItem>,
@@ -785,9 +823,13 @@ impl ModelTileSubsystem {
                 draw_records.extend_from_slice(&uplight.to_le_bytes());
                 draw_records.extend_from_slice(&(if is_landmark { 1.0f32 } else { 0.0f32 }).to_le_bytes());
                 draw_records.extend_from_slice(&ground_z.to_le_bytes());
+                draw_records.extend_from_slice(&model_seed.to_le_bytes());
                 draw_records.extend_from_slice(&0.0f32.to_le_bytes());
                 draw_records.extend_from_slice(&0.0f32.to_le_bytes());
-                draw_records.extend_from_slice(&0.0f32.to_le_bytes());
+                draw_records.extend_from_slice(&tile_origin_x.to_le_bytes());
+                draw_records.extend_from_slice(&tile_origin_y.to_le_bytes());
+                draw_records.extend_from_slice(&tile_origin_z.to_le_bytes());
+                draw_records.extend_from_slice(&meters_per_world_unit.to_le_bytes());
 
                 draw_items.push(ModelTileDrawItem {
                     mesh: mesh.clone(),
@@ -805,7 +847,11 @@ impl ModelTileSubsystem {
             }
         }
 
-        self.replaced_buildings.lock().expect("not poisoned").by_map_tile_zoom = replaced_by_zoom;
+        {
+            let mut rb = self.replaced_buildings.lock().expect("not poisoned");
+            rb.by_map_tile_zoom = replaced_by_zoom;
+            rb.set_model_footprints(model_footprints);
+        }
 
         if self.draw_records.is_empty() {
             return;

@@ -160,6 +160,92 @@ pub fn instance_ranges(count: u32, starts: &[u32], quarters: u8, share: f32) -> 
         .collect()
 }
 
+/// Filters a tile's raw 16-byte `TreeInstance` records (`x_f32, y_f32, height_f32, packed_u32`
+/// in tile coordinates `0..4096`, X east, Y north), suppressing any tree whose normalized Web
+/// Mercator position falls inside any overlapping `ArchiveModelFootprint`. Preserves quarter
+/// boundaries and per-quarter priority ordering.
+///
+/// Returns `None` when zero trees are suppressed (fast path: draw directly from the tile arena).
+pub fn filter_tree_instances_against_footprints(
+    tile_z: i32,
+    tile_x: i32,
+    tile_y: i32,
+    instance_bytes: &[u8],
+    count: u32,
+    quarter_starts: &[u32],
+    footprints: &[crate::model_tiles::ArchiveModelFootprint],
+) -> Option<(Vec<u8>, u32, Vec<u32>)> {
+    if footprints.is_empty() || count == 0 || tile_z < 0 || tile_z > 24 || tile_x < 0 || tile_y < 0 {
+        return None;
+    }
+    let stride = TREE_INSTANCE_STRIDE as usize;
+    let total = (count as usize).min(instance_bytes.len() / stride);
+    if total == 0 {
+        return None;
+    }
+    let tiles_per_axis = f64::from(1u32 << (tile_z as u32));
+    let tile_min_x = f64::from(tile_x) / tiles_per_axis;
+    let tile_max_x = f64::from(tile_x + 1) / tiles_per_axis;
+    let tile_min_y = f64::from(tile_y) / tiles_per_axis;
+    let tile_max_y = f64::from(tile_y + 1) / tiles_per_axis;
+    let overlapping: Vec<&crate::model_tiles::ArchiveModelFootprint> = footprints
+        .iter()
+        .filter(|fp| fp.overlaps_mercator_rect(tile_min_x, tile_min_y, tile_max_x, tile_max_y))
+        .collect();
+    if overlapping.is_empty() {
+        return None;
+    }
+
+    let is_suppressed = |idx: usize| -> bool {
+        let base = idx * stride;
+        let tx = f32::from_le_bytes(instance_bytes[base..base + 4].try_into().expect("4 bytes"));
+        let ty = f32::from_le_bytes(instance_bytes[base + 4..base + 8].try_into().expect("4 bytes"));
+        let nx = (f64::from(tile_x) + f64::from(tx) / 4096.0) / tiles_per_axis;
+        let ny = (f64::from(tile_y) + 1.0 - f64::from(ty) / 4096.0) / tiles_per_axis;
+        overlapping.iter().any(|fp| fp.contains_mercator_xy(nx, ny))
+    };
+
+    // Fast check: if no tree in this tile is suppressed, avoid allocating a filtered buffer.
+    if !(0..total).any(is_suppressed) {
+        return None;
+    }
+
+    let by_quarters = quarter_starts.len() == super::buildings::QUARTER_COUNT + 1;
+    let mut out_bytes = Vec::with_capacity(total * stride);
+    let mut kept_count = 0u32;
+    let mut out_quarters = if by_quarters {
+        Vec::with_capacity(quarter_starts.len())
+    } else {
+        Vec::new()
+    };
+
+    if by_quarters {
+        out_quarters.push(0);
+        for q in 0..super::buildings::QUARTER_COUNT {
+            let start = (quarter_starts[q] as usize).min(total);
+            let end = (quarter_starts[q + 1] as usize).min(total);
+            for idx in start..end {
+                if !is_suppressed(idx) {
+                    let base = idx * stride;
+                    out_bytes.extend_from_slice(&instance_bytes[base..base + stride]);
+                    kept_count += 1;
+                }
+            }
+            out_quarters.push(kept_count);
+        }
+    } else {
+        for idx in 0..total {
+            if !is_suppressed(idx) {
+                let base = idx * stride;
+                out_bytes.extend_from_slice(&instance_bytes[base..base + stride]);
+                kept_count += 1;
+            }
+        }
+    }
+
+    Some((out_bytes, kept_count, out_quarters))
+}
+
 /// The trees' frame uniform (standing-frame.wgsl `TreeFrame`, five `vec4f`):
 /// the light normalized, the crown's colour and shade, the trunk's colour,
 /// and the crown's radius and centre height in the model's metres.
@@ -389,5 +475,69 @@ mod tests {
         assert_eq!([float(0), float(1), float(2)], [0.0, 0.0, 1.0]);
         assert_eq!(float(4), palette.crown_color.value(15.0)[0]);
         assert!((float(16) - 1.8).abs() < 1e-6 && (float(17) - 6.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn filter_tree_instances_suppresses_trees_inside_london_stadium_footprint_and_keeps_outside() {
+        // London Stadium (51.5387, -0.0166) in z14 slippy tile.
+        let (lat, lon) = (51.5387_f64, -0.0166_f64);
+        let [nx, ny] = map_geo::projection::world_mercator(lat.to_radians(), lon.to_radians());
+        let z = 14u32;
+        let scale = f64::from(1u32 << z);
+        let tx = (nx * scale).floor() as u32;
+        let ty = (ny * scale).floor() as u32;
+        let local_x = ((nx * scale - f64::from(tx)) * 4096.0) as f32;
+        let local_y = ((1.0 - (ny * scale - f64::from(ty))) * 4096.0) as f32;
+
+        let fp = crate::model_tiles::ArchiveModelFootprint::from_model_tile_bounds(
+            z,
+            tx,
+            ty,
+            [local_x - 120.0, local_y - 120.0, 0.0],
+            [local_x + 120.0, local_y + 120.0, 180.0],
+        )
+        .expect("valid London Stadium footprint");
+
+        let pack_tree = |x: f32, y: f32, tag: u32| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&x.to_le_bytes());
+            out[4..8].copy_from_slice(&y.to_le_bytes());
+            out[8..12].copy_from_slice(&20.0f32.to_le_bytes());
+            out[12..16].copy_from_slice(&tag.to_le_bytes());
+            out
+        };
+
+        // 4 trees across quarters: Q0 inside, Q1 just outside east, Q2 inside center, Q3 just outside north.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&pack_tree(local_x - 30.0, local_y - 20.0, 10)); // inside -> suppressed
+        bytes.extend_from_slice(&pack_tree(local_x + 150.0, local_y, 20)); // outside -> kept
+        bytes.extend_from_slice(&pack_tree(local_x, local_y, 30)); // inside -> suppressed
+        bytes.extend_from_slice(&pack_tree(local_x, local_y + 150.0, 40)); // outside -> kept
+        let quarter_starts = [0u32, 1, 2, 3, 4];
+
+        let (filtered, kept_count, out_quarters) = filter_tree_instances_against_footprints(
+            z as i32,
+            tx as i32,
+            ty as i32,
+            &bytes,
+            4,
+            &quarter_starts,
+            &[fp],
+        )
+        .expect("inside trees must trigger filtering");
+
+        assert_eq!(kept_count, 2, "exactly the 2 trees inside the stadium footprint must be suppressed");
+        assert_eq!(filtered.len(), 2 * 16);
+        assert_eq!(out_quarters, vec![0, 0, 1, 1, 2], "quarter boundaries must remain exact");
+        let kept_tags: Vec<u32> = filtered
+            .chunks_exact(16)
+            .map(|c| u32::from_le_bytes(c[12..16].try_into().unwrap()))
+            .collect();
+        assert_eq!(kept_tags, vec![20, 40], "only the outside trees must survive");
+
+        // When footprints are cleared (model tile unloads), fast path returns None -> all 4 restored.
+        assert!(
+            filter_tree_instances_against_footprints(z as i32, tx as i32, ty as i32, &bytes, 4, &quarter_starts, &[]).is_none()
+        );
     }
 }

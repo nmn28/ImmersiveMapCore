@@ -122,9 +122,96 @@ pub fn tile_feature_id(element: ModelTileElement) -> Option<u64> {
 /// Mask for extracting the 44-bit OSM element ID from a Protomaps basemap feature ID.
 pub const PROTOMAPS_OSM_ID_MASK: u64 = (1u64 << 44) - 1;
 
+/// Geographic 3D AABB of one currently drawn archive model:
+/// `min_x..=max_x`, `min_y..=max_y` in normalized Web Mercator `[0, 1]`,
+/// and `min_z_m..=max_z_m` in metres above the model's ground datum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArchiveModelFootprint {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub min_z_m: f32,
+    pub max_z_m: f32,
+}
+
+impl ArchiveModelFootprint {
+    /// Converts a model's tile-space AABB (`bounds_min`, `bounds_max`, `0..4096` units,
+    /// X east, Y north, Z up) in slippy tile `(z, x, y)` into normalized Web Mercator `[0, 1]`
+    /// XY bounds and vertical height range in metres.
+    pub fn from_model_tile_bounds(
+        z: u32,
+        x: u32,
+        y: u32,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    ) -> Option<Self> {
+        if z > 24 {
+            return None;
+        }
+        let tiles_per_axis = f64::from(1u32 << z);
+        let extent = f64::from(model_tile::ModelTileContents::TILE_EXTENT);
+        let x0 = (f64::from(x) + f64::from(bounds_min[0]) / extent) / tiles_per_axis;
+        let x1 = (f64::from(x) + f64::from(bounds_max[0]) / extent) / tiles_per_axis;
+        // Tile space Y is north-up (0 = south edge, 4096 = north edge);
+        // Web Mercator Y is south-down (y / 2^z = north edge, (y + 1) / 2^z = south edge).
+        let y0 = (f64::from(y) + 1.0 - f64::from(bounds_max[1]) / extent) / tiles_per_axis;
+        let y1 = (f64::from(y) + 1.0 - f64::from(bounds_min[1]) / extent) / tiles_per_axis;
+        let (min_x, max_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        let (min_y, max_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        if !(min_x.is_finite()
+            && max_x.is_finite()
+            && min_y.is_finite()
+            && max_y.is_finite()
+            && max_x > min_x
+            && max_y > min_y)
+        {
+            return None;
+        }
+        let tile_lat_rad =
+            map_geo::projection::latitude_from_normalized_world_y((f64::from(y) + 0.5) / tiles_per_axis);
+        let tile_size_m =
+            1.0 / map_geo::projection::world_units_per_meter(tile_lat_rad, tiles_per_axis).max(1e-12);
+        let unit_m = tile_size_m / extent;
+        let z0 = (f64::from(bounds_min[2]) * unit_m) as f32;
+        let z1 = (f64::from(bounds_max[2]) * unit_m) as f32;
+        if !(z0.is_finite() && z1.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            min_z_m: z0.min(z1),
+            max_z_m: z0.max(z1),
+        })
+    }
+
+    /// Returns `true` if normalized Web Mercator `(nx, ny)` lies inside this footprint's XY bounds.
+    #[inline]
+    pub fn contains_mercator_xy(&self, nx: f64, ny: f64) -> bool {
+        nx >= self.min_x && nx <= self.max_x && ny >= self.min_y && ny <= self.max_y
+    }
+
+    /// Returns `true` if normalized Web Mercator `(nx, ny)` at relative elevation `elev_m`
+    /// lies inside this footprint's XY bounds and at or below its 3D AABB top (`max_z_m`).
+    #[inline]
+    pub fn contains_mercator_xyz(&self, nx: f64, ny: f64, elev_m: f32) -> bool {
+        self.contains_mercator_xy(nx, ny) && elev_m <= self.max_z_m
+    }
+
+    /// Returns `true` if this footprint's XY bounds intersect the given normalized Mercator rect.
+    #[inline]
+    pub fn overlaps_mercator_rect(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+        self.max_x >= min_x && self.min_x <= max_x && self.max_y >= min_y && self.min_y <= max_y
+    }
+}
+
 /// Map buildings replaced by drawn model tiles, hidden by the app, or covered
-/// by procedural building tiles in the current frame.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// by procedural building tiles in the current frame, plus the 3D footprints of
+/// drawn archive models used to suppress overlapping instanced trees and props.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplacedBuildings {
     pub by_map_tile_zoom: HashMap<u32, HashSet<u64>>,
     /// Building OSM IDs (raw 44-bit or Protomaps feature IDs) explicitly hidden by the app.
@@ -132,6 +219,11 @@ pub struct ReplacedBuildings {
     /// Tiles `(z, x, y)` (typically z14/z15) covered by procedural buildings whose plain
     /// extruded buildings should be suppressed atomically.
     pub procedural_covered_tiles: HashSet<(u8, u32, u32)>,
+    /// Geographic AABBs of currently drawn archive models (used to suppress overlapping
+    /// instanced trees and environment props).
+    pub model_footprints: Vec<ArchiveModelFootprint>,
+    /// Monotonic revision bumped whenever `model_footprints` changes.
+    pub footprints_version: u64,
 }
 
 impl ReplacedBuildings {
@@ -139,18 +231,47 @@ impl ReplacedBuildings {
         self.by_map_tile_zoom.values().all(HashSet::is_empty)
             && self.app_hidden_osm_ids.is_empty()
             && self.procedural_covered_tiles.is_empty()
+            && self.model_footprints.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.by_map_tile_zoom.clear();
         self.app_hidden_osm_ids.clear();
         self.procedural_covered_tiles.clear();
+        if !self.model_footprints.is_empty() {
+            self.model_footprints.clear();
+            self.footprints_version = self.footprints_version.wrapping_add(1);
+        }
     }
 
-    /// Clears only the model-archive replaced IDs, preserving app-hidden IDs and
+    /// Clears only the model-archive replaced IDs and footprints, preserving app-hidden IDs and
     /// procedural tile coverage.
     pub fn clear_model_archive(&mut self) {
         self.by_map_tile_zoom.clear();
+        if !self.model_footprints.is_empty() {
+            self.model_footprints.clear();
+            self.footprints_version = self.footprints_version.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the active drawn archive-model footprints, bumping `footprints_version` only
+    /// when the footprint set actually changes.
+    pub fn set_model_footprints(&mut self, footprints: Vec<ArchiveModelFootprint>) {
+        if self.model_footprints != footprints {
+            self.model_footprints = footprints;
+            self.footprints_version = self.footprints_version.wrapping_add(1);
+        }
+    }
+
+    /// Returns `true` if normalized Web Mercator `(nx, ny)` falls inside any drawn archive model footprint.
+    pub fn is_mercator_xy_inside_model(&self, nx: f64, ny: f64) -> bool {
+        self.model_footprints.iter().any(|fp| fp.contains_mercator_xy(nx, ny))
+    }
+
+    /// Returns `true` if normalized Web Mercator `(nx, ny)` at relative elevation `elev_m`
+    /// falls inside any drawn archive model footprint/AABB.
+    pub fn is_mercator_xyz_inside_model(&self, nx: f64, ny: f64, elev_m: f32) -> bool {
+        self.model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, elev_m))
     }
 
     pub fn set_app_hidden_osm_ids(&mut self, ids: impl IntoIterator<Item = u64>) {

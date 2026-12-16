@@ -227,7 +227,7 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         // Basement band: lit stone with zero windows.
         let stone = paletteColor * 0.72;
         // Real colours keep their hue at night (row 8 is already darkened): no blue-grey wash.
-        let nightStone = select(mix(stone * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(stone * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
+        let nightStone = select(mix(stone * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(stone * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10), isTagColour);
         let wetScale = 1.0 - 0.18 * wetness;
         let dayBasement = stone * wetScale * dayLight;
         let nightBasement = nightStone * wetScale * nightLight;
@@ -241,7 +241,7 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         roofAlbedo *= (1.0 - 0.16 * wetness * (1.0 - snowFactor));
         let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
         let dayRoof = roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
-        let nightRoofTint = select(mix(roofAlbedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(roofAlbedo * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
+        let nightRoofTint = select(mix(roofAlbedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(roofAlbedo * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10), isTagColour);
         let nightRoof = nightRoofTint * nightLight;
         litColor = mix(dayRoof, nightRoof, uNight);
     } else {
@@ -282,8 +282,8 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         // facade's light/dark detail (frames, sills); glass is untouched. Untagged buildings unchanged.
         let lumW = vec3f(0.2126, 0.7152, 0.0722);
         let facadeLum = dot(facadeSample.rgb, lumW);
-        let palLum = max(dot(paletteColor, lumW), 0.02);
-        let tintedMasonry = paletteColor * mix(facadeLum / palLum, 1.0, 0.5);
+        let facadeDetail = clamp(facadeLum / 0.35, 0.4, 1.8);
+        let tintedMasonry = paletteColor * facadeDetail;
         let masonry = select(facadeSample.rgb, tintedMasonry, isTagColour && !isGlass);
         var dayColor = masonry;
         if (isGlass) {
@@ -304,7 +304,7 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         // Warm/cool interior window glow vs unlit dark glass vs Apple-Maps-style cool-blue moonlit walls.
         let litWinColor = mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(seed * 3.7));
         let unlitGlass = vec3f(0.15, 0.17, 0.22);
-        let nightWall = select(mix(masonry * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(masonry * 0.6, vec3f(0.14, 0.18, 0.26), 0.10), isTagColour);
+        let nightWall = select(mix(masonry * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25), mix(masonry * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10), isTagColour);
 
         // Glass Fresnel sky & sun reflection.
         let nDotV = max(dot(normal, viewDir), 0.0);

@@ -17,8 +17,21 @@ use crate::webgl2_data::DynamicDrawBuffer;
 
 use super::{ModelTileId, is_landmark_model_id};
 
-/// Size of `ModelTileDraw` in `model-tile.wgsl`: `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16) + `groundZ`, `padding0..2` (16) = 96 bytes.
-pub const MODEL_TILE_DRAW_BYTES: u64 = 96;
+/// Size of `ModelTileDraw` in `model-tile.wgsl` and `model-tile-webgl2.wgsl`:
+/// `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16)
+/// + `groundZ`, `modelSeed`, `padding0`, `padding1` (16)
+/// + `tileOriginAndScale: vec4f` (16) = 112 bytes.
+pub const MODEL_TILE_DRAW_BYTES: u64 = 112;
+
+/// Deterministic 32-bit tile hash seed fed into `ModelTileDraw.modelSeed` for the
+/// procedural night window mask (matches Swift `ModelTile.metal` bit-for-bit).
+pub fn model_tile_window_seed(z: u32, x: u32, y: u32) -> u32 {
+    let mut h = 2_166_136_261u32;
+    for v in [z, x, y] {
+        h = (h ^ v).wrapping_mul(16_777_619);
+    }
+    h
+}
 
 /// Partitions a model tile's models (sorted by `first_index`) into coalesced contiguous
 /// index ranges for regular models vs Endure landmarks (`is_landmark_model_id`).

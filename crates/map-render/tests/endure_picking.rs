@@ -1396,3 +1396,103 @@ fn prop_in_front_of_building_wins() {
         archive_only.distance_m
     );
 }
+
+#[test]
+fn procedural_building_with_spans_returns_nonzero_osm_id_and_rejects_v1_layout() {
+    let mut settings = MapSettings::day("en");
+    settings.tile_source = TileArchiveLocation::File(PathBuf::from("/nonexistent-vector.pmtiles"));
+    let Some(mut engine) = create_offscreen(256, 256, &settings, false) else {
+        return;
+    };
+
+    let tile15 = T { z: 15, x: 5269, y: 12708 };
+    let (sw_lat, sw_lng) = tile_sw_lat_lng(tile15);
+    let cx = 320.0_f32;
+    let cy = 320.0_f32;
+    let (center_lng, center_lat) = tile_local_metres_to_lng_lat(tile15, f64::from(cx), f64::from(cy));
+
+    engine.set_camera_position(center_lat, center_lng, 16.5, 0.0, 0.0).unwrap();
+    engine.set_frame_time(Some(10.0));
+
+    // 1. Legacy v1 12-float buffer MUST be rejected loudly with Err(...), never fabricating wall_uv.
+    let v1_verts = vec![0.0f32; 4 * 12];
+    let v1_err = engine
+        .try_upsert_procedural_building_tile_with_spans(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            &v1_verts,
+            &[0, 1, 2, 0, 2, 3],
+            &[],
+            &[],
+            Vec::new(),
+            32 * 1024 * 1024,
+        )
+        .expect_err("v1 12-float building buffer must fail loudly");
+    assert!(v1_err.contains("v1"), "unexpected error: {v1_err}");
+
+    // 2. Valid v2 14-float procedural building with pick span -> MapEngine::pick returns non-zero osm_id!
+    let pv = |x: f32, y: f32, z: f32| -> [f32; ENDURE_BUILDING_VERTEX_FLOATS] {
+        [x, y, z, 0.0, 0.0, 1.0, 0.5, 0.5, -1.0, 0.0, 0.4242, 1.0, 4.0, 0.0]
+    };
+    let mut p_verts = Vec::new();
+    p_verts.extend_from_slice(&pv(cx - 20.0, cy - 20.0, 18.0));
+    p_verts.extend_from_slice(&pv(cx + 20.0, cy - 20.0, 18.0));
+    p_verts.extend_from_slice(&pv(cx + 20.0, cy + 20.0, 18.0));
+    p_verts.extend_from_slice(&pv(cx - 20.0, cy + 20.0, 18.0));
+    engine
+        .try_upsert_procedural_building_tile_with_spans(
+            "15/5269/12708".to_owned(),
+            sw_lat,
+            sw_lng,
+            &p_verts,
+            &[0, 1, 2, 0, 2, 3],
+            &[],
+            &[],
+            vec![EndureKitBuildingPickSpan {
+                osm_id: 987_654_321,
+                seed: 0.4242,
+                min_x: cx - 20.0,
+                min_y: cy - 20.0,
+                min_z: 0.0,
+                max_x: cx + 20.0,
+                max_y: cy + 20.0,
+                max_z: 18.0,
+            }],
+            32 * 1024 * 1024,
+        )
+        .expect("valid v2 building tile uploads");
+
+    engine.render().expect("render procedural");
+    let hit = engine.pick(128.0, 128.0).expect("pick procedural building");
+    assert_eq!(hit.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(hit.id, 987_654_321, "Core pick must return non-zero osm_id for procedural buildings");
+    assert!((hit.seed - 0.4242).abs() < 1e-4);
+
+    // 3. Archive model with empty replaced_buildings + slug id over that span resolves osm_id via fallback,
+    //    AND archive model with `osm_way_*` / `way/*` / numeric id parses its osm_id directly!
+    let (z14, x14, y14) = (14u32, 2634u32, 6354u32);
+    let tile15_size_m = mercator_tile_size_meters(tile15);
+    let tx_c = 2048.0 + (f64::from(cx) / tile15_size_m) * 2048.0;
+    let ty_c = 2048.0 + (f64::from(cy) / tile15_size_m) * 2048.0;
+    let immt = build_multi_model_tile(
+        z14,
+        x14,
+        y14,
+        &[BoxModelSpec {
+            id: "osm_way_555666777",
+            min: [(tx_c - 60.0) as f32, (ty_c - 60.0) as f32, 0.0],
+            max: [(tx_c + 60.0) as f32, (ty_c + 60.0) as f32, 160.0],
+            altitude_meters: 0.0,
+            replaced_buildings: Vec::new(),
+        }],
+    );
+    engine.set_model_tile_use_astc(false);
+    engine.set_model_archive_memory("osm-id-parity", make_model_archive(z14, x14, y14, &immt));
+    wait_for_relief_and_models(&mut engine, false, true);
+
+    let model_hit = engine.pick(128.0, 128.0).expect("pick archive model");
+    assert_eq!(model_hit.kind, EndurePickKind::ProceduralBuilding);
+    assert_eq!(model_hit.model_id, "osm_way_555666777");
+    assert_eq!(model_hit.id, 555_666_777, "archive model osm_way_* must resolve non-zero osm_id");
+}

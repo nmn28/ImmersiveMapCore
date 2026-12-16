@@ -24,13 +24,30 @@ pub struct ModelTileVertex {
     pub normal: [i8; 3],
     /// The layer of the tile's texture array.
     pub layer: u8,
-    /// Per-vertex night emissive weight (`0` = normal, `255` = self-lit at night).
+    /// Per-vertex night emissive class stored in IMMT byte 14:
+    /// - `0` = none (`EMISSIVE_CLASS_NONE`)
+    /// - `1` = `window*` curtain wall / windows (`EMISSIVE_CLASS_WINDOW`)
+    /// - `2` = `neon*` neon signs (`EMISSIVE_CLASS_NEON`)
+    /// - `3` = `entrance*` entrances (`EMISSIVE_CLASS_ENTRANCE`)
+    /// - `4` = `lamp*` lamps/lights (`EMISSIVE_CLASS_LAMP`)
+    /// - Legacy tiles may store `255` (treated by shaders as solid on/off emissive).
     pub night_emissive: u8,
     /// Per-vertex architectural night floodlight weight (`0..=255` from `_FLOODLIGHT`).
     pub night_floodlight: u8,
 }
 
 impl ModelTileVertex {
+    /// Emissive class 0: no night emissive.
+    pub const EMISSIVE_CLASS_NONE: u8 = 0;
+    /// Emissive class 1: `window*` (vertical-face procedural window grid mask at night).
+    pub const EMISSIVE_CLASS_WINDOW: u8 = 1;
+    /// Emissive class 2: `neon*` (solid night emissive).
+    pub const EMISSIVE_CLASS_NEON: u8 = 2;
+    /// Emissive class 3: `entrance*` (solid night emissive).
+    pub const EMISSIVE_CLASS_ENTRANCE: u8 = 3;
+    /// Emissive class 4: `lamp*` (solid night emissive).
+    pub const EMISSIVE_CLASS_LAMP: u8 = 4;
+
     /// A vertex of a surface, its place not yet set. `normal` is in tile
     /// space, `coordinate` inside the unit square.
     pub fn new(normal: [f32; 3], layer: u8, coordinate: [f32; 2]) -> ModelTileVertex {

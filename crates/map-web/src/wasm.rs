@@ -832,19 +832,30 @@ impl MapWebEngine {
         contact_idx: &[u32],
         byte_budget: usize,
         building_anchors: Option<Box<[f32]>>,
-    ) {
+        building_spans_json: Option<String>,
+    ) -> Result<(), JsValue> {
+        let building_spans = match building_spans_json.as_deref() {
+            Some(json) if !json.trim().is_empty() => {
+                parse_kit_building_spans_json(json).map_err(js_err)?
+            }
+            _ => Vec::new(),
+        };
         if let Some(engine) = self.engine.as_mut() {
-            engine.upsert_procedural_building_tile_with_anchors(
-                key,
-                lat,
-                lng,
-                verts,
-                opaque_idx,
-                contact_idx,
-                building_anchors.as_deref().unwrap_or(&[]),
-                byte_budget,
-            );
+            engine
+                .try_upsert_procedural_building_tile_with_spans(
+                    key,
+                    lat,
+                    lng,
+                    verts,
+                    opaque_idx,
+                    contact_idx,
+                    building_anchors.as_deref().unwrap_or(&[]),
+                    building_spans,
+                    byte_budget,
+                )
+                .map_err(js_err)?;
         }
+        Ok(())
     }
 
     pub fn endure_debug_ground_contact_error_json(&self) -> String {

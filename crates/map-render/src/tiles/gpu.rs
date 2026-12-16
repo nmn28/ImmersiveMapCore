@@ -190,6 +190,9 @@ pub struct TreeGeometry {
     pub count: u32,
     /// Where each quarter's trees start, the last the count: empty for a tile kept whole.
     pub quarter_starts: Vec<u32>,
+    /// CPU copy of the raw 16-byte `TreeInstance` records so trees overlapping loaded
+    /// archive model footprints can be suppressed dynamically and restored if models unload.
+    pub instance_bytes: Vec<u8>,
 }
 
 pub struct GpuTile {
@@ -418,6 +421,7 @@ pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout
         byte_offset: trees.byte_offset as u64,
         count: trees.element_count as u32,
         quarter_starts: meta.tree_quarter_starts.clone(),
+        instance_bytes: arena[trees.byte_offset..trees.byte_offset + trees.byte_count].to_vec(),
     });
     let labels = TileLabels::new(buffer.clone(), meta.labels, label_runs);
     let byte_length = if is_webgl2 { (contents.len() * 2) as u64 } else { contents.len() as u64 };

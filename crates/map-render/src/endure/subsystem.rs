@@ -18,11 +18,11 @@ use map_camera::SurfaceMode;
 use map_frame::planner::T;
 use map_geo::FlatRenderState;
 use map_geo::matrix::{self, Mat4};
-use map_geo::projection::{latitude_from_normalized_world_y, world_units_per_meter};
+use map_geo::projection::{latitude_from_normalized_world_y, world_mercator, world_units_per_meter};
 use wgpu::util::DeviceExt;
 
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
-use crate::model_tiles::ModelTileSubsystem;
+use crate::model_tiles::{ArchiveModelFootprint, ModelTileSubsystem, SharedReplacedBuildings};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::tiles::loader::TileKey;
 use crate::tiles::pipelines::stencil;
@@ -34,7 +34,7 @@ use super::geometry::{
     build_cloud_dome_mesh, build_draped_route_mesh, build_overlay_volume_mesh, compute_vertex_aabb,
     flat_world_to_geo, geo_to_flat_world, instance_world_matrix_with_ground,
     mercator_tile_size_meters, parse_endure_tile_key, ray_aabb_intersect,
-    raycast_building_tile_local_with_lifts, tile_local_model_matrix, transform_dir,
+    raycast_building_tile_local_with_lifts_and_ordinal, tile_local_model_matrix, transform_dir,
     transform_point, unproject_screen_ray,
 };
 use super::immkit::{
@@ -520,6 +520,7 @@ struct ProceduralBuildingTile {
     _relief_lifts_guard: Option<GpuAllocGuard>,
     relief_bind_group: Option<wgpu::BindGroup>,
     local_aabb: Option<([f32; 3], [f32; 3])>,
+    building_spans: Vec<EndureKitBuildingPickSpan>,
     cpu_vertices: Vec<f32>,
     cpu_opaque_indices: Vec<u32>,
     byte_size: u64,
@@ -930,6 +931,7 @@ pub struct EndureWorldSubsystem {
     instanced_meshes: HashMap<String, RegisteredInstancedMesh>,
     instanced_batches: BTreeMap<String, InstancedBatch>,
     instance_scratch: Vec<u8>,
+    replaced_buildings: Option<SharedReplacedBuildings>,
 
     // Tree-pattern pack-building kit tiles (`endure-kit-tiles.wgsl`)
     kit_tile_uniform_layout: wgpu::BindGroupLayout,
@@ -2041,6 +2043,7 @@ impl EndureWorldSubsystem {
             instanced_meshes: HashMap::new(),
             instanced_batches: BTreeMap::new(),
             instance_scratch: Vec::new(),
+            replaced_buildings: None,
             kit_tile_uniform_layout,
             kit_tile_uniforms_buf,
             kit_tile_uniforms_group,
@@ -2174,6 +2177,67 @@ impl EndureWorldSubsystem {
 
     /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
     #[allow(clippy::too_many_arguments)]
+    /// Connects the shared replaced-buildings / archive-model footprint store from
+    /// `ModelTileSubsystem` so instanced props/trees falling inside loaded archive models
+    /// are dynamically suppressed.
+    pub fn set_replaced_buildings_source(&mut self, replaced: SharedReplacedBuildings) {
+        self.replaced_buildings = Some(replaced);
+    }
+
+    /// Total instanced prop/tree instances actively scheduled for drawing in the last frame
+    /// (after distance culling and archive-model footprint suppression).
+    pub fn drawn_instanced_prop_count(&self) -> u32 {
+        self.instanced_batches.values().map(|b| b.active_count).sum()
+    }
+
+    /// Validates that a procedural building tile buffer strictly uses the v2 14-float layout
+    /// (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`). Legacy v1 (12-float, no `wall_uv`)
+    /// and wrong-stride buffers are rejected loudly with an explicit error — `wall_uv` is
+    /// never fabricated.
+    pub fn validate_procedural_building_buffer(
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+    ) -> Result<(), String> {
+        if vertices.is_empty() && opaque_indices.is_empty() && contact_indices.is_empty() {
+            return Ok(());
+        }
+        if !vertices.len().is_multiple_of(ENDURE_BUILDING_VERTEX_FLOATS) {
+            let v1_hint = if vertices.len() >= 12 && vertices.len().is_multiple_of(12) {
+                " (looks like unsupported legacy v1 12-float layout without wall_uv; v1 fallback has been removed)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "invalid procedural building vertex buffer length {}: must be a multiple of {} floats (v2 layout with wall_uv){v1_hint}",
+                vertices.len(),
+                ENDURE_BUILDING_VERTEX_FLOATS
+            ));
+        }
+        let vertex_count = (vertices.len() / ENDURE_BUILDING_VERTEX_FLOATS) as u32;
+        if let Some(&bad) = opaque_indices
+            .iter()
+            .chain(contact_indices.iter())
+            .find(|&&idx| idx >= vertex_count)
+        {
+            let v1_hint = if vertices.len() >= 12
+                && vertices.len().is_multiple_of(12)
+                && bad < (vertices.len() / 12) as u32
+            {
+                " (index matches legacy v1 12-float vertex count; v1 layout fallback is unsupported)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "procedural building index {bad} out of bounds for {vertex_count} v2 ({ENDURE_BUILDING_VERTEX_FLOATS}-float) vertices{v1_hint}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Uploads or replaces a procedural building tile (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`).
+    /// Rejects v1/wrong-stride buffers loudly (logs an error and refuses upload).
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_procedural_building_tile(
         &mut self,
         key: String,
@@ -2199,6 +2263,7 @@ impl EndureWorldSubsystem {
     /// Uploads or replaces a procedural building tile with per-building footprint anchors
     /// (`6 floats` per building: `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`)
     /// for GPU displacement-terrain grounding (`EndureReliefLifts`).
+    /// Rejects v1/wrong-stride buffers loudly (logs an error and refuses upload).
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_procedural_building_tile_with_anchors(
         &mut self,
@@ -2211,12 +2276,77 @@ impl EndureWorldSubsystem {
         building_anchors: &[f32],
         byte_budget_bytes: usize,
     ) {
+        if let Err(err) = self.try_upsert_procedural_building_tile_with_spans(
+            key.clone(),
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            building_anchors,
+            Vec::new(),
+            byte_budget_bytes,
+        ) {
+            log::error!("[Endure] rejecting invalid procedural building tile '{key}': {err}");
+        }
+    }
+
+    /// Uploads or replaces a procedural building tile with per-building footprint anchors and
+    /// per-building pick spans (`osm_id`, `seed`, tile-local AABB) for non-zero `osm_id` ray picking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) {
+        if let Err(err) = self.try_upsert_procedural_building_tile_with_spans(
+            key.clone(),
+            tile_lat,
+            tile_lng,
+            vertices,
+            opaque_indices,
+            contact_indices,
+            building_anchors,
+            building_spans,
+            byte_budget_bytes,
+        ) {
+            log::error!("[Endure] rejecting invalid procedural building tile '{key}': {err}");
+        }
+    }
+
+    /// Fallible version of [`Self::upsert_procedural_building_tile_with_spans`] that returns an
+    /// explicit `Err(String)` on legacy v1 (12-float) or malformed/wrong-stride vertex buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_upsert_procedural_building_tile_with_spans(
+        &mut self,
+        key: String,
+        tile_lat: f64,
+        tile_lng: f64,
+        vertices: &[f32],
+        opaque_indices: &[u32],
+        contact_indices: &[u32],
+        building_anchors: &[f32],
+        building_spans: Vec<EndureKitBuildingPickSpan>,
+        byte_budget_bytes: usize,
+    ) -> Result<(), String> {
         self.building_lru_clock += 1;
         self.content_version = self.content_version.wrapping_add(1);
-        if vertices.len() < ENDURE_BUILDING_VERTEX_FLOATS || (opaque_indices.is_empty() && contact_indices.is_empty()) {
+        if vertices.is_empty() || (opaque_indices.is_empty() && contact_indices.is_empty()) {
+            // Even when indices are empty, reject non-empty malformed vertex buffers loudly.
+            if !vertices.is_empty() {
+                Self::validate_procedural_building_buffer(vertices, opaque_indices, contact_indices)?;
+            }
             self.building_tiles.remove(&key);
-            return;
+            return Ok(());
         }
+        Self::validate_procedural_building_buffer(vertices, opaque_indices, contact_indices)?;
         let v_bytes = f32_slice_as_bytes(vertices);
         let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("endure building tile vb"),
@@ -2288,6 +2418,7 @@ impl EndureWorldSubsystem {
                 _relief_lifts_guard: None,
                 relief_bind_group: None,
                 local_aabb,
+                building_spans,
                 cpu_vertices: vertices.to_vec(),
                 cpu_opaque_indices: opaque_indices.to_vec(),
                 byte_size,
@@ -2312,6 +2443,7 @@ impl EndureWorldSubsystem {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn remove_procedural_building_tile(&mut self, key: &str) -> bool {
@@ -3700,13 +3832,25 @@ impl EndureWorldSubsystem {
             }
         };
 
-        // 1a. Registered instanced props (transformed AABB ray test).
+        let model_footprints: Vec<ArchiveModelFootprint> = self
+            .replaced_buildings
+            .as_ref()
+            .map(|shared| shared.lock().expect("not poisoned").model_footprints.clone())
+            .unwrap_or_default();
+
+        // 1a. Registered instanced props (transformed AABB ray test, skipping props suppressed by archive models).
         for (batch_key, batch) in &self.instanced_batches {
             let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
             let Some((lmin, lmax)) = mesh.local_aabb else { continue };
             let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
             let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
             for (inst_idx, inst) in batch.inputs.iter().enumerate() {
+                if !model_footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
+                    let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
+                    if model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
+                        continue;
+                    }
+                }
                 let ground_m = batch.cached_ground_m.get(inst_idx).copied();
                 let (model, _, _) = instance_world_matrix_with_ground(inst, ground_m, &cam.flat, cam.relief);
                 let Some(inv_model) = matrix::inverted(&model) else { continue };
@@ -3818,11 +3962,26 @@ impl EndureWorldSubsystem {
                         } else {
                             hit_local_z as f32
                         };
+                        let resolved_kit_osm_id = if span.osm_id > 0 {
+                            span.osm_id
+                        } else if span.seed > 0.0 {
+                            self.building_tiles
+                                .get(tile_key)
+                                .and_then(|pt| {
+                                    pt.building_spans
+                                        .iter()
+                                        .find(|s| s.osm_id > 0 && (s.seed - span.seed).abs() < 0.001)
+                                        .map(|s| s.osm_id)
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         consider_solid(
                             t,
                             EndurePickResult {
                                 kind: EndurePickKind::ProceduralBuilding,
-                                id: span.osm_id,
+                                id: resolved_kit_osm_id,
                                 seed: span.seed,
                                 tile_key: tile_key.clone(),
                                 lng,
@@ -3840,8 +3999,11 @@ impl EndureWorldSubsystem {
 
         // 1c. Baked model-archive & landmark models (`ModelTileSubsystem`).
         if let Some(models) = model_tiles
-            && let Some((t_model, res)) = models.pick_models(ray_origin, ray_dir, meters_per_unit)
+            && let Some((t_model, mut res)) = models.pick_models(ray_origin, ray_dir, meters_per_unit)
         {
+            if res.id == 0 {
+                res.id = self.lookup_span_osm_id_at_geo(res.lng, res.lat).unwrap_or(0);
+            }
             consider_solid(t_model, res);
         }
 
@@ -3872,26 +4034,38 @@ impl EndureWorldSubsystem {
             if ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max).is_none() {
                 continue;
             }
-            if let Some((t, seed, hit_elev_m)) = raycast_building_tile_local_with_lifts(
-                local_orig,
-                local_dir,
-                &tile.cpu_vertices,
-                &tile.cpu_opaque_indices,
-                &tile.cached_lifts,
-                cam.relief.datum_metres,
-                lift_to_local_z,
-            ) {
+            if let Some((t, seed, hit_elev_m, ordinal, hit_local_xy)) =
+                raycast_building_tile_local_with_lifts_and_ordinal(
+                    local_orig,
+                    local_dir,
+                    &tile.cpu_vertices,
+                    &tile.cpu_opaque_indices,
+                    &tile.cached_lifts,
+                    cam.relief.datum_metres,
+                    lift_to_local_z,
+                )
+            {
                 let hit_world = [
                     ray_origin[0] + ray_dir[0] * t,
                     ray_origin[1] + ray_dir[1] * t,
                     ray_origin[2] + ray_dir[2] * t,
                 ];
                 let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                let resolved_osm_id =
+                    Self::resolve_procedural_span_osm_id(&tile.building_spans, ordinal, seed, hit_local_xy)
+                        .or_else(|| {
+                            self.kit_tiles
+                                .get(tile_key)
+                                .and_then(|kt| {
+                                    Self::resolve_procedural_span_osm_id(&kt.building_spans, ordinal, seed, hit_local_xy)
+                                })
+                        })
+                        .unwrap_or(0);
                 consider_solid(
                     t,
                     EndurePickResult {
                         kind: EndurePickKind::ProceduralBuilding,
-                        id: 0,
+                        id: resolved_osm_id,
                         seed,
                         tile_key: tile_key.clone(),
                         lng,
@@ -4042,6 +4216,84 @@ impl EndureWorldSubsystem {
         queue.write_buffer(buf, 0, &bytes);
     }
 
+    /// Resolves a non-zero `osm_id` for a procedural building ray hit from `spans`, trying:
+    /// 1. Direct `ordinal` index when its `osm_id > 0` and seed agrees (or seed is unspecified),
+    /// 2. Matching `seed` within `0.001`,
+    /// 3. Local XY AABB containment (`min_x..=max_x`, `min_y..=max_y`).
+    fn resolve_procedural_span_osm_id(
+        spans: &[EndureKitBuildingPickSpan],
+        ordinal: usize,
+        seed: f32,
+        hit_local_xy: [f32; 2],
+    ) -> Option<u64> {
+        if spans.is_empty() {
+            return None;
+        }
+        if let Some(span) = spans.get(ordinal)
+            && span.osm_id > 0
+            && (span.seed == 0.0 || seed == 0.0 || (span.seed - seed).abs() < 0.001)
+        {
+            return Some(span.osm_id);
+        }
+        if seed > 0.0
+            && let Some(span) = spans
+                .iter()
+                .find(|s| s.osm_id > 0 && (s.seed - seed).abs() < 0.001)
+        {
+            return Some(span.osm_id);
+        }
+        let [hx, hy] = hit_local_xy;
+        spans
+            .iter()
+            .find(|s| {
+                s.osm_id > 0
+                    && s.max_x > s.min_x
+                    && s.max_y > s.min_y
+                    && hx >= s.min_x.min(s.max_x)
+                    && hx <= s.min_x.max(s.max_x)
+                    && hy >= s.min_y.min(s.max_y)
+                    && hy <= s.min_y.max(s.max_y)
+            })
+            .map(|s| s.osm_id)
+    }
+
+    /// Fallback lookup of a non-zero `osm_id` from loaded kit or procedural building spans
+    /// covering geographic `(lng, lat)` (used when an archive model has no baked `replaced_buildings`
+    /// or OSM-encoded `model_id`).
+    fn lookup_span_osm_id_at_geo(&self, lng: f64, lat: f64) -> Option<u64> {
+        let lookup_in = |tile_lat: f64, tile_lng: f64, spans: &[EndureKitBuildingPickSpan]| -> Option<u64> {
+            if spans.is_empty() {
+                return None;
+            }
+            let cos_lat = tile_lat.to_radians().cos().max(0.01);
+            let local_x = ((lng - tile_lng) * 111_320.0 * cos_lat) as f32;
+            let local_y = ((lat - tile_lat) * 111_320.0) as f32;
+            spans
+                .iter()
+                .find(|s| {
+                    s.osm_id > 0
+                        && s.max_x > s.min_x
+                        && s.max_y > s.min_y
+                        && local_x >= s.min_x.min(s.max_x)
+                        && local_x <= s.min_x.max(s.max_x)
+                        && local_y >= s.min_y.min(s.max_y)
+                        && local_y <= s.min_y.max(s.max_y)
+                })
+                .map(|s| s.osm_id)
+        };
+        for kt in self.kit_tiles.values() {
+            if let Some(id) = lookup_in(kt.tile_lat, kt.tile_lng, &kt.building_spans) {
+                return Some(id);
+            }
+        }
+        for bt in self.building_tiles.values() {
+            if let Some(id) = lookup_in(bt.tile_lat, bt.tile_lng, &bt.building_spans) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     fn write_tile_uniform(
         queue: &wgpu::Queue,
         buf: &wgpu::Buffer,
@@ -4138,7 +4390,20 @@ impl RenderSubsystem for EndureWorldSubsystem {
             );
         }
 
-        // 4. Update instanced kit & prop batches (float64 -> float32 + 600m / 4500m culling).
+        // 4. Update instanced kit & prop batches (float64 -> float32 + 600m / 4500m culling
+        //    + dynamic suppression inside loaded archive model footprints/AABBs).
+        let model_footprints: Vec<ArchiveModelFootprint> = self
+            .replaced_buildings
+            .as_ref()
+            .map(|shared| {
+                let rb = shared.lock().expect("not poisoned");
+                if rb.model_footprints.is_empty() {
+                    Vec::new()
+                } else {
+                    rb.model_footprints.clone()
+                }
+            })
+            .unwrap_or_default();
         for batch in self.instanced_batches.values_mut() {
             if !self.instanced_meshes.contains_key(&batch.asset_id) {
                 batch.active_count = 0;
@@ -4147,6 +4412,12 @@ impl RenderSubsystem for EndureWorldSubsystem {
             self.instance_scratch.clear();
             let mut active = 0u32;
             for (inst_idx, inst) in batch.inputs.iter().enumerate() {
+                if !model_footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
+                    let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
+                    if model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
+                        continue;
+                    }
+                }
                 let ground_m = batch.cached_ground_m.get(inst_idx).copied();
                 let (model, pos, _) = instance_world_matrix_with_ground(inst, ground_m, &flat, context.relief);
                 let dx = pos[0] - eye[0];
@@ -4793,5 +5064,39 @@ mod tests {
                 assert_eq!(px, &wall_texel, "zero-alpha wall RGB must never darken in mips");
             }
         }
+    }
+
+    #[test]
+    fn procedural_building_buffer_rejects_v1_layout_loudly() {
+        // Legacy v1 layout (12 floats per vertex, no wall_uv): 4 verts = 48 floats (not divisible by 14).
+        let v1_4_verts = vec![0.0f32; 4 * 12];
+        let err = EndureWorldSubsystem::validate_procedural_building_buffer(&v1_4_verts, &[0, 1, 2, 0, 2, 3], &[])
+            .expect_err("v1 12-float buffer must be rejected loudly");
+        assert!(
+            err.contains("v1") && err.contains("14"),
+            "error must explicitly cite v1 layout & 14-float v2 stride, got: {err}"
+        );
+
+        // Adversarial v1 case: 7 verts * 12 floats = 84 floats (divisible by BOTH 12 and 14),
+        // but indices reference vertex 6 (>= 84 / 14 = 6). Must STILL be rejected loudly!
+        let v1_7_verts = vec![0.0f32; 7 * 12];
+        let err_lcm = EndureWorldSubsystem::validate_procedural_building_buffer(&v1_7_verts, &[0, 1, 6], &[])
+            .expect_err("v1 buffer whose float len is lcm(12,14) must be caught by index bounds");
+        assert!(
+            err_lcm.contains("out of bounds") && err_lcm.contains("v1"),
+            "error must cite out-of-bounds v1 vertex count, got: {err_lcm}"
+        );
+
+        // Arbitrary wrong stride (e.g. 13 floats).
+        let wrong_stride = vec![0.0f32; 3 * 13];
+        assert!(
+            EndureWorldSubsystem::validate_procedural_building_buffer(&wrong_stride, &[0, 1, 2], &[]).is_err()
+        );
+
+        // Valid v2 layout (14 floats per vertex, indices within bounds).
+        let v2_3_verts = vec![0.0f32; 3 * ENDURE_BUILDING_VERTEX_FLOATS];
+        assert!(
+            EndureWorldSubsystem::validate_procedural_building_buffer(&v2_3_verts, &[0, 1, 2], &[]).is_ok()
+        );
     }
 }

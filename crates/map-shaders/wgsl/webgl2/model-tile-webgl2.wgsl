@@ -15,9 +15,11 @@ struct ModelTileDraw {
     landmarkUplight: f32,
     isLandmark: f32,
     groundZ: f32,
+    modelSeed: u32,
     padding0: f32,
     padding1: f32,
-    padding2: f32,
+    // xyz = tile world origin (ox, oy, -depth + lift_world_z), w = metersPerWorldUnit.
+    tileOriginAndScale: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> draw: ModelTileDraw;
@@ -40,7 +42,8 @@ struct ModelTileVertexOut {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
     @location(4) lightingParams: vec4f,
-    @location(5) nightLight: vec2f,
+    @location(5) localMetersAndFlood: vec4f,
+    @location(6) @interpolate(flat) emissiveClassAndSeed: vec2u,
 }
 
 struct ModelTileFragmentIn {
@@ -49,7 +52,19 @@ struct ModelTileFragmentIn {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) layer: u32,
     @location(4) lightingParams: vec4f,
-    @location(5) nightLight: vec2f,
+    @location(5) localMetersAndFlood: vec4f,
+    @location(6) @interpolate(flat) emissiveClassAndSeed: vec2u,
+}
+
+fn windowCellHash(seed: u32, floorIdx: i32, bayIdx: i32, faceSide: u32) -> f32 {
+    var h: u32 = seed;
+    h ^= bitcast<u32>(floorIdx) * 0x9e3779b1u;
+    h ^= bitcast<u32>(bayIdx) * 0x85ebca77u;
+    h ^= faceSide * 0xc2b2ae3du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 @vertex
@@ -63,7 +78,10 @@ fn modelTileVertex(in: ModelTileVertexIn) -> ModelTileVertexOut {
     out.uv = in.shortsFromFour.yz;
     out.layer = in.layer;
     out.lightingParams = vec4f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark, draw.groundZ);
-    out.nightLight = in.nightLight;
+    let localMeters = (worldPosition.xyz - draw.tileOriginAndScale.xyz) * draw.tileOriginAndScale.w;
+    out.localMetersAndFlood = vec4f(localMeters, in.nightLight.y);
+    let emissiveClass = u32(round(clamp(in.nightLight.x, 0.0, 1.0) * 255.0));
+    out.emissiveClassAndSeed = vec2u(emissiveClass, draw.modelSeed);
     return out;
 }
 
@@ -77,7 +95,9 @@ fn modelTileShadowVertex(@location(0) position: vec4f) -> @builtin(position) vec
 fn modelTileFragment(in: ModelTileFragmentIn) -> @location(0) vec4f {
     let base = textureSample(baseColorTextures, baseColorSampler, in.uv, in.layer);
     if (kModelTileClipsBelowGround && in.worldPosition.z < in.lightingParams.w) { discard; }
-    let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPosition, normalize(in.worldNormal));
+    let nLen = length(in.worldNormal);
+    let worldN = select(vec3f(0.0, 0.0, 1.0), in.worldNormal / nLen, nLen > 1e-5);
+    let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPosition, worldN);
     var lit = base.rgb * shadowColorMultiplier(shadow, shadowFactor);
     let nightFactor = clamp(in.lightingParams.x, 0.0, 1.0);
     let landmarkUplight = clamp(in.lightingParams.y, 0.0, 1.0);
@@ -91,10 +111,34 @@ fn modelTileFragment(in: ModelTileFragmentIn) -> @location(0) vec4f {
         lit += base.rgb * vec3f(0.58, 0.50, 0.42) * landmarkUplight;
     }
     if (nightFactor > 0.01) {
-        let nightEmissive = clamp(in.nightLight.x, 0.0, 1.0) * nightFactor;
-        let nightFlood = clamp(in.nightLight.y, 0.0, 1.0) * nightFactor;
+        let nightFlood = clamp(in.localMetersAndFlood.w, 0.0, 1.0) * nightFactor;
         if (nightFlood > 0.005) {
             lit += base.rgb * vec3f(0.75, 0.66, 0.52) * nightFlood;
+        }
+        let emissiveClass = in.emissiveClassAndSeed.x;
+        var nightEmissive: f32 = 0.0;
+        if (emissiveClass == 1u) {
+            // Class 1 (window*): procedural vertical-face window grid (3.5 m floors x 3.0 m bays, ~40% lit).
+            // Near-horizontal faces (roofs/skylights/ledges, |n.z| >= 0.35) stay unlit.
+            if (abs(worldN.z) < 0.35) {
+                let floorIdx = i32(floor(in.localMetersAndFlood.z / 3.5));
+                let useY = abs(worldN.x) > abs(worldN.y);
+                let horizM = select(in.localMetersAndFlood.x, in.localMetersAndFlood.y, useY);
+                let bayIdx = i32(floor(horizM / 3.0));
+                let faceAxisBit = select(0u, 2u, useY);
+                let faceSignBit = select(0u, 1u, select(worldN.y, worldN.x, useY) >= 0.0);
+                let faceSide = faceAxisBit | faceSignBit;
+                if (windowCellHash(in.emissiveClassAndSeed.y, floorIdx, bayIdx, faceSide) < 0.4) {
+                    nightEmissive = nightFactor;
+                }
+            }
+        } else if (emissiveClass >= 2u && emissiveClass <= 4u) {
+            // Classes 2 (neon*), 3 (entrance*), 4 (lamp*): solid emissive unchanged.
+            nightEmissive = nightFactor;
+        } else if (emissiveClass > 4u) {
+            // Backward compatibility for legacy v5/pre-class tiles (e.g. byte 14 == 255):
+            // unknown non-zero values fall back to the legacy solid emissive weight.
+            nightEmissive = (f32(emissiveClass) / 255.0) * nightFactor;
         }
         if (nightEmissive > 0.005) {
             let cMax = max(max(base.r, base.g), base.b);

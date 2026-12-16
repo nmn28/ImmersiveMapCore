@@ -26,9 +26,12 @@ pub use planner::{
 pub use source::{ModelArchiveLocation, ModelTileSource};
 pub use subsystem::ModelTileSubsystem;
 
-/// Returns `true` if a baked model ID belongs to an Endure landmark (`lmk_*` or `bm_*`).
+/// Returns `true` if a baked model ID belongs to an Endure landmark (`lmk_*`).
+/// Note: Barrelman (`bm_*`) models stay excluded so they use their authored per-vertex
+/// night_emissive / _FLOODLIGHT bytes (14-15) instead of blanket landmarkUplight and avoid
+/// >10% z13.5 horizon frame-time overhead.
 pub fn is_landmark_model_id(id: &str) -> bool {
-    id.starts_with("lmk_") || id.starts_with("bm_")
+    id.starts_with("lmk_")
 }
 
 /// Settings governing model-tile LOD selection, memory budget, and depth bias.
@@ -309,8 +312,8 @@ mod tests {
         assert!(is_landmark_model_id("lmk_golden_gate_bridge"));
         assert!(is_landmark_model_id("lmk_eiffel_tower"));
         assert!(is_landmark_model_id("lmk_"));
-        assert!(is_landmark_model_id("bm_30-rockefeller-plaza"));
-        assert!(is_landmark_model_id("bm_"));
+        assert!(!is_landmark_model_id("bm_30-rockefeller-plaza"));
+        assert!(!is_landmark_model_id("bm_"));
         assert!(!is_landmark_model_id("photo_123456"));
         assert!(!is_landmark_model_id("building_lmk_1"));
         assert!(!is_landmark_model_id("LMK_uppercase"));

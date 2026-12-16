@@ -114,6 +114,11 @@ impl UpstreamArchive {
 
         for tile in self.tiles.values() {
             for model in &tile.contents.models {
+                // Never drop previously baked Endure landmarks or photo-agent models when
+                // layering a new manifest onto an existing Endure archive.
+                if model.id.starts_with("lmk_") || model.id.starts_with("photo_") {
+                    continue;
+                }
                 for rb in &model.replaced_buildings {
                     if let Some(endure_ids) = endure_elements.get(&rb.element) {
                         dropped_ids.insert(model.id.clone());

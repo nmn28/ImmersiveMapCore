@@ -340,16 +340,15 @@ fn run() -> Result<(), String> {
                 );
             }
 
-            // 3. Conflict detection: endure-* wins on any shared OSM ModelTileElement (any zoom).
+            // 3. Conflict detection: manifest models (endure-*, barrelman-landmarks, photo-agent)
+            // win over upstream CC0 on any shared OSM ModelTileElement (any zoom).
             let mut endure_elements: HashMap<ModelTileElement, Vec<String>> = HashMap::new();
             for em in &prepared_models {
-                if em.source.starts_with("endure-") {
-                    for rb in &em.replaced_buildings {
-                        endure_elements
-                            .entry(rb.element)
-                            .or_default()
-                            .push(em.id.clone());
-                    }
+                for rb in &em.replaced_buildings {
+                    endure_elements
+                        .entry(rb.element)
+                        .or_default()
+                        .push(em.id.clone());
                 }
             }
             let (dropped_upstream_ids, conflicts) = match &upstream {

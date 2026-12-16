@@ -473,9 +473,34 @@ pub fn write_archive(tiles: Vec<WriterTile>, tile_compression: Compression, tile
     )
 }
 
-/// Serializes a clustered PMTiles v3 archive with one root directory and no
-/// leaf directories, calling `compress_internal` to compress the root directory
-/// and metadata bytes according to `internal_compression` (keeping this crate
+fn encode_directory(entries: &[Entry]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    append_varint(entries.len() as u64, &mut raw);
+    let mut last_id = 0u64;
+    for e in entries {
+        append_varint(e.tile_id - last_id, &mut raw);
+        last_id = e.tile_id;
+    }
+    for e in entries {
+        append_varint(e.run_length as u64, &mut raw);
+    }
+    for e in entries {
+        append_varint(e.length as u64, &mut raw);
+    }
+    for (n, e) in entries.iter().enumerate() {
+        if n > 0 && e.offset == entries[n - 1].offset + entries[n - 1].length as u64 {
+            append_varint(0, &mut raw);
+        } else {
+            append_varint(e.offset + 1, &mut raw);
+        }
+    }
+    raw
+}
+
+/// Serializes a clustered PMTiles v3 archive, emitting leaf directories when
+/// the compressed root directory would otherwise exceed the 16 KiB initial
+/// fetch window. Calls `compress_internal` to compress directories and
+/// metadata bytes according to `internal_compression` (keeping this crate
 /// free of compression dependencies). Tiles must arrive already compressed with
 /// `tile_compression`.
 pub fn write_archive_with_options<F>(
@@ -507,27 +532,55 @@ where
         }
     }
 
-    let mut raw_directory = Vec::new();
-    append_varint(tiles.len() as u64, &mut raw_directory);
-    let mut last = 0u64;
+    let mut tile_entries = Vec::with_capacity(order.len());
+    let mut running_offset = 0u64;
     for &i in &order {
-        append_varint(ids[i] - last, &mut raw_directory);
-        last = ids[i];
-    }
-    for _ in &order {
-        append_varint(1, &mut raw_directory);
-    }
-    for &i in &order {
-        append_varint(tiles[i].data.len() as u64, &mut raw_directory);
-    }
-    for (n, _) in order.iter().enumerate() {
-        // Zero: the tile follows the one before it. Otherwise the offset plus one.
-        append_varint(if n == 0 { 1 } else { 0 }, &mut raw_directory);
+        let len = u32::try_from(tiles[i].data.len())
+            .map_err(|_| format!("tile {}/{}/{} exceeds u32 length", tiles[i].z, tiles[i].x, tiles[i].y))?;
+        tile_entries.push(Entry {
+            tile_id: ids[i],
+            offset: running_offset,
+            length: len,
+            run_length: 1,
+        });
+        running_offset += len as u64;
     }
 
-    let directory = compress_internal(&raw_directory)?;
+    let mut directory = compress_internal(&encode_directory(&tile_entries))?;
+    let mut leaf_bytes: Vec<u8> = Vec::new();
     if HEADER_LENGTH + directory.len() > INITIAL_FETCH_BYTES {
-        return Err(format!("the root directory is {} bytes and leaf directories are not written", directory.len()));
+        // Split entries into leaf directories per PMTiles v3 spec so the header
+        // + root directory fits comfortably within INITIAL_FETCH_BYTES (16 KiB).
+        let mut leaf_size = 4096usize.min(tile_entries.len().div_ceil(2).max(1));
+        loop {
+            let mut root_entries = Vec::new();
+            let mut leaves_buf = Vec::new();
+            for chunk in tile_entries.chunks(leaf_size) {
+                let leaf_compressed = compress_internal(&encode_directory(chunk))?;
+                let leaf_len = u32::try_from(leaf_compressed.len())
+                    .map_err(|_| "leaf directory exceeds u32 length".to_string())?;
+                root_entries.push(Entry {
+                    tile_id: chunk[0].tile_id,
+                    offset: leaves_buf.len() as u64,
+                    length: leaf_len,
+                    run_length: 0,
+                });
+                leaves_buf.extend_from_slice(&leaf_compressed);
+            }
+            let root_compressed = compress_internal(&encode_directory(&root_entries))?;
+            if HEADER_LENGTH + root_compressed.len() <= INITIAL_FETCH_BYTES {
+                directory = root_compressed;
+                leaf_bytes = leaves_buf;
+                break;
+            }
+            if leaf_size >= tile_entries.len() {
+                return Err(format!(
+                    "root directory still {} bytes even with single leaf",
+                    root_compressed.len()
+                ));
+            }
+            leaf_size = (leaf_size * 2).min(tile_entries.len());
+        }
     }
     let metadata_bytes = compress_internal(metadata)?;
 
@@ -544,7 +597,7 @@ where
     let root_offset = HEADER_LENGTH as u64;
     let metadata_offset = root_offset + directory.len() as u64;
     let leaf_offset = metadata_offset + metadata_bytes.len() as u64;
-    let data_offset = leaf_offset;
+    let data_offset = leaf_offset + leaf_bytes.len() as u64;
     let mut out = Vec::with_capacity(data_offset as usize + data.len());
     out.extend_from_slice(Header::MAGIC);
     out.push(3);
@@ -554,7 +607,7 @@ where
         metadata_offset,
         metadata_bytes.len() as u64,
         leaf_offset,
-        0,
+        leaf_bytes.len() as u64,
         data_offset,
         data.len() as u64,
         order.len() as u64,
@@ -573,6 +626,7 @@ where
     debug_assert_eq!(out.len(), HEADER_LENGTH);
     out.extend_from_slice(&directory);
     out.extend_from_slice(&metadata_bytes);
+    out.extend_from_slice(&leaf_bytes);
     out.extend_from_slice(&data);
     Ok(out)
 }
@@ -687,5 +741,47 @@ mod tests {
         let meta_raw: Vec<u8> = meta_xored.iter().map(|b| b ^ 0x5A).collect();
         assert_eq!(meta_raw, br#"{"name":"models"}"#);
         assert_eq!(MAXIMUM_TILE_BYTE_COUNT, 120 * 1024 * 1024);
+    }
+
+    #[test]
+    fn leaf_directories_round_trip_for_large_tile_counts() {
+        // 3,500 uncompressed entries comfortably exceed INITIAL_FETCH_BYTES (16 KiB),
+        // triggering leaf directory emission.
+        let tiles: Vec<WriterTile> = (0u32..3500)
+            .map(|i| WriterTile {
+                z: 14,
+                x: (i * 7) % 16384,
+                y: (i * 13) % 16384,
+                data: vec![(i & 0xff) as u8, ((i >> 8) & 0xff) as u8],
+            })
+            .collect();
+        let bytes = write_archive(tiles.clone(), Compression::None, TileType::Unknown).unwrap();
+        let header = Header::decode(&bytes).unwrap();
+        assert!(HEADER_LENGTH + header.root_directory_length as usize <= INITIAL_FETCH_BYTES);
+        assert!(header.leaf_directories_length > 0, "expected leaf directories to be written");
+
+        let root_slice =
+            &bytes[header.root_directory_offset as usize..][..header.root_directory_length as usize];
+        let root_dir = Directory::decode(root_slice).unwrap();
+        assert!(root_dir.entries.iter().all(|e| e.is_leaf_pointer()));
+
+        for sample in [0usize, 1, 1749, 3499] {
+            let t = &tiles[sample];
+            let tid = tile_id(t.z, t.x, t.y).unwrap();
+            let leaf_entry = match root_dir.lookup(tid) {
+                Lookup::Leaf(e) => e,
+                other => panic!("expected leaf lookup for tile {sample}, got {other:?}"),
+            };
+            let leaf_slice = &bytes[(header.leaf_directories_offset + leaf_entry.offset) as usize..]
+                [..leaf_entry.length as usize];
+            let leaf_dir = Directory::decode(leaf_slice).unwrap();
+            let tile_entry = match leaf_dir.lookup(tid) {
+                Lookup::Tile(e) => e,
+                other => panic!("expected tile lookup in leaf for tile {sample}, got {other:?}"),
+            };
+            let payload = &bytes[(header.tile_data_offset + tile_entry.offset) as usize..]
+                [..tile_entry.length as usize];
+            assert_eq!(payload, t.data.as_slice());
+        }
     }
 }

@@ -115,7 +115,7 @@ message CameraSettings {
     google.protobuf.NullValue globe_bearing_limit_null = 8;
     GlobeBearingLimit globe_bearing_limit_value = 9;
   }
-  // The pull that keeps a zoomed-out globe upright, on in the day's file. Null
+  // The pull that keeps a zoomed-out globe upright, off (null) in the day's file. Null
   // turns it off: the globe then keeps any bearing and pitch at every zoom.
   oneof globe_upright_pull {
     option (nullable) = true;
@@ -336,11 +336,10 @@ message CameraBoundsEdgeBehaviorElastic {
 
 // The invisible drag zones in the bottom corners that let one thumb drive
 // the camera: pitch in the bottom leading corner, zoom in the bottom
-// trailing one. Both are on in the day's file, so a map on a phone is driven with
-// one hand out of the box. A zone captures the drags that would otherwise
-// pan the map there, and nothing on screen announces it: turn a zone off
-// (`cameraControlZones({ pitch, zoom })`) where the corner belongs to the
-// app's own controls. Touch input only, ignored for a mouse.
+// trailing one. Both are off in the day's file: a zone captures the drags
+// that would otherwise pan the map there, and nothing on screen announces
+// it. Turn a zone on (`cameraControlZones({ pitch, zoom })`) to drive a map
+// on a phone with one hand. Touch input only, ignored for a mouse.
 message ControlZoneSettings {
   optional bool is_pitch_zone_enabled = 1;
   optional bool is_zoom_zone_enabled = 2;

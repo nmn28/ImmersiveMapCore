@@ -34,7 +34,7 @@ pub use feature_style::{
     PointLabelOptions, PointLabelStyle, RoadLevel, RoadPass, RoadPassRole, RoadStyle, RoadTier, TreeFillStyle,
     TreePointStyle, WidthRamp,
 };
-pub use looks::{BaseColors, Hillshade, LabelOpacity, LabelOpacityFrame, TerrainOcclusion, TreePalette};
+pub use looks::{BaseColors, Hillshade, LabelOpacity, LabelOpacityFrame, TerrainOcclusion, TreeKind, TreePalette};
 pub use map_style::{AnyMapStyle, MapStyle, MapStyleRuntime, VectorTileMapStyle};
 pub use palette::{ColorId, Palette, PaletteColor};
 pub use route_shield::{RouteShield, RouteShieldAppearance, RouteShieldLook, RouteShieldShape, RouteShieldSign, RouteShieldStyle};

@@ -14,6 +14,7 @@ js-math = ["dep:js-sys"]
 [dependencies]
 map-camera = { path = "../map-camera" }
 map-geo = { path = "../map-geo" }
+map-style = { path = "../map-style" }
 map-visibility = { path = "../map-visibility" }
 tile-parse = { path = "../tile-parse" }
 

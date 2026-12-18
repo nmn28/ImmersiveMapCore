@@ -127,7 +127,24 @@ impl TerrainOcclusion {
     }
 }
 
-/// The colours of the trees that stand on the woods and the parks
+/// The trees the engine has a model of. Which stands where follows the biome
+/// of the ground (`map_frame::trees`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TreeKind {
+    Broadleaf = 0,
+    Palm = 1,
+    Conifer = 2,
+    UmbrellaPine = 3,
+    Acacia = 4,
+}
+
+impl TreeKind {
+    /// Every kind, in the order of its number.
+    pub const ALL: [TreeKind; 5] = [TreeKind::Broadleaf, TreeKind::Palm, TreeKind::Conifer, TreeKind::UmbrellaPine, TreeKind::Acacia];
+}
+
+/// The colours of one kind of the trees that stand on the woods and the parks
 /// (`TreeFillStyle`). The tree model carries no colour of its own, only
 /// which part a point belongs to and how deep in the crown it lies, and the
 /// frame colours it from here: the crown runs from `crown_shade_color` at

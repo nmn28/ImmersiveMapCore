@@ -5,7 +5,7 @@ use crate::schema::{Feature, FeatureFacts, FeatureGeometry, FeatureProperties};
 use crate::style::default::ProtomapsBasemapTheme;
 use crate::style::{
     BaseColors, ColorId, FeatureStyle, FillStyle, Hillshade, LabelOpacity, Palette, PaletteColor, TerrainOcclusion,
-    TreePalette,
+    TreeKind, TreePalette,
 };
 use crate::support::{RgbCurve, RgbaCurve, Tile};
 use crate::Float4;
@@ -104,6 +104,12 @@ pub trait VectorTileStyle: Send + Sync {
     /// The colours of the trees on the woods and the parks. Drawn at frame
     /// time, not part of the cache fingerprint.
     fn tree_palette(&self) -> TreePalette;
+
+    /// The colours of one kind of tree: the one palette for them all, unless
+    /// the style colours each.
+    fn tree_palette_of(&self, _kind: TreeKind) -> TreePalette {
+        self.tree_palette()
+    }
 
     /// How opaque the names and the POIs are by the zoom, over each label's
     /// own opacity. Drawn at frame time, not part of the cache fingerprint.

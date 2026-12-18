@@ -1210,6 +1210,7 @@ dependencies = [
  "js-sys",
  "map-camera",
  "map-geo",
+ "map-style",
  "map-visibility",
  "serde_json",
  "tile-parse",

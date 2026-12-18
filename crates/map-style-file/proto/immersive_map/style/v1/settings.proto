@@ -789,8 +789,19 @@ message TreeStyles {
     google.protobuf.NullValue mapped_null = 5;
     TreePointStyle mapped_value = 6 [(apply) = APPLY_TILES];
   }
-  // The colours of every tree (`ImmersiveMapTreePalette`), drawn at frame time: a change needs no re-parse.
+  // The colours of the broadleaf tree (`ImmersiveMapTreePalette`), the tree
+  // of the temperate lands. Drawn at frame time, as the other trees' are: a
+  // change needs no re-parse. Which tree stands where is the engine's, by the
+  // biome of the ground.
   optional ImmersiveMapTreePalette palette = 7;
+  // The colours of the palm, the tree of the deserts and, among broadleaf trees, of the tropics.
+  optional ImmersiveMapTreePalette palm_palette = 8;
+  // The colours of the conifer, the tree of the northern and the mountain forests.
+  optional ImmersiveMapTreePalette conifer_palette = 9;
+  // The colours of the umbrella pine, the tree of the Mediterranean lands.
+  optional ImmersiveMapTreePalette umbrella_pine_palette = 10;
+  // The colours of the acacia, the tree of the savannas.
+  optional ImmersiveMapTreePalette acacia_palette = 11;
 }
 
 // The trees a fill grows: the engine's tree model stood on a lattice over
@@ -1703,8 +1714,8 @@ message SceneLightSettings {
 message ShadowSettings {
   optional bool is_enabled = 1;
   // How dark the shadows are, 0 to 1, by the camera zoom: nothing up to zoom
-  // 14, the buildings' zoom (`ExtrusionSettings.buildingsMinimumZoom`), and
-  // 0.22 from zoom 15 on in the day's file, rising smoothly between the two stops
+  // 12.5 and 0.22 from zoom 13 on in the day's file, the buildings' first zoom
+  // (`ExtrusionSettings.buildingsMinimumZoom`), rising smoothly between the two stops
   // so the shadows never appear at one frame. Where the curve is zero no
   // shadow pass runs. From an overview the shadows of the mountains and the
   // buildings read as stains on the map, and the hillshade carries the
@@ -2018,7 +2029,7 @@ message ExtrusionSettings {
   // day's file.
   optional double buildings_minimum_zoom = 1 [(apply) = APPLY_TILES, (range) = { min: 0, max: 24 }];
   // How long a layer takes to rise out of the ground when the camera reaches
-  // its zoom, in seconds, 0.6 in the day's file. Zero stands it up at once. Leaving
+  // its zoom, in seconds. Zero stands it up at once, as the day's file does. Leaving
   // the zoom, the layer is gone at once. The extruded buildings grow from
   // the ground to their height, the models of a model archive come up out of
   // it whole, from `ModelArchiveSettings.minimumZoom`.
@@ -2030,9 +2041,8 @@ message ExtrusionSettings {
 // of the theme): this is when and how many. The trees draw from the tiles
 // the buildings draw from and rise out of the ground with them
 // (`ExtrusionSettings.riseSeconds`). They stand on the plane, since at
-// their zooms the ground relief is not drawn. Each lays a soft disc of
-// shadow on the ground under its crown, away from the sun, with the
-// darkening of `ShadowSettings` and none while the shadows are off.
+// their zooms the ground relief is not drawn. Each throws the
+// shadow of its own shape on the ground, trunk and crown, with the darkening of `ShadowSettings` and none while the shadows are off.
 message TreeSettings {
   optional bool is_enabled = 1 [(apply) = APPLY_TILES];
   // The camera zoom the trees draw from. Below it there are none. Read per

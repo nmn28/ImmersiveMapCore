@@ -88,8 +88,25 @@ fn the_overview_is_a_pmtiles_archive_of_zooms_0_to_7() {
 }
 
 #[test]
-fn the_tree_model_is_the_file_its_readme_records() {
-    assert_recorded(include_str!("../trees/README.md"), &map_assets::TREE_MODEL);
+fn the_trees_are_the_files_their_readme_records() {
+    for (asset, ..) in tree_models() {
+        assert_recorded(include_str!("../trees/README.md"), asset);
+    }
+    assert_recorded(include_str!("../trees/README.md"), &map_assets::TREE_ZONES);
+}
+
+type LevelCounts = [(usize, usize); 2];
+
+/// Each tree model with its height and radius in metres and its levels'
+/// vertices and indices.
+fn tree_models() -> [(&'static map_assets::Asset, &'static str, &'static str, LevelCounts); 5] {
+    [
+        (&map_assets::TREE_MODEL, "8.08", "3.66", [(199, 1116), (79, 396)]),
+        (&map_assets::PALM_TREE_MODEL, "8.35", "3.25", [(519, 948), (211, 315)]),
+        (&map_assets::CONIFER_TREE_MODEL, "9.00", "2.00", [(108, 300), (36, 96)]),
+        (&map_assets::UMBRELLA_PINE_TREE_MODEL, "8.95", "3.65", [(90, 468), (24, 108)]),
+        (&map_assets::ACACIA_TREE_MODEL, "6.60", "3.55", [(94, 468), (24, 90)]),
+    ]
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> usize {
@@ -100,14 +117,20 @@ fn u32_at(bytes: &[u8], offset: usize) -> usize {
 /// level's geometry 256-aligned within the file, every index a vertex of
 /// its level, whole triangles.
 #[test]
-fn the_tree_model_has_the_format_its_readme_describes() {
-    let bytes = map_assets::TREE_MODEL.bytes;
+fn the_tree_models_have_the_format_their_readme_describes() {
+    for (asset, height, radius, counts) in tree_models() {
+        assert_tree_model(asset, (height, radius), &counts);
+    }
+}
+
+fn assert_tree_model(asset: &map_assets::Asset, size: (&str, &str), expected_counts: &[(usize, usize)]) {
+    let bytes = asset.bytes;
     assert_eq!(&bytes[..4], b"IMTR");
     assert_eq!(u32_at(bytes, 4), 1, "format version");
     let levels = u32_at(bytes, 8);
     let height = f32::from_le_bytes(bytes[12..16].try_into().expect("four bytes"));
     let radius = f32::from_le_bytes(bytes[16..20].try_into().expect("four bytes"));
-    assert_eq!((format!("{height:.2}"), format!("{radius:.2}")), ("8.08".to_owned(), "3.66".to_owned()));
+    assert_eq!((format!("{height:.2}"), format!("{radius:.2}")), (size.0.to_owned(), size.1.to_owned()), "{}", asset.name);
     let mut counts = Vec::new();
     for level in 0..levels {
         let entry = 24 + 16 * level;
@@ -122,7 +145,7 @@ fn the_tree_model_has_the_format_its_readme_describes() {
         }
         counts.push((vertex_count, index_count));
     }
-    assert_eq!(counts, [(199, 1116), (79, 396)]);
+    assert_eq!(counts, expected_counts, "{}", asset.name);
 }
 
 #[test]

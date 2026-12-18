@@ -8,7 +8,7 @@ use crate::schema::{FeatureGeometry, FeatureProperties, RoadFacts, RoadStructure
 use crate::style::default::{BasemapColor, ProtomapsBasemapTheme};
 use crate::style::{
     BaseColors, FeatureStyle, FeatureStyleContext, FillStyle, Hillshade, LabelOpacity, LineGeometryStyle, LinePass,
-    LineStyle, Palette, RoadLevel, RoadTier, TerrainOcclusion, TreePalette, VectorTileStyle, WaterNameKind, ZoomFade,
+    LineStyle, Palette, RoadLevel, RoadTier, TerrainOcclusion, TreeKind, TreePalette, VectorTileStyle, WaterNameKind, ZoomFade,
 };
 
 /// The built-in style, for the Protomaps basemap schema (tiles version 4):
@@ -190,7 +190,11 @@ impl VectorTileStyle for ProtomapsBasemapDefaultMapStyle {
 
     /// The theme's colours of the trees.
     fn tree_palette(&self) -> TreePalette {
-        self.theme.tree_palette()
+        self.theme.tree_palette(TreeKind::Broadleaf)
+    }
+
+    fn tree_palette_of(&self, kind: TreeKind) -> TreePalette {
+        self.theme.tree_palette(kind)
     }
 
     fn label_opacity(&self) -> LabelOpacity {

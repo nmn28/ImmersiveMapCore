@@ -8,22 +8,26 @@
 // height in tile units and stood at its point, all in the tile's space,
 // then taken into the world by the tile's matrix as the buildings are.
 //
-// Their shadows are a soft disc each on the ground under the crown: the
-// crown's shadow as a sphere's would fall, its centre moved away from the
-// sun by the crown's height and stretched along the sun's azimuth by the
-// sun's lowness, multiplied into the ground after the roads with the
-// darkening and the tint the shadow map gives every other shadow. No map
-// lookup, no caster pass.
+// Their shadows are the models themselves laid flat on the ground along the
+// sun's rays, trunk and crown, written into the ground shadow mask's pass
+// (ground-shadow-mask.wgsl) after its fullscreen triangle, with a minimum
+// blend: the darker of two shadows stands where they cross, so nothing darkens
+// twice. No caster pass of the shadow map.
 
-// The tile the instances of a draw stand in (a dynamic offset a tile):
-// its matrix and what a unit of a tree's height is in the model's metres,
-// times the tile's rise.
+// The tile the instances of a draw stand in and the kind of tree they are (a
+// dynamic offset a draw): the tile's matrix, what a unit of a tree's height is
+// in the model's metres, times the tile's rise, which of the tile's trees the
+// draw takes (0 all, else 1 plus the treeSide it takes), and the palette the
+// model is coloured in. 128 bytes.
 struct TreeTile {
     modelMatrix: mat4x4f,
     heightScale: f32,
+    share: u32,
     padding0: f32,
     padding1: f32,
-    padding2: f32,
+    crownColor: vec4f,
+    crownShadeColor: vec4f,
+    trunkColor: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> treeTile: TreeTile;
@@ -52,6 +56,13 @@ fn treeTurned(point: vec2f, sinTurn: f32, cosTurn: f32) -> vec2f {
     return vec2f(point.x * cosTurn - point.y * sinTurn, point.x * sinTurn + point.y * cosTurn);
 }
 
+// Whether the draw leaves a tree to the other kind its tile stands. Which
+// half a tree is of is the top bit of its packed word times 0x9E3779B1
+// (map_frame::trees::tree_side).
+fn treeIsOfOtherKind(packed: u32) -> bool {
+    return treeTile.share != 0u && ((packed * 0x9E3779B1u) >> 31u) != treeTile.share - 1u;
+}
+
 @vertex
 fn treeVertex(in: TreeVertexIn) -> TreeVertexOut {
     let turn = f32(in.instancePacked & 0xFFFFu) / 65535.0 * 6.283185307;
@@ -67,13 +78,14 @@ fn treeVertex(in: TreeVertexIn) -> TreeVertexOut {
     let normalMatrix = mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
 
     var out: TreeVertexOut;
-    out.position = camera.matrix * worldPosition;
+    // Every vertex at one point: nothing is rasterised.
+    out.position = select(camera.matrix * worldPosition, vec4f(0.0, 0.0, 0.0, 1.0), treeIsOfOtherKind(in.instancePacked));
     out.worldPosition = worldPosition.xyz;
     out.worldNormal = normalize(normalMatrix * turnedNormal);
     // The palette's colours by the point's part and depth in the crown, the
     // tint a shade darker to a shade lighter, so a wood is not one green.
-    let crown = mix(treeFrame.crownShadeColor.rgb, treeFrame.crownColor.rgb, in.shading.x);
-    let trunk = treeFrame.trunkColor.rgb * (0.85 + 0.2 * in.shading.x);
+    let crown = mix(treeTile.crownShadeColor.rgb, treeTile.crownColor.rgb, in.shading.x);
+    let trunk = treeTile.trunkColor.rgb * (0.85 + 0.2 * in.shading.x);
     let color = select(crown, trunk, in.shading.y > 0.5);
     out.color = color * (0.86 + 0.28 * tint);
     return out;
@@ -90,52 +102,33 @@ fn treeFragment(in: TreeVertexOut) -> @location(0) vec4f {
     return vec4f(applyGroundFog(in.color * shade, in.worldPosition, buildingFog), 1.0);
 }
 
+// A tree's shadow on the ground (z = 0): each point of the model slides down
+// the sun's ray to the plane, in the tile's space. The vertex buffers are the
+// tree's own.
 struct TreeShadowVertexOut {
     @builtin(position) position: vec4f,
-    @location(0) worldPosition: vec3f,
-    // The disc's own coordinates, the rim at length one.
-    @location(1) disc: vec2f,
+    @location(0) worldPoint: vec2f,
 }
 
-// The shadow disc: one quad per instance, two triangles from the vertex
-// index, in the tile's space on the ground. Across the sun's azimuth it is
-// the crown's radius, along it the radius over the sun's height, its centre
-// where the crown's centre falls.
 @vertex
-fn treeShadowVertex(@builtin(vertex_index) vertexIndex: u32,
-                    @location(3) instancePosition: vec2f,
-                    @location(4) instanceHeight: f32) -> TreeShadowVertexOut {
-    let corners = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
-    let unitsPerMetre = instanceHeight * treeTile.heightScale;
-    let radius = treeFrame.crown.x * unitsPerMetre;
-    let centreHeight = treeFrame.crown.y * unitsPerMetre;
+fn treeShadowVertex(in: TreeVertexIn) -> TreeShadowVertexOut {
+    let turn = f32(in.instancePacked & 0xFFFFu) / 65535.0 * 6.283185307;
+    let local = in.position * (in.instanceHeight * treeTile.heightScale);
     let light = treeFrame.lightDirection.xyz;
-    // The sun never below a fifth of the sky, so the ellipse stays in bounds.
-    let lightZ = max(light.z, 0.2);
-    let horizontalLength = length(light.xy);
-    let along = select(vec2f(1.0, 0.0), light.xy / horizontalLength, horizontalLength > 1.0e-4);
-    let across = vec2f(-along.y, along.x);
-    let disc = corners[vertexIndex % 6u];
-    let centre = instancePosition - along * (horizontalLength / lightZ) * centreHeight;
-    let point = centre + along * (disc.x * radius / lightZ) + across * (disc.y * radius);
+    // The sun never below a fifth of the sky, so a shadow stays in bounds.
+    let slide = light.xy / max(light.z, 0.2) * local.z;
+    let point = treeTurned(local.xy, sin(turn), cos(turn)) + in.instancePosition - slide;
     let worldPosition = treeTile.modelMatrix * vec4f(point, 0.0, 1.0);
     var out: TreeShadowVertexOut;
-    out.position = camera.matrix * worldPosition;
-    out.worldPosition = worldPosition.xyz;
-    out.disc = disc;
+    out.position = select(camera.matrix * worldPosition, vec4f(0.0, 0.0, 0.0, 1.0), treeIsOfOtherKind(in.instancePacked));
+    out.worldPoint = worldPosition.xy;
     return out;
 }
 
-// The ground's darkening under the disc: full inside, feathered to nothing
-// at the rim, faded with the distance as the shadow map's shadows are, and
-// gone into the fog as the ground is. The colour is the multiplier the
-// ground takes (the pipeline multiplies it in), the shadow map's own for a
-// cast shadow of that coverage.
+// The factor the mask holds in shadow, faded with the distance as the shadow
+// map's shadows are. The pipeline keeps the smaller of it and what the mask
+// has.
 @fragment
 fn treeShadowFragment(in: TreeShadowVertexOut) -> @location(0) vec4f {
-    var coverage = 1.0 - smoothstep(0.55, 1.0, length(in.disc));
-    coverage *= shadowCascadeBlend(shadow, in.worldPosition.xy).y;
-    coverage *= 1.0 - groundFogAmount(in.worldPosition, groundFog);
-    let multiplier = shadowColorMultiplier(shadow, 1.0 - coverage * shadow.eyeAndStrength.w);
-    return vec4f(multiplier, 1.0);
+    return vec4f(1.0 - shadow.eyeAndStrength.w * shadowCascadeBlend(shadow, in.worldPoint).y, 0.0, 0.0, 1.0);
 }

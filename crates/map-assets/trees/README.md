@@ -1,6 +1,6 @@
-# The tree model
+# The tree models
 
-`tree_broadleaf.immtree` is the tree the woods and the parks stand: one model, instanced over every tile's trees, which the parser places (`tile-parse`, the tile's tree instances). This is its source, and every port reads this copy. The web and Android take the file from their pin of this repository. The Swift repository, [artembobkin/ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), keeps a copy, since SwiftPM takes a package's resources from the package alone, and can check it against the size and the digest below.
+`tree_broadleaf.immtree` is the broadleaf tree the woods and the parks of the temperate lands stand: one model, instanced over every tile's trees, which the parser places (`tile-parse`, the tile's tree instances). This is its source, and every port reads this copy. The web and Android take the file from their pin of this repository. The Swift repository, [artembobkin/ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), keeps a copy, since SwiftPM takes a package's resources from the package alone, and can check it against the size and the digest below.
 
 | | |
 | --- | --- |
@@ -12,6 +12,33 @@
 | What it holds | Two levels of detail: 199 vertices and 1,116 indices near, 79 vertices and 396 indices far. 8.08 m tall, 3.66 m round its trunk |
 
 The crate's tests check the file against this digest and the tables below.
+
+## The other trees
+
+A palm, a conifer, an umbrella pine and an acacia, in the same format, two levels of detail each. `bake/make_tree_models.py` writes them.
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `tree_palm.immtree` | 17,782 bytes | `a62f1982bb2af7aeba31c96762c8fbc6ffd098ee40687268706a024f6e191458` |
+| `tree_conifer.immtree` | 4,288 bytes | `80b92513fcc1c554f25dffccd9960715812b3c77a0d44a613e27068dfed42c35` |
+| `tree_umbrella_pine.immtree` | 4,056 bytes | `08dc9fc3c8f5348fea4fd85b1a7e64264e60c4e9ed423095276301ada343ec02` |
+| `tree_acacia.immtree` | 4,020 bytes | `93a4620a2ae8ae77819e887417a4047f2a92ec4078529a20f7161125468a2dce` |
+| `tree_zones.imtz` | 156,808 bytes | `37fdd2863523d42dc3d2dc1f61a70adaaffb4100fad87fde29280bc8fe2cb3f8` |
+
+## Where each tree stands
+
+`tree_zones.imtz` gives every tile of zoom 11 a zone, from the biomes of the globe's overview (`overview/`, RESOLVE Ecoregions 2017, CC BY 4.0). `bake/bake_tree_zones.py` writes it. A deeper tile takes the zone of the zoom 11 tile over it.
+
+| Zone | Biomes | Trees |
+| --- | --- | --- |
+| 0 | The temperate forests and grasslands, and the sea | Broadleaf |
+| 1 | The deserts and the flooded grasslands nearer the equator than 37°, the mangroves. Past 37° they are zone 0 | Palm |
+| 2 | The tropical forests | Palm and broadleaf, half and half |
+| 3 | The boreal and the temperate conifer forests, the tundra, the mountain grasslands | Conifer |
+| 4 | The Mediterranean forests | Umbrella pine |
+| 5 | The tropical grasslands and savannas | Acacia |
+
+The file is little-endian: the magic `IMTZ`, the format version (1), the zoom (11) and the count of runs, four bytes each. Then one `u32` per row of tiles and one more: the first run of the row, the count last. Then the runs, 4 bytes each: the column the run ends before and its zone, two `u16`. Every row's runs cover it from column 0.
 
 ## The format
 

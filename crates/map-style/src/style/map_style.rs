@@ -7,7 +7,7 @@ use crate::schema::default::ProtomapsBasemapSchema;
 use crate::schema::{Feature, FeatureFacts, TileSchema};
 use crate::style::{
     BaseColors, ColorId, FeatureStyle, FeatureStyleContext, FillStyle, Hillshade, LabelOpacity, Palette,
-    TerrainOcclusion, TreePalette, VectorTileStyle, WaterNameKind,
+    TerrainOcclusion, TreeKind, TreePalette, VectorTileStyle, WaterNameKind,
 };
 use crate::support::Tile;
 
@@ -167,8 +167,9 @@ pub struct MapStyleRuntime {
     /// How the ground is darkened where the terrain hides the sky, as the
     /// style states it.
     pub terrain_occlusion: TerrainOcclusion,
-    /// The colours of the trees, as the style states them.
-    pub tree_palette: TreePalette,
+    /// The colours of the trees, as the style states them, by the number of
+    /// their kind (`TreeKind`).
+    pub tree_palettes: [TreePalette; TreeKind::ALL.len()],
     /// How opaque the names and the POIs are by the zoom, as the style
     /// states it.
     pub label_opacity: LabelOpacity,
@@ -200,7 +201,7 @@ impl MapStyleRuntime {
             base_colors: style.base_colors(),
             hillshade: style.hillshade(),
             terrain_occlusion: style.terrain_occlusion(),
-            tree_palette: style.tree_palette(),
+            tree_palettes: TreeKind::ALL.map(|kind| style.tree_palette_of(kind)),
             label_opacity: style.label_opacity(),
             palette: style.palette(),
             schema,

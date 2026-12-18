@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::style::{
-    BaseColors, Hillshade, LabelFontWeight, LabelOpacity, TerrainOcclusion, TreeFillStyle, TreePalette,
+    BaseColors, Hillshade, LabelFontWeight, LabelOpacity, TerrainOcclusion, TreeFillStyle, TreeKind, TreePalette,
     TreePointStyle,
 };
 use crate::style::default::RouteShields;
@@ -547,14 +547,25 @@ pub struct TreeStyles {
     /// `pois` of kind `tree`, OpenStreetMap's `natural=tree`): the street
     /// trees, the trees of a square. `None` plants none.
     pub mapped: Option<TreePointStyle>,
-    /// The colours of every tree (`TreePalette`), drawn at frame time: a
+    /// The colours of the broadleaf tree (`TreePalette`), the tree of the
+    /// temperate lands. Drawn at frame time, as the other trees' are: a
     /// change needs no re-parse.
     pub palette: TreePalette,
+    /// The colours of the palm, the tree of the deserts and, among broadleaf
+    /// trees, of the tropics.
+    pub palm_palette: TreePalette,
+    /// The colours of the conifer, the tree of the northern and the mountain
+    /// forests.
+    pub conifer_palette: TreePalette,
+    /// The colours of the umbrella pine, the tree of the Mediterranean lands.
+    pub umbrella_pine_palette: TreePalette,
+    /// The colours of the acacia, the tree of the savannas.
+    pub acacia_palette: TreePalette,
 }
 
 impl TreeStyles {
     /// Every baked value in a fixed order, for the fingerprint: a kind that
-    /// grows none contributes zeros. The palette is not among them.
+    /// grows none contributes zeros. The palettes are not among them.
     pub fn fingerprint_components(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(11);
         for style in [self.wood, self.park] {
@@ -633,9 +644,17 @@ pub struct FeatureStyles {
 }
 
 impl ProtomapsBasemapTheme {
-    /// The colours of the trees (`TreeStyles::palette`).
-    pub fn tree_palette(&self) -> TreePalette {
-        self.layers.trees.palette.clone()
+    /// The colours of a kind of tree (`TreeStyles`).
+    pub fn tree_palette(&self, kind: TreeKind) -> TreePalette {
+        let trees = &self.layers.trees;
+        match kind {
+            TreeKind::Broadleaf => &trees.palette,
+            TreeKind::Palm => &trees.palm_palette,
+            TreeKind::Conifer => &trees.conifer_palette,
+            TreeKind::UmbrellaPine => &trees.umbrella_pine_palette,
+            TreeKind::Acacia => &trees.acacia_palette,
+        }
+        .clone()
     }
 
     /// What no tile paints, from the same palette: the land where no tile

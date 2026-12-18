@@ -219,7 +219,7 @@ pub fn build_tile_parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>
     let coverage = text.map_or_else(|| GlyphCoverage::new([]), |text| text.source().glyph_coverage());
     let decisions = TileLabelDecisions::new(runtime.style.as_ref(), coverage, &settings.labels.language, settings.labels.fallback_policy);
     let options = TileParseOptions {
-        building_deepest_source_zoom: Some(deepest_zoom),
+        deepest_source_zoom: Some(deepest_zoom),
         ground_flattening_from_tile_zoom: settings.ground_relief_from_zoom,
         ground_flattening_grid: 16,
         ground_flattening_grid_by_tile_zoom: if settings.ground_relief_from_zoom.is_some() {
@@ -230,7 +230,7 @@ pub fn build_tile_parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>
         ground_relief_enabled: settings.ground_relief_from_zoom.is_some(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(super::buildings::MINIMUM_SOURCE_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
-        ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)
+        ..TileParseOptions::basic(labels)
     };
     TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::empty))
 }
@@ -253,7 +253,7 @@ pub fn label_opacity(style: &ProtomapsBasemapMapStyle) -> map_style::style::Labe
 
 /// The style's tree colours, which the trees' frame reads.
 pub fn tree_palette(style: &ProtomapsBasemapMapStyle) -> map_style::style::TreePalette {
-    style.theme.tree_palette()
+    style.theme.tree_palette(map_style::style::TreeKind::Broadleaf)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

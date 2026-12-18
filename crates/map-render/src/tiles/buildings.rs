@@ -308,8 +308,8 @@ pub struct BuildingPipelines {
 }
 
 pub const BUILDING_LIFT_UNIFORM_BYTES: u64 = 16;
-/// The trees' frame uniform (`TreeFrame`): five `vec4f`.
-pub const TREE_FRAME_BYTES: u64 = 80;
+/// The trees' frame uniform (`TreeFrame`): one `vec4f` (`lightDirection`).
+pub const TREE_FRAME_BYTES: u64 = 16;
 
 /// The extruded vertex: the position fetched as four sint16 (the fourth
 /// unused), the normal as snorm8, the style index and the building's
@@ -336,8 +336,7 @@ impl BuildingPipelines {
                 uniform(2, S::FRAGMENT, SHADOW_BYTES),
                 texture(3, S::FRAGMENT, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2Array),
                 sampler(4, S::FRAGMENT, wgpu::SamplerBindingType::Comparison),
-                uniform(5, S::FRAGMENT, GROUND_FOG_BYTES),
-                uniform(6, both, TREE_FRAME_BYTES),
+                uniform(5, both, TREE_FRAME_BYTES),
                 // The frame's palette, the buildings' colours among it.
                 if is_webgl2 {
                     DataTextureBuffer::layout_entry(7, S::VERTEX)

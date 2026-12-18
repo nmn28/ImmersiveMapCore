@@ -24,8 +24,8 @@ use map_style::support::RgbCurve;
 pub const TREE_INSTANCE_STRIDE: u64 = 16;
 /// One tree tile's uniform slot: the dynamic offsets' alignment.
 pub const TREE_TILE_SLOT_BYTES: u64 = 256;
-/// The tree tile's uniform (trees.wgsl `TreeTile`): a matrix and the height scale.
-pub const TREE_TILE_BYTES: u64 = 80;
+/// The tree tile's uniform (trees.wgsl `TreeTile`): matrix, height scale, share, and tree palette (128 bytes).
+pub const TREE_TILE_BYTES: u64 = 128;
 
 /// The share of the model's height its crown's centre stands at, and of
 /// its radius the crown spans: what a tree's shadow disc is sized by. The
@@ -246,36 +246,50 @@ pub fn filter_tree_instances_against_footprints(
     Some((out_bytes, kept_count, out_quarters))
 }
 
-/// The trees' frame uniform (standing-frame.wgsl `TreeFrame`, five `vec4f`):
-/// the light normalized, the crown's colour and shade, the trunk's colour,
-/// and the crown's radius and centre height in the model's metres.
-pub fn tree_frame_bytes(light: [f32; 3], palette: &TreePalette, zoom: f64, contents: &TreeModelContents) -> [u8; super::buildings::TREE_FRAME_BYTES as usize] {
+/// The trees' frame uniform (standing-frame.wgsl `TreeFrame`, one `vec4f`):
+/// the normalized unit direction towards the light.
+pub fn tree_frame_bytes(light: [f32; 3]) -> [u8; super::buildings::TREE_FRAME_BYTES as usize] {
     let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
     let length = if length > 0.0 { length } else { 1.0 };
-    let rgb = |color: &RgbCurve| {
-        let [r, g, b] = color.value(zoom);
-        [r, g, b, 1.0]
-    };
-    let values: [[f32; 4]; 5] = [
-        [light[0] / length, light[1] / length, light[2] / length, 0.0],
-        rgb(&palette.crown_color),
-        rgb(&palette.crown_shade_color),
-        rgb(&palette.trunk_color),
-        [contents.radius_metres * CROWN_RADIUS_SHARE, contents.height_metres * CROWN_CENTRE_HEIGHT_SHARE, 0.0, 0.0],
-    ];
+    let values: [f32; 4] = [light[0] / length, light[1] / length, light[2] / length, 0.0];
     let mut bytes = [0u8; super::buildings::TREE_FRAME_BYTES as usize];
-    for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values.as_flattened()) {
+    for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         *out = value.to_le_bytes();
     }
     bytes
 }
 
-/// The tree tile's uniform (`TreeTile`): the tile's matrix, scaled to its
-/// size and moved to its origin, and the height scale, the rise over the
-/// model's height (a tree's height is in tile units, the model's in metres).
-pub fn tree_tile_bytes(origin: [f64; 2], size: f64, rise: f64, model_height_metres: f32) -> [u8; TREE_TILE_BYTES as usize] {
+/// The tree tile's uniform (`TreeTile`, 128 bytes): the tile's matrix, scaled to
+/// its size and moved to its origin, the height scale (the rise over the model's
+/// height), `share` (`0` draws all trees; `1 + side` draws one half of a two-kind
+/// tile), and the palette colours (`crownColor`, `crownShadeColor`, `trunkColor`).
+pub fn tree_tile_bytes(
+    origin: [f64; 2],
+    size: f64,
+    rise: f64,
+    model_height_metres: f32,
+    share: u32,
+    palette: &TreePalette,
+    zoom: f64,
+) -> [u8; TREE_TILE_BYTES as usize] {
     let scale = (size / 4096.0) as f32;
-    let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, origin[0] as f32, origin[1] as f32, 0.0, 1.0, rise as f32 / model_height_metres, 0.0, 0.0, 0.0];
+    let rgb = |color: &RgbCurve| {
+        let [r, g, b] = color.value(zoom);
+        [r, g, b, 1.0]
+    };
+    let crown = rgb(&palette.crown_color);
+    let shade = rgb(&palette.crown_shade_color);
+    let trunk = rgb(&palette.trunk_color);
+    let values: [u32; 32] = [
+        scale.to_bits(), 0, 0, 0,
+        0, scale.to_bits(), 0, 0,
+        0, 0, scale.to_bits(), 0,
+        (origin[0] as f32).to_bits(), (origin[1] as f32).to_bits(), 0, 1.0f32.to_bits(),
+        (rise as f32 / model_height_metres).to_bits(), share, 0, 0,
+        crown[0].to_bits(), crown[1].to_bits(), crown[2].to_bits(), crown[3].to_bits(),
+        shade[0].to_bits(), shade[1].to_bits(), shade[2].to_bits(), shade[3].to_bits(),
+        trunk[0].to_bits(), trunk[1].to_bits(), trunk[2].to_bits(), trunk[3].to_bits(),
+    ];
     let mut bytes = [0u8; TREE_TILE_BYTES as usize];
     for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         *out = value.to_le_bytes();
@@ -468,13 +482,15 @@ mod tests {
 
     #[test]
     fn the_frame_uniform_normalizes_the_light_and_sizes_the_crown() {
-        let contents = TreeModelContents { levels: vec![], height_metres: 10.0, radius_metres: 2.0 };
-        let palette = crate::settings::day().style.theme.tree_palette();
-        let bytes = tree_frame_bytes([0.0, 0.0, 2.0], &palette, 15.0, &contents);
-        let float = |index: usize| f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
-        assert_eq!([float(0), float(1), float(2)], [0.0, 0.0, 1.0]);
-        assert_eq!(float(4), palette.crown_color.value(15.0)[0]);
-        assert!((float(16) - 1.8).abs() < 1e-6 && (float(17) - 6.2).abs() < 1e-6);
+        let palette = crate::settings::day().style.theme.tree_palette(map_style::style::TreeKind::Broadleaf);
+        let frame = tree_frame_bytes([0.0, 0.0, 2.0]);
+        let frame_float = |index: usize| f32::from_le_bytes(frame[index * 4..index * 4 + 4].try_into().unwrap());
+        assert_eq!([frame_float(0), frame_float(1), frame_float(2)], [0.0, 0.0, 1.0]);
+        let tile = tree_tile_bytes([0.0, 0.0], 1.0, 1.0, 10.0, 0, &palette, 15.0);
+        let tile_float = |index: usize| f32::from_le_bytes(tile[index * 4..index * 4 + 4].try_into().unwrap());
+        assert_eq!(tile_float(20), palette.crown_color.value(15.0)[0]);
+        assert_eq!(tile_float(24), palette.crown_shade_color.value(15.0)[0]);
+        assert_eq!(tile_float(28), palette.trunk_color.value(15.0)[0]);
     }
 
     #[test]

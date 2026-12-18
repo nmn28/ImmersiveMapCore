@@ -1070,16 +1070,6 @@ mod tests {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(GROUND_FOG_BYTES),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
                     visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -1182,8 +1172,7 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 2, resource: shadow_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
-                wgpu::BindGroupEntry { binding: 5, resource: fog_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: tree_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: tree_buf.as_entire_binding() },
             ],
         });
 

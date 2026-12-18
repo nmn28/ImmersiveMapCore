@@ -1185,8 +1185,7 @@ impl FlatTilesSubsystem {
                 buffer(2, &shadows.shadow_buffer),
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler) },
-                buffer(5, &fog_buffer),
-                buffer(6, &tree_frame_buffer),
+                buffer(5, &tree_frame_buffer),
                 standing_palette_entry,
             ],
         });
@@ -2054,7 +2053,7 @@ impl FlatTilesSubsystem {
             }
             drawn += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
             let slot = self.tree_draws.len() as u32;
-            self.tree_slots.extend_from_slice(&trees::tree_tile_bytes([ox, oy], size, rise, model.contents.height_metres));
+            self.tree_slots.extend_from_slice(&trees::tree_tile_bytes([ox, oy], size, rise, model.contents.height_metres, 0, &self.tree_palette, zoom));
             self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
             self.tree_draws.push(TreeDraw {
                 tile: tile_key,
@@ -2068,9 +2067,8 @@ impl FlatTilesSubsystem {
     }
 
     /// The trees' tile uniforms and their frame, once a frame.
-    fn write_trees(&mut self, queue: &wgpu::Queue, zoom: f64) {
-        let Some(model) = &self.tree_model else { return };
-        if self.tree_draws.is_empty() {
+    fn write_trees(&mut self, queue: &wgpu::Queue, _zoom: f64) {
+        if self.tree_model.is_none() || self.tree_draws.is_empty() {
             return;
         }
         let slots = self.tree_draws.len() as u64;
@@ -2078,7 +2076,7 @@ impl FlatTilesSubsystem {
             (self.tree_tiles, self.tree_tiles_group) = tree_tiles(&self.device, &self.tree_pipelines.tile_layout, slots.next_power_of_two());
         }
         queue.write_buffer(&self.tree_tiles, 0, &self.tree_slots);
-        queue.write_buffer(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction, &self.tree_palette, zoom, &model.contents));
+        queue.write_buffer(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction));
     }
 
     /// The trees into the world pass after the buildings: the model's level,

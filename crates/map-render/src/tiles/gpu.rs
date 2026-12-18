@@ -261,15 +261,16 @@ pub struct ArenaMismatch(pub String);
 
 /// Where a prepared tile's label vertices lie in its arena.
 pub fn label_runs(meta: &TileArenaMeta) -> Result<LabelRuns, String> {
-    // The label slots follow the geometry layers, the buildings' three spans and the trees'.
-    LabelRuns::read(&meta.spans, GEOMETRY_LAYERS * SPANS_PER_LAYER + 4, &meta.text_run_counts, &meta.labels.text)
+    // The label slots follow the geometry layers and the trees' span (format v7:
+    // extruded buildings live in dedicated building tiles).
+    LabelRuns::read(&meta.spans, GEOMETRY_LAYERS * SPANS_PER_LAYER + 1, &meta.text_run_counts, &meta.labels.text)
 }
 
 /// Uploads a prepared tile and makes its layers' views. Fails when the
 /// spans do not fit the arena: the tile is then taken as unreadable.
-pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout: &wgpu::BindGroupLayout, extruded_styles_layout: &wgpu::BindGroupLayout, arena: &[u8], meta: TileArenaMeta, is_webgl2: bool) -> Result<GpuTile, ArenaMismatch> {
-    if meta.spans.len() < GEOMETRY_LAYERS * SPANS_PER_LAYER {
-        return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' {}", meta.spans.len(), GEOMETRY_LAYERS * SPANS_PER_LAYER)));
+pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout: &wgpu::BindGroupLayout, _extruded_styles_layout: &wgpu::BindGroupLayout, arena: &[u8], meta: TileArenaMeta, is_webgl2: bool) -> Result<GpuTile, ArenaMismatch> {
+    if meta.spans.len() < GEOMETRY_LAYERS * SPANS_PER_LAYER + 1 {
+        return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' + trees' {}", meta.spans.len(), GEOMETRY_LAYERS * SPANS_PER_LAYER + 1)));
     }
     for span in &meta.spans {
         if span.byte_offset % ARENA_SPAN_ALIGNMENT != 0 || span.byte_offset + span.byte_count > arena.len() {
@@ -362,61 +363,10 @@ pub fn create_gpu_tile(device: &wgpu::Device, queue: &wgpu::Queue, styles_layout
     let bridge_overlay = layers.pop().expect("the bridge overlay");
     let roads = layers.split_off(1);
     let ground = layers.pop().expect("the ground");
-    // The buildings' three spans follow the geometry layers.
-    let [vertices, indices, styles] = std::array::from_fn(|i| meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + i]);
-    let width = if indices.index_width == Some(2) { 2 } else { 4 };
-    let extruded = (indices.element_count > 0 && styles.byte_count >= POLYGON_STYLE_BYTES && vertices.byte_count as u64 == vertices.element_count as u64 * crate::tiles::buildings::EXTRUDED_VERTEX_STRIDE && indices.byte_offset % width == 0).then(|| {
-        let building_ranges: Vec<TileBuildingRange> = meta
-            .building_ranges
-            .iter()
-            .filter_map(|(id_str, start, count)| {
-                let feature_id = id_str.parse::<u64>().ok()?;
-                (*count > 0).then_some(TileBuildingRange { feature_id, index_start: *start, index_count: *count })
-            })
-            .collect();
-        let index_bytes = if building_ranges.is_empty() {
-            Vec::new()
-        } else {
-            arena[indices.byte_offset..indices.byte_offset + indices.byte_count].to_vec()
-        };
-        let (extruded_styles_group, styles_texture) = if is_webgl2 {
-            let s_bytes = &arena[styles.byte_offset..styles.byte_offset + styles.byte_count];
-            let tex = DataTextureBuffer::from_styles_u32(device, queue, "extruded styles tex", s_bytes);
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("extruded styles webgl2"),
-                layout: extruded_styles_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
-            });
-            (bg, Some(tex))
-        } else {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("extruded styles"),
-                layout: extruded_styles_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: styles.byte_offset as u64, size: wgpu::BufferSize::new(styles.byte_count as u64) }),
-                }],
-            });
-            (bg, None)
-        };
-        ExtrudedGeometry {
-            vertex_offset: vertices.byte_offset as u64,
-            vertex_byte_count: vertices.byte_count as u64,
-            index_offset: indices.byte_offset as u64,
-            index_byte_count: indices.byte_count as u64,
-            first_index: (indices.byte_offset / width) as u32,
-            index_count: indices.element_count as u32,
-            index_format: if width == 2 { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
-            styles: extruded_styles_group,
-            _styles_texture: styles_texture,
-            quarter_index_starts: meta.building_quarter_index_starts.clone(),
-            building_ranges,
-            building_anchors: meta.building_anchors.clone(),
-            index_bytes,
-        }
-    });
-    // The trees' span follows the buildings'.
-    let trees = meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER + 3];
+    // Format v7 map tiles no longer carry extruded building spans (buildings live in dedicated building tiles).
+    let extruded = None;
+    // The trees' span immediately follows the geometry layers.
+    let trees = meta.spans[GEOMETRY_LAYERS * SPANS_PER_LAYER];
     let trees = (trees.element_count > 0 && trees.byte_count as u64 == trees.element_count as u64 * crate::tiles::trees::TREE_INSTANCE_STRIDE).then(|| TreeGeometry {
         byte_offset: trees.byte_offset as u64,
         count: trees.element_count as u32,

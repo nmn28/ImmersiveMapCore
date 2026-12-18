@@ -55,8 +55,8 @@ impl TileTextLabels {
         TileTextLabels {
             count: inputs.len(),
             uv: inputs.iter().map(|input| input.uv).collect(),
-            roof_height: inputs.iter().map(|input| input.roof_height).collect(),
-            lifts_to_roof: inputs.iter().map(|input| input.lifts_to_roof).collect(),
+            roof_height: vec![0.0; inputs.len()],
+            lifts_to_roof: vec![false; inputs.len()],
             size_points: inputs.iter().map(|input| input.label_size_points).collect(),
             keys: inputs.iter().map(|input| input.key).collect(),
             min_camera_zoom: inputs.iter().map(|input| input.min_camera_zoom).collect(),

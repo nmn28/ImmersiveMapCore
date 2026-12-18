@@ -17,7 +17,7 @@ use tile_parse::prepared_labels::{
 use tile_parse::unification::{ArenaSpan, GroundStyleRun, PREPARED_FORMAT_VERSION, TextRunCounts, TileArenaMeta};
 
 const PREPARED_MAGIC: &[u8; 4] = b"IMPT";
-const PREPARED_CODEC_VERSION: u32 = 1;
+const PREPARED_CODEC_VERSION: u32 = 2;
 
 const TERRAIN_MAGIC: &[u8; 4] = b"IMTR";
 const TERRAIN_CODEC_VERSION: u32 = 1;
@@ -271,27 +271,6 @@ pub fn encode_prepared_tile(arena: &[u8], meta: &TileArenaMeta) -> Vec<u8> {
         w.u32(start as u32);
     }
 
-    // building_ranges
-    w.u32(meta.building_ranges.len() as u32);
-    for (id, start, count) in &meta.building_ranges {
-        w.str(id);
-        w.u32(*start);
-        w.u32(*count);
-    }
-
-    // building_anchors
-    w.u32(meta.building_anchors.len() as u32);
-    for a in &meta.building_anchors {
-        w.f32(a[0]);
-        w.f32(a[1]);
-    }
-
-    // building_quarter_index_starts
-    w.u32(meta.building_quarter_index_starts.len() as u32);
-    for &s in &meta.building_quarter_index_starts {
-        w.u32(s);
-    }
-
     // tree_quarter_starts
     w.u32(meta.tree_quarter_starts.len() as u32);
     for &s in &meta.tree_quarter_starts {
@@ -304,8 +283,7 @@ pub fn encode_prepared_tile(arena: &[u8], meta: &TileArenaMeta) -> Vec<u8> {
     for p in &text.placement_inputs {
         w.f32(p.uv[0]);
         w.f32(p.uv[1]);
-        w.f32(p.roof_height);
-        w.bool(p.lifts_to_roof);
+        w.u64(p.building_feature_id);
         w.u64(p.key);
         w.i32(p.sort_key);
         w.i32(p.collision_priority);
@@ -476,27 +454,6 @@ pub fn decode_prepared_tile(bytes: &[u8]) -> Result<(Vec<u8>, TileArenaMeta), St
         road_edge_line_index_starts.push(r.u32()? as usize);
     }
 
-    // building_ranges
-    let br_count = r.u32()? as usize;
-    let mut building_ranges = Vec::with_capacity(br_count);
-    for _ in 0..br_count {
-        building_ranges.push((r.string()?, r.u32()?, r.u32()?));
-    }
-
-    // building_anchors
-    let ba_count = r.u32()? as usize;
-    let mut building_anchors = Vec::with_capacity(ba_count);
-    for _ in 0..ba_count {
-        building_anchors.push([r.f32()?, r.f32()?]);
-    }
-
-    // building_quarter_index_starts
-    let bq_count = r.u32()? as usize;
-    let mut building_quarter_index_starts = Vec::with_capacity(bq_count);
-    for _ in 0..bq_count {
-        building_quarter_index_starts.push(r.u32()?);
-    }
-
     // tree_quarter_starts
     let tq_count = r.u32()? as usize;
     let mut tree_quarter_starts = Vec::with_capacity(tq_count);
@@ -510,8 +467,7 @@ pub fn decode_prepared_tile(bytes: &[u8]) -> Result<(Vec<u8>, TileArenaMeta), St
     for _ in 0..pi_count {
         placement_inputs.push(TextLabelPlacementInput {
             uv: [r.f32()?, r.f32()?],
-            roof_height: r.f32()?,
-            lifts_to_roof: r.bool()?,
+            building_feature_id: r.u64()?,
             key: r.u64()?,
             sort_key: r.i32()?,
             collision_priority: r.i32()?,
@@ -641,9 +597,6 @@ pub fn decode_prepared_tile(bytes: &[u8]) -> Result<(Vec<u8>, TileArenaMeta), St
         text_run_counts,
         ground_style_runs,
         road_edge_line_index_starts,
-        building_ranges,
-        building_anchors,
-        building_quarter_index_starts,
         tree_quarter_starts,
         labels: TileLabelsMeta {
             text: TextLabelSetMeta {
@@ -759,16 +712,12 @@ mod tests {
                 flags: 5,
             }],
             road_edge_line_index_starts: vec![0, 12, 24],
-            building_ranges: vec![("18446744073709551615".to_owned(), 0, 36)],
-            building_anchors: vec![[123.5, 456.25]],
-            building_quarter_index_starts: vec![0, 12, 24, 30, 36],
             tree_quarter_starts: vec![0, 2, 4, 6, 8],
             labels: TileLabelsMeta {
                 text: TextLabelSetMeta {
                     placement_inputs: vec![TextLabelPlacementInput {
                         uv: [0.25, 0.75],
-                        roof_height: 18.5,
-                        lifts_to_roof: true,
+                        building_feature_id: 123_456_789,
                         key: u64::MAX,
                         sort_key: -5,
                         collision_priority: 10,
@@ -822,9 +771,6 @@ mod tests {
         assert_eq!(decoded_meta.kind, meta.kind);
         assert_eq!(decoded_meta.format_version, meta.format_version);
         assert_eq!(decoded_meta.spans.len(), meta.spans.len());
-        assert_eq!(decoded_meta.building_ranges, meta.building_ranges);
-        assert_eq!(decoded_meta.building_anchors, meta.building_anchors);
-        assert_eq!(decoded_meta.building_quarter_index_starts, meta.building_quarter_index_starts);
         assert_eq!(decoded_meta.tree_quarter_starts, meta.tree_quarter_starts);
         assert_eq!(decoded_meta.labels, meta.labels);
         assert!(decoded_meta.labels.text.placement_inputs[0].max_camera_zoom.is_infinite());

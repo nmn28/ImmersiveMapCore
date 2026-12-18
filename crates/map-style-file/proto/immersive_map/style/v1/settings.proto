@@ -63,7 +63,7 @@ message Settings {
   // `ImmersiveMapTileGridController` is attached (`ImmersiveMap.tileGrid`).
   // See `TileGridSettings`.
   optional TileGridSettings tile_grid = 15;
-  // The tiles the map's buildings come from at zoom 14 and deeper, apart
+  // The tiles the map's buildings come from at zoom 13 and deeper, apart
   // from the map's own tiles, and how they load. With no source named the
   // map draws no building there. See `BuildingTilesSettings`.
   optional BuildingTilesSettings building_tiles = 16;
@@ -2013,7 +2013,9 @@ message GroundFogSettings {
 // When the extruded buildings and the models of a model archive stand up out of the flat map.
 message ExtrusionSettings {
   // The camera zoom the extruded buildings draw from. Below it the map is
-  // flat, and reaching it they rise out of the ground.
+  // flat, and reaching it they rise out of the ground. The buildings' tiles
+  // begin at zoom 13, so a zoom below that raises none sooner. 13 in the
+  // day's file.
   optional double buildings_minimum_zoom = 1 [(apply) = APPLY_TILES, (range) = { min: 0, max: 24 }];
   // How long a layer takes to rise out of the ground when the camera reaches
   // its zoom, in seconds, 0.6 in the day's file. Zero stands it up at once. Leaving
@@ -2034,9 +2036,9 @@ message ExtrusionSettings {
 message TreeSettings {
   optional bool is_enabled = 1 [(apply) = APPLY_TILES];
   // The camera zoom the trees draw from. Below it there are none. Read per
-  // frame: the tiles carry their trees from the buildings' zoom whatever this
-  // says. 14 in the day's file, the buildings' zoom, so the trees stand up with
-  // them.
+  // frame: the tiles carry their trees from the buildings' zoom on
+  // (`ExtrusionSettings.buildingsMinimumZoom`), never under zoom 14, whatever
+  // this says. 14 in the day's file.
   optional double minimum_zoom = 2 [(apply) = APPLY_TILES, (range) = { min: 0, max: 24 }];
   // The camera zoom from which every tree of a tile draws. Below it the
   // trees thin out, halving with every zoom away from it, so a wood at the
@@ -2415,10 +2417,11 @@ message ModelArchiveSettings {
   optional ZoomCurve depth_bias = 6;
   // The camera zoom the models draw from, at the lightest level of detail.
   // Below it they are not drawn and stand in for no building, and reaching
-  // it they rise out of the ground (`ExtrusionSettings.riseSeconds`). A
-  // level shows where the map draws tiles of the level's zoom or deeper,
-  // and the lightest is in the zoom 14 tiles, so a zoom below that draws
-  // none whatever this says. Applies live.
+  // it they rise out of the ground (`ExtrusionSettings.riseSeconds`). There
+  // are no model tiles under zoom 14: at a lower zoom the lightest level
+  // shows, out of the zoom 14 tiles under the map's, four for a map tile of
+  // zoom 13 and four times as many with each zoom under it. 13 in the day's
+  // file, the buildings' zoom. Applies live.
   optional double minimum_zoom = 7 [(range) = { min: 0, max: 24 }];
   // The camera zoom the middle level of detail shows from. Raise it to keep
   // the lightest models longer on a device short of memory, lower it to
@@ -2436,10 +2439,10 @@ message ModelArchiveSettings {
   optional double detail_switch_margin = 10;
 }
 
-// Where the map's buildings come from: tiles of their own, zooms 14 and 15,
+// Where the map's buildings come from: tiles of their own, zooms 13 to 15,
 // asked for apart from the map's tiles and from the models'. At those zooms
 // and deeper the buildings of the map's own tiles are never drawn, so with
-// neither address named the map stands no building there. Under zoom 14 the
+// neither address named the map stands no building there. Under zoom 13 the
 // map's tiles still paint theirs flat.
 //
 // A tile is MVT with one layer, `buildings`, of polygons: `kind`

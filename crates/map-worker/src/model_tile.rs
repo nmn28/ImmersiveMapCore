@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 //! The decode of a model tile for the worker: the checks, the texture as
-//! the GPU takes it, and the meta JSON.
+//! the GPU takes it, and the meta JSON. The map buildings a tile lists as
+//! replaced are read over: a building tile names the model that stands in
+//! for a building itself (`tile_parse::buildings`).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 use std::ops::Range;
 
-use map_style::schema::default::ProtomapsBasemapSchema;
-use map_style::schema::{OsmElement, TileSchema};
 use model_tile::astc::{decode_rgba8, rgba8_layer_byte_count};
-use model_tile::{ModelTileContents, ModelTileElement, ModelTileFormatError};
+use model_tile::{ModelTileContents, ModelTileFormatError};
 
 /// What the worker asks of the texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,17 +61,6 @@ pub fn prepare(bytes: &[u8], z: u32, x: u32, y: u32, mode: TextureMode) -> Resul
         indices: contents.index_range.clone(),
         texture,
     })
-}
-
-/// The map tile feature id of a replaced building under the default
-/// Protomaps schema, `None` for an element the map's tiles cannot name.
-fn tile_feature_id(element: ModelTileElement) -> Option<u64> {
-    let element = match element {
-        ModelTileElement::Node(id) => OsmElement::Node(id),
-        ModelTileElement::Way(id) => OsmElement::Way(id),
-        ModelTileElement::Relation(id) => OsmElement::Relation(id),
-    };
-    ProtomapsBasemapSchema.tile_feature_id(element)
 }
 
 /// A float as JSON: its shortest exact decimal, `null` for what JSON has
@@ -157,24 +145,8 @@ fn meta(contents: &ModelTileContents, mode: TextureMode) -> String {
         })
         .collect();
 
-    // The replaced buildings of every model by the zoom of the map tiles
-    // they are for, each id once.
-    let mut replaced: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
-    for building in contents.models.iter().flat_map(|m| &m.replaced_buildings) {
-        if let Some(id) = tile_feature_id(building.element) {
-            replaced.entry(building.map_tile_zoom).or_default().insert(id);
-        }
-    }
-    let replaced: Vec<String> = replaced
-        .iter()
-        .map(|(zoom, ids)| {
-            let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
-            format!(r#""{zoom}":[{}]"#, ids.join(","))
-        })
-        .collect();
-
     format!(
-        r#"{{"zoom":{},"x":{},"y":{},"vertexCount":{},"indexCount":{},"boundsMinimum":{},"boundsMaximum":{},"positionMatrix":{},"texture":{{"format":"{format}","width":{},"height":{},"mipLevelCount":{},"layerCount":{},"blockEdge":{},"levels":[{}]}},"models":[{}],"replacedBuildingIds":{{{}}}}}"#,
+        r#"{{"zoom":{},"x":{},"y":{},"vertexCount":{},"indexCount":{},"boundsMinimum":{},"boundsMaximum":{},"positionMatrix":{},"texture":{{"format":"{format}","width":{},"height":{},"mipLevelCount":{},"layerCount":{},"blockEdge":{},"levels":[{}]}},"models":[{}]}}"#,
         contents.zoom,
         contents.x,
         contents.y,
@@ -190,22 +162,20 @@ fn meta(contents: &ModelTileContents, mode: TextureMode) -> String {
         texture.block_edge,
         levels.join(","),
         models.join(","),
-        replaced.join(","),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use model_tile::writer::{Model, Texture};
-    use model_tile::{ModelTile, ModelTileVertex, ReplacedBuilding};
+    use model_tile::{ModelTile, ModelTileElement, ModelTileVertex, ReplacedBuilding};
 
     use super::*;
 
     const SOLID_BLOCK: [u8; 16] = [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x80, 0x00, 0x60, 0x00, 0x40, 0xFF, 0xFF];
 
     /// A tile of one triangle with a 16 pixel texture of two layers, its
-    /// model replacing a building at two zooms (one of them twice, and one
-    /// id too large for the map's tiles).
+    /// model listing buildings it replaces, as the baked tiles do.
     fn tile_bytes() -> Vec<u8> {
         let minimum = [10.0, 20.0, 0.0];
         let maximum = [110.0, 220.0, 50.0];
@@ -225,8 +195,6 @@ mod tests {
             replaced_buildings: vec![
                 building(ModelTileElement::Relation(3_334_755), 15),
                 building(ModelTileElement::Way(84_653_688), 14),
-                building(ModelTileElement::Relation(3_334_755), 15),
-                building(ModelTileElement::Way(1 << 50), 15),
             ],
             first_index: 0,
             index_count: 3,
@@ -278,11 +246,7 @@ mod tests {
         let meta = &prepared.meta;
         assert!(meta.starts_with(r#"{"zoom":14,"x":9904,"y":5121,"vertexCount":3,"indexCount":3,"boundsMinimum":[10,20,0],"boundsMaximum":[110,220,50],"positionMatrix":[100,0,0,0,0,200,0,0,0,0,50,0,10,20,0,1],"#), "{meta}");
         assert!(meta.contains(r#""models":[{"id":"bolshoi \"theatre\"","firstIndex":0,"indexCount":3,"boundsMinimum":[10,20,0],"boundsMaximum":[110,220,50],"latitude":55.7602,"longitude":37.6186,"altitudeMeters":1.5,"primaryOsmId":3334755}]"#), "{meta}");
-        // Way 84653688 at zoom 14, relation 3334755 once at zoom 15, and
-        // the way past the map's ids left out.
-        let way = (2u64 << 44) | 84_653_688;
-        let relation = (3u64 << 44) | 3_334_755;
-        assert!(meta.ends_with(&format!(r#""replacedBuildingIds":{{"14":[{way}],"15":[{relation}]}}}}"#)), "{meta}");
+        assert!(meta.ends_with(r#""primaryOsmId":3334755}]}"#), "the replaced buildings are read over: {meta}");
     }
 
     #[test]

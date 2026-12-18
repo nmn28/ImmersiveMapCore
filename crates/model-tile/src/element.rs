@@ -3,7 +3,7 @@
 
 use crate::ModelTileContents;
 
-/// The OSM element of a building the map draws on its own, as a model tile
+/// The OSM element of a building a model stands in for, as a model tile
 /// names it: its kind and its id. In a tile it is one `u64`, the kind in
 /// the top four bits (1 node, 2 way, 3 relation) and the id in the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

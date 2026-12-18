@@ -142,7 +142,8 @@ pub struct Model {
     /// The features of the map's own tiles the model stands in for, each
     /// in the map tiles of one zoom: the building's outline and its parts
     /// in the deepest tiles, the groups they are merged into above. The map
-    /// leaves out exactly these. Empty for a model that stands where the
+    /// no longer reads them: its building tiles name the model that stands
+    /// in for a building. Empty for a model that stands where the
     /// map has no building.
     pub replaced_buildings: Vec<ReplacedBuilding>,
     pub first_index: usize,

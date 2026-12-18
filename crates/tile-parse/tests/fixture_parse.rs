@@ -18,7 +18,7 @@ use tile_parse::parser::TileMvtParser;
 use tile_parse::tile::Tile;
 
 /// The spans of every arena besides the text runs, whatever the tile holds.
-const ARENA_FIXED_SPAN_COUNT: usize = 116;
+const ARENA_FIXED_SPAN_COUNT: usize = 113;
 const LABEL_VERTEX_STRIDE: usize = 32;
 
 /// A tile of the fixtures `FIXTURES` names, as on a device the tests are
@@ -41,13 +41,12 @@ fn central_moscow_parses_into_every_kind_of_geometry() {
     };
     let style = MapStyleRuntime::new(&AnyMapStyle::new(&ProtomapsBasemapMapStyle::new(day_theme())));
     let decisions = TileLabelDecisions::new(style.style.as_ref(), GlyphCoverage::legacy_atlas_for_tests(), &LabelLanguage::english(), LabelFallbackPolicy::International);
-    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true, 13));
+    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true));
     let prepared = parser.parse(tile, &bytes).expect("the fixture decodes");
     let result = &prepared.result;
 
     assert!(result.polygon_by_style.values().any(|p| !p.is_empty()), "ground");
     assert!(!result.ordered_road_polygons.is_empty(), "roads");
-    assert!(result.extruded_by_style.values().any(|m| !m.is_empty()), "buildings");
     assert!(!result.text_labels.is_empty(), "point labels");
     assert!(!result.road_text_labels.is_empty(), "road names");
     assert!(result.route_shield_candidates.is_empty(), "the sign candidates are spent");

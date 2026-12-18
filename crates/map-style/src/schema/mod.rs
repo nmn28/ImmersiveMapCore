@@ -101,10 +101,9 @@ pub trait TileSchema: Send + Sync {
 
     /// The id the tiles give the features made from an OSM element, `None`
     /// when the tiles carry no OSM identity. Every tile and every zoom the
-    /// element appears in carries the same id, which is how the engine
-    /// finds the building a model of a model archive replaces. The default
-    /// is a schema whose tiles carry no OSM identity: no building can be
-    /// replaced by a model.
+    /// element appears in carries the same id. For an app that looks for an
+    /// element among the tiles' features: the engine itself asks for none.
+    /// The default is a schema whose tiles carry no OSM identity.
     fn tile_feature_id(&self, element: OsmElement) -> Option<u64> {
         let _ = element;
         None

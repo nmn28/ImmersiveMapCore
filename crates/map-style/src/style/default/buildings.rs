@@ -17,9 +17,9 @@ impl ProtomapsBasemapDefaultMapStyle {
     /// (three metres a storey plus two).
     pub const BUILDING_FALLBACK_HEIGHT_METRES: f32 = 8.0;
 
-    /// A footprint on every tile that ships one: the basemap's merged blocks
-    /// of z12 and z13 draw too, flat or raised as the engine's building
-    /// coverage decides.
+    /// A footprint on every tile that ships one: flat on the basemap's
+    /// coarse tiles, and from zoom 13 on in the building tiles, flat or
+    /// raised as the engine's building coverage decides.
     pub fn building_style(&self, facts: &FeatureFacts<'_>) -> FeatureStyle {
         if facts.building().is_none() {
             return FeatureStyle::Hidden;

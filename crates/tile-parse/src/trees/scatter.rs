@@ -18,9 +18,9 @@ use crate::tile::Tile;
 
 /// The tile zoom whose tile units the lattice is laid in.
 pub const LATTICE_ZOOM: i32 = 16;
-/// The tile zoom whose latitude sizes the cell and the trees: the building
-/// coverage's grid, so a tile and its relatives read one latitude.
-pub const LATITUDE_ZOOM: i32 = 14;
+/// The tile zoom whose latitude sizes the cell and the trees: the coarsest
+/// zoom that carries trees, so a tile and its relatives read one latitude.
+pub const LATITUDE_ZOOM: i32 = super::COARSEST_ZOOM;
 const JITTER_SPAN: f32 = 0.8;
 const MAPPED_SALT: u32 = 0x7EE5_0001;
 const EARTH_CIRCUMFERENCE_METERS: f64 = 40_075_016.686;

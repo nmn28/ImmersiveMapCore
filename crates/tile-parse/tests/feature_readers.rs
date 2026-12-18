@@ -265,7 +265,7 @@ impl VectorTileStyle for FallbackWaterLabelStyle {
 // MARK: Driving the readers
 
 fn options(labels_enabled: bool) -> TileParseOptions {
-    TileParseOptions::basic(labels_enabled, 13)
+    TileParseOptions::basic(labels_enabled)
 }
 
 fn read_lines(layers: &[PreparedLayer<'_>], reader: &LineFeatureReader<'_>, tile: Tile, result: &mut ReadingStageResult) {
@@ -451,7 +451,6 @@ fn a_label_serializes_camel_case_with_its_ids_as_strings() {
     assert_eq!(json["position"], serde_json::json!([2048, 2048]));
     assert_eq!(json["textStyle"]["sizePoints"], serde_json::json!(12.0));
     assert_eq!(json["placement"], serde_json::json!("screen"));
-    assert_eq!(json["liftsToRoof"], serde_json::json!(false));
     let fallback = labels.iter().find(|l| l.feature_id.is_none()).expect("a synthesized name");
     assert!(serde_json::to_value(fallback).expect("serializes")["featureId"].is_null());
 }

@@ -8,6 +8,8 @@
 //! two faces it joins. A port of the Swift `BuildingExtrusionMeshBuilder`
 //! and `BuildingRoundedExtrusion`.
 
+use std::sync::Arc;
+
 use crate::geom::{V2, V3};
 use crate::parse_polygon::ClipSquare;
 use crate::parsed_polygon::ParsedPolygon;
@@ -25,8 +27,8 @@ pub struct ParsedExtrudedVertex {
 pub struct ParsedExtrudedMesh {
     pub vertices: Vec<ParsedExtrudedVertex>,
     pub indices: Vec<u32>,
-    /// The tile feature id of the building, zero for a feature without one.
-    pub building_id: u64,
+    /// The model that stands in for the building the volume is, `None` for a building with none.
+    pub model_id: Option<Arc<str>>,
     /// The quarter of its tile the volume stands in, `None` for a tile kept whole.
     pub quarter: Option<usize>,
 }

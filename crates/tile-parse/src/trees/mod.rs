@@ -8,6 +8,14 @@ pub mod scatter;
 
 use crate::geom::V2;
 
+/// The coarsest tile zoom that may carry trees, one finer than the
+/// buildings' (`buildings::COARSEST_ZOOM`): the lattice is laid for it
+/// (`scatter::LATITUDE_ZOOM`), and a tile coarser than this would parse
+/// thousands of trees no camera is near enough to see.
+pub const COARSEST_ZOOM: i32 = 14;
+/// The bytes of one tree in an arena (`TreeInstance::write`).
+pub const INSTANCE_STRIDE: usize = 16;
+
 /// One tree as the GPU reads it, 16 bytes (the Swift `TreeInstance`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeInstance {

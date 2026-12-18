@@ -3,12 +3,9 @@
 
 //! The tiles parsed for the ground relief, on small synthetic tiles encoded
 //! here by a minimal MVT writer independent of the decoder. Ported from the
-//! Swift `GroundReliefBuildingParseTests` and `GroundReliefRoadParseTests`.
+//! Swift `GroundReliefRoadParseTests`.
 //!
-//! The buildings: every extruded vertex carries its volume's ordinal in the
-//! tile, and the tile lists each volume's anchor, the centre of its
-//! footprint's bounds, so the relief lifts a building whole. The roads: with
-//! the relief on, a road's ribbon takes a row of vertices at every crossing
+//! With the relief on, a road's ribbon takes a row of vertices at every crossing
 //! of the flattening's grid, so it follows the relief between its nodes as
 //! the ground does. Off, a segment stays one quad.
 //!
@@ -27,7 +24,6 @@ use tile_parse::options::TileParseOptions;
 use tile_parse::parse_line::ParseLine;
 use tile_parse::parser::{PreparedTile, TileMvtParser};
 use tile_parse::tile::Tile;
-use tile_parse::unification::unify;
 
 // MARK: A minimal MVT writer
 
@@ -64,8 +60,6 @@ fn zigzag(v: i32) -> u32 {
 #[derive(Clone, Copy)]
 enum Geometry<'a> {
     Line(&'a [(i32, i32)]),
-    /// One exterior ring, its last point not repeated.
-    Polygon(&'a [(i32, i32)]),
 }
 
 struct FeatureSpec<'a> {
@@ -89,12 +83,6 @@ fn geometry_commands(geometry: Geometry<'_>) -> (u32, Vec<u32>) {
         Geometry::Line(points) => {
             path_commands(points, &mut out);
             (2, out)
-        }
-        Geometry::Polygon(ring) => {
-            path_commands(ring, &mut out);
-            // ClosePath.
-            out.push((1 << 3) | 7);
-            (3, out)
         }
     }
 }
@@ -155,54 +143,13 @@ fn default_grids() -> BTreeMap<i32, i32> {
 }
 
 fn options(flattening_from: Option<i32>, grid: i32, relief: bool) -> TileParseOptions {
-    TileParseOptions::new(true, false, 14, Some(15), flattening_from, grid, default_grids(), relief, None, 0)
+    TileParseOptions::new(true, false, Some(15), flattening_from, grid, default_grids(), relief, None, 0)
 }
 
 fn parse(options: TileParseOptions, bytes: &[u8]) -> PreparedTile {
     let style = MapStyleRuntime::new(&AnyMapStyle::new(&ProtomapsBasemapMapStyle::new(day_theme())));
     let decisions = TileLabelDecisions::new(style.style.as_ref(), GlyphCoverage::legacy_atlas_for_tests(), &LabelLanguage::english(), LabelFallbackPolicy::International);
     TileMvtParser::new(style, decisions, options).parse(TILE, bytes).expect("the writer writes a valid tile")
-}
-
-// MARK: The buildings
-
-/// 14.2 fixed point, the extruded vertex's position (`ExtrudedVertexIn.positionScale`).
-const EXTRUDED_POSITION_SCALE: f32 = 4.0;
-const EXTRUDED_VERTEX_STRIDE: usize = 12;
-
-#[test]
-fn every_volume_has_an_ordinal_and_an_anchor_at_its_footprints_centre() {
-    // Two square buildings, tile space (y down): the first at 512...1024 in
-    // x and 1024...1536 in y, the second lower right.
-    let bytes = encode_tile(
-        "buildings",
-        &[
-            FeatureSpec { id: 1, geometry: Geometry::Polygon(&[(512, 1024), (1024, 1024), (1024, 1536), (512, 1536)]), tags: &[("kind", "building"), ("height", "30")] },
-            FeatureSpec { id: 2, geometry: Geometry::Polygon(&[(2048, 2560), (3072, 2560), (3072, 3584), (2048, 3584)]), tags: &[("kind", "building"), ("height", "12")] },
-        ],
-    );
-    let prepared = parse(options(Some(15), 16, false), &bytes);
-    let extruded = unify(&prepared.result).extruded;
-    assert_eq!(extruded.building_anchors.len(), 2);
-    assert_eq!(prepared.meta.building_anchors, extruded.building_anchors, "The anchors reach the metadata");
-    // Render space is y up: the anchors' y is the extent less the tile y.
-    let extent = TILE_EXTENT_F64 as i32;
-    let anchors: BTreeSet<(i32, i32)> = extruded.building_anchors.iter().map(|a| (a[0].round() as i32, a[1].round() as i32)).collect();
-    assert_eq!(anchors, BTreeSet::from([(768, extent - 1280), (2560, extent - 3072)]));
-    assert_eq!(extruded.vertices.len(), extruded.vertex_count * EXTRUDED_VERTEX_STRIDE, "Every vertex keeps its twelve bytes");
-    let mut ordinals = BTreeSet::new();
-    for vertex in extruded.vertices.as_chunks::<EXTRUDED_VERTEX_STRIDE>().0 {
-        let x = i16::from_le_bytes([vertex[0], vertex[1]]) as f32 / EXTRUDED_POSITION_SCALE;
-        let y = i16::from_le_bytes([vertex[2], vertex[3]]) as f32 / EXTRUDED_POSITION_SCALE;
-        let ordinal = u16::from_le_bytes([vertex[10], vertex[11]]);
-        ordinals.insert(ordinal);
-        // The ordinal names the volume the vertex belongs to: its position
-        // lies within that anchor's footprint.
-        let anchor = extruded.building_anchors[ordinal as usize];
-        assert!((x - anchor[0]).abs() <= 520.0, "x of a vertex of volume {ordinal}");
-        assert!((y - anchor[1]).abs() <= 520.0, "y of a vertex of volume {ordinal}");
-    }
-    assert_eq!(ordinals, BTreeSet::from([0, 1]), "Every vertex names one of the two volumes");
 }
 
 // MARK: The roads

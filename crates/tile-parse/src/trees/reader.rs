@@ -3,8 +3,9 @@
 
 //! The trees of a tile (the Swift `TreeFeatureReader`): the fills that grow
 //! them and the roads they keep off are gathered as the layers are read, and
-//! the trees are placed once every layer is in, since they keep off the
-//! buildings' footprints too.
+//! the trees are placed once every layer is in, since the roads can come
+//! after the woods. The buildings are in tiles of their own, and the frame
+//! clears the trees under them (`map_frame::buildings`).
 
 use map_style::style::{FillStyle, RoadLevel, RoadStyle, TreePointStyle};
 use mvt::geometry::{Point, Polygon};
@@ -84,16 +85,14 @@ impl TreeFeatureReader {
         }
     }
 
-    /// Places the tile's trees over the gathered fills, off the footprints, roads and excluded fills.
-    pub fn finish(&self, tile: Tile, footprints: Vec<Footprint>, result: &mut ReadingStageResult) {
+    /// Places the tile's trees over the gathered fills, off the gathered roads and excluded fills.
+    pub fn finish(&self, tile: Tile, result: &mut ReadingStageResult) {
         let areas = std::mem::take(&mut result.tree_areas);
         let roads = std::mem::take(&mut result.tree_roads);
         let excluded = std::mem::take(&mut result.tree_excluded_fills);
         let mapped = std::mem::take(&mut result.mapped_trees);
         if !areas.is_empty() || !mapped.is_empty() {
-            let mut all = footprints;
-            all.extend(excluded);
-            result.trees = scatter::scatter(&areas, &mapped, tile, &Obstacles { footprints: all, roads }, self.maximum_per_tile);
+            result.trees = scatter::scatter(&areas, &mapped, tile, &Obstacles { footprints: excluded, roads }, self.maximum_per_tile);
         }
         if result.keeps_quarters {
             let (trees, starts) = by_quarter(std::mem::take(&mut result.trees));

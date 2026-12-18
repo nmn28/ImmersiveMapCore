@@ -3,7 +3,7 @@ name = "map-frame"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-description = "The per-frame logic of the map: the tile placement planner, the label collisions and the pin collision layout."
+description = "The per-frame logic of the map: the tile placement planner, the label collisions, the pin collision layout and the building tiles' coverage."
 
 [features]
 # The pin layout takes its sines, cosines, powers and logarithms from the JS
@@ -15,6 +15,7 @@ js-math = ["dep:js-sys"]
 map-camera = { path = "../map-camera" }
 map-geo = { path = "../map-geo" }
 map-visibility = { path = "../map-visibility" }
+tile-parse = { path = "../tile-parse" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3", optional = true }

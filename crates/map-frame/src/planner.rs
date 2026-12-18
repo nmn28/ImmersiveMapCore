@@ -44,7 +44,7 @@ impl Hasher for KeyHasher {
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
 type Set<K> = HashSet<K, BuildHasherDefault<KeyHasher>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct T {
     pub z: i32,
     pub x: i32,
@@ -55,20 +55,20 @@ impl T {
     fn key(self) -> u64 {
         ((self.z as u64) << 58) | ((self.x as u64 & 0x1FFF_FFFF) << 29) | (self.y as u64 & 0x1FFF_FFFF)
     }
-    fn parent_at(self, z: i32) -> Option<T> {
+    pub(crate) fn parent_at(self, z: i32) -> Option<T> {
         if z > self.z || z < 0 {
             return None;
         }
         let d = self.z - z;
         Some(T { z, x: self.x >> d, y: self.y >> d })
     }
-    fn children(self) -> [T; 4] {
+    pub(crate) fn children(self) -> [T; 4] {
         let (x, y, z) = (self.x * 2, self.y * 2, self.z + 1);
         [T { z, x, y }, T { z, x: x + 1, y }, T { z, x, y: y + 1 }, T { z, x: x + 1, y: y + 1 }]
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Slot {
     pub tile: T,
     pub wrap: i32,

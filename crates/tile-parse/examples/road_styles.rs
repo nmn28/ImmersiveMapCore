@@ -25,7 +25,7 @@ fn main() {
     flate2::read::GzDecoder::new(std::fs::read(path).unwrap().as_slice()).read_to_end(&mut bytes).unwrap();
     let style = MapStyleRuntime::new(&AnyMapStyle::new(&ProtomapsBasemapMapStyle::new(day_theme())));
     let decisions = TileLabelDecisions::new(style.style.as_ref(), GlyphCoverage::legacy_atlas_for_tests(), &LabelLanguage::english(), LabelFallbackPolicy::International);
-    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true, 13));
+    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true));
     let prepared = parser.parse(Tile::new(parts[0], parts[1], parts[2]), &bytes).unwrap();
     let unified = unify(&prepared.result);
     let roles = ["shadow", "casing", "fill", "detail", "overlay"];

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! What a host's worker runs off the main thread, free of the host's types:
-//! the tile parse as the settings configure it (`tile_parser`) and the
+//! the parse of the map's tiles and of the building tiles as the settings
+//! configure it (`tile_parser`) and the
 //! decode of a model tile into what the GPU takes (`model_tile`). The host
 //! (a Web Worker over Wasm, a thread of the Android engine) owns the IO and
 //! the hand-over to its main thread.

@@ -1,16 +1,15 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! A building footprint to extrude once the whole tile is read, its footprint
-//! signature, and the roof lookup the labels rise by.
+//! A building footprint to extrude once the whole tile is read, and its
+//! footprint signature.
+
+use std::sync::Arc;
 
 use mvt::geometry::{Point, Polygon};
 
-use crate::coordinate_space::render_point;
 use crate::geom::V2;
 use crate::parsed_polygon::ParsedPolygon;
-
-use super::resolver::point_in_ring;
 
 /// A building footprint reduced to a value two features of the same shape
 /// share whatever their winding or starting vertex.
@@ -91,76 +90,6 @@ pub struct BuildingExtrusionCandidate {
     pub edge_radius: f32,
     /// The quarter of its tile the footprint was cut to, `None` for a tile kept whole.
     pub quarter: Option<usize>,
-}
-
-/// The roof a point of the tile stands under: the top of the tallest volume
-/// whose footprint holds it, zero where none does. A point in a courtyard is
-/// not under that building's roof.
-/// A volume of the lookup: its exterior, its courtyards, its bounds and its top.
-type RoofVolume = (Vec<V2>, Vec<Vec<V2>>, V2, V2, f32);
-
-pub struct BuildingRoofLookup {
-    volumes: Vec<RoofVolume>,
-    cells: std::collections::HashMap<i64, Vec<usize>>,
-}
-
-impl BuildingRoofLookup {
-    const CELL: f32 = 256.0;
-
-    pub fn new(candidates: &[BuildingExtrusionCandidate]) -> BuildingRoofLookup {
-        let mut lookup = BuildingRoofLookup { volumes: Vec::with_capacity(candidates.len()), cells: Default::default() };
-        for c in candidates {
-            if c.clipped_exterior.len() < 3 {
-                continue;
-            }
-            let (mut min, mut max) = (c.clipped_exterior[0], c.clipped_exterior[0]);
-            for p in &c.clipped_exterior {
-                min = V2::new(min.x.min(p.x), min.y.min(p.y));
-                max = V2::new(max.x.max(p.x), max.y.max(p.y));
-            }
-            let index = lookup.volumes.len();
-            lookup.volumes.push((c.clipped_exterior.clone(), c.clipped_interiors.clone(), min, max, c.top_height));
-            let (a, b) = (Self::cell(min), Self::cell(max));
-            for row in a.1..=b.1 {
-                for column in a.0..=b.0 {
-                    lookup.cells.entry(Self::key(column, row)).or_default().push(index);
-                }
-            }
-        }
-        lookup
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.volumes.is_empty()
-    }
-
-    /// The roof height over a point given in tile space (y down, as labels carry their anchors).
-    pub fn roof_height(&self, tile_point: [i16; 2]) -> f32 {
-        let point = render_point(V2::new(tile_point[0] as f32, tile_point[1] as f32));
-        let (column, row) = Self::cell(point);
-        let Some(indices) = self.cells.get(&Self::key(column, row)) else { return 0.0 };
-        let mut roof = 0f32;
-        for &i in indices {
-            let (exterior, interiors, min, max, top) = &self.volumes[i];
-            if *top > roof
-                && point.x >= min.x
-                && point.x <= max.x
-                && point.y >= min.y
-                && point.y <= max.y
-                && point_in_ring(point, exterior)
-                && !interiors.iter().any(|r| point_in_ring(point, r))
-            {
-                roof = *top;
-            }
-        }
-        roof
-    }
-
-    fn cell(p: V2) -> (i64, i64) {
-        ((p.x / Self::CELL).floor() as i64, (p.y / Self::CELL).floor() as i64)
-    }
-
-    fn key(column: i64, row: i64) -> i64 {
-        row.wrapping_mul(1_000_003).wrapping_add(column)
-    }
+    /// The model that stands in for the building, `None` for none.
+    pub model_id: Option<Arc<str>>,
 }

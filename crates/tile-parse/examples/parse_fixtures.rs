@@ -21,7 +21,7 @@ fn main() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tiles");
     let style = MapStyleRuntime::new(&AnyMapStyle::new(&ProtomapsBasemapMapStyle::new(day_theme())));
     let decisions = TileLabelDecisions::new(style.style.as_ref(), GlyphCoverage::legacy_atlas_for_tests(), &LabelLanguage::english(), LabelFallbackPolicy::International);
-    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true, 13));
+    let parser = TileMvtParser::new(style, decisions, TileParseOptions::basic(true));
     let mut times: Vec<(f64, String, usize)> = Vec::new();
     let mut meta_bytes = 0usize;
     for entry in std::fs::read_dir(&dir).expect("fixtures/tiles") {

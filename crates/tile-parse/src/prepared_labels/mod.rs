@@ -37,10 +37,14 @@ use crate::unification::ReadingStageResult;
 pub struct TextLabelPlacementInput {
     /// The anchor as a share of the tile, (0, 0) at its north-west corner.
     pub uv: [f32; 2],
-    /// The roof over the anchor in tile units (a 4096 extent), zero on open ground.
-    pub roof_height: f32,
-    /// Whether the label draws on that roof rather than on the ground.
-    pub lifts_to_roof: bool,
+    /// The element the label names, for a label that stands on the roof of
+    /// its building: the feature id the map's tiles and the building tiles
+    /// share. 0 for a label on the ground. The element need not be a
+    /// building: the frame asks the building tiles it draws for the roof
+    /// (`buildings::roofs::BuildingRoofs::roof_of_label`), and one that has
+    /// none there stays on the ground.
+    #[serde(serialize_with = "u64_as_string")]
+    pub building_feature_id: u64,
     #[serde(serialize_with = "u64_as_string")]
     pub key: u64,
     pub sort_key: i32,
@@ -303,7 +307,7 @@ mod tests {
         let input = &text["placementInputs"][0];
         assert_eq!(
             keys(input),
-            vec!["collisionPriority", "isLocal", "key", "labelSizePoints", "liftsToRoof", "maxCameraZoom", "minCameraZoom", "roofHeight", "sortKey", "uv"]
+            vec!["buildingFeatureId", "collisionPriority", "isLocal", "key", "labelSizePoints", "maxCameraZoom", "minCameraZoom", "sortKey", "uv"]
         );
         assert_eq!(input["maxCameraZoom"], Value::Null, "never goes away");
         let keys_of_labels: Vec<&str> = text["placementInputs"].as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap()).collect();

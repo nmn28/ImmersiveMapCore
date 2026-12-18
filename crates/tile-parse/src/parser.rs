@@ -7,8 +7,12 @@
 //! reader for its geometry kind, then the unification packs the result into
 //! the GPU arena. One parser serves every parse of a map: it holds nothing
 //! per tile.
+//!
+//! The buildings are not among it: from `buildings::COARSEST_ZOOM` on they
+//! come in tiles of their own (`buildings::tile_parser`), and this parser
+//! takes none of the map's, raised or flat. Of their layer the house numbers
+//! stay. Under that zoom the footprints are a flat fill.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use map_style::adaptation::TileLabelDecisions;
@@ -17,8 +21,7 @@ use mvt::GeometryType;
 use mvt::geometry::Polygon;
 use text_layout::TextLayout;
 
-use crate::buildings::candidate::{BuildingExtrusionCandidate, BuildingRoofLookup};
-use crate::buildings::reader::{BuildingFeatureReader, PartInfo};
+use crate::buildings;
 use crate::coordinate_space::TILE_EXTENT;
 use crate::ground::GroundFeatureReader;
 use crate::ground_flattening;
@@ -30,9 +33,8 @@ use crate::prepared_labels;
 use crate::reading::{PreparedLayer, prepare_layers};
 use crate::roads::layer_precomputation::RoadLayerContext;
 use crate::roads::line_reader::LineFeatureReader;
-use crate::tile::{Tile, quarters};
+use crate::tile::Tile;
 use crate::trees::reader::TreeFeatureReader;
-use crate::trees::scatter::Footprint;
 use crate::unification::{BakedStyle, ReadingStageResult, TileArenaMeta, unify, write_arena};
 
 /// A parsed tile: the arena the GPU takes as it is, and its metadata.
@@ -56,7 +58,6 @@ struct Readers<'s> {
     labels: LabelFeatureReader<'s>,
     lines: LineFeatureReader<'s>,
     ground: GroundFeatureReader<'s>,
-    buildings: BuildingFeatureReader,
     trees: TreeFeatureReader,
 }
 
@@ -87,7 +88,6 @@ impl TileMvtParser {
             labels: LabelFeatureReader::new(&self.decisions, &self.style),
             lines: LineFeatureReader::new(&self.decisions, &self.options, &self.style.palette),
             ground: GroundFeatureReader::new(&self.style),
-            buildings: BuildingFeatureReader::new(&self.options),
             trees: TreeFeatureReader::new(&self.options),
         }
     }
@@ -122,23 +122,19 @@ impl TileMvtParser {
     }
 
     /// One pass over the layers, then the synthesized labels, the ground's
-    /// background and subdivision, the building meshes and the trees.
+    /// background and subdivision, and the trees.
     pub fn reading_stage(&self, decoded: &mvt::Tile<'_>, tile: Tile) -> ReadingStageResult {
         let r = self.readers();
         let mut result = ReadingStageResult::default();
         let mut parse_polygon = ParsePolygon::new();
-        let mut candidates: Vec<BuildingExtrusionCandidate> = Vec::new();
-        // The ids of the building outlines the tile carries, raised or not.
-        let mut outline_ids: HashSet<u64> = HashSet::new();
         for layer in prepare_layers(decoded, tile, &self.style) {
-            let parts = r.buildings.part_info(&layer);
             let roads = RoadLayerContext::build(&layer, tile);
             for (index, f) in layer.features.iter().enumerate() {
                 match (&f.style, f.feature.geometry_type) {
                     (FeatureStyle::Hidden, _) => {}
-                    (_, GeometryType::Polygon) => {
-                        self.read_polygons(&r, &layer, index, &parts, tile, &mut parse_polygon, &mut candidates, &mut outline_ids, &mut result);
-                    }
+                    // From this zoom on the buildings are the building tiles', raised and flat alike.
+                    (_, GeometryType::Polygon) if f.facts.building().is_some() && tile.z >= buildings::COARSEST_ZOOM => {}
+                    (_, GeometryType::Polygon) => self.read_polygons(&r, &layer, index, tile, &mut parse_polygon, &mut result),
                     (style, GeometryType::LineString) => {
                         if let FeatureStyle::Road(road) = style {
                             r.trees.collect_road(&layer.geometry.lines(&f.feature), road, tile, &mut result);
@@ -162,39 +158,17 @@ impl TileMvtParser {
         }
         r.ground.finish(tile, self.options.add_test_borders, &mut result);
         result.keeps_quarters = self.options.keeps_quarters(tile.z);
-        // Only once every layer is read: an outline can come after its parts.
-        let volumes = r.buildings.append_extruded_meshes(&candidates, &mut result);
-        // Every building's own top by id, before the resolver clamps or drops
-        // volumes: what a label naming that building rises to.
-        let mut tops: HashMap<u64, f32> = HashMap::new();
-        for c in &candidates {
-            let top = tops.entry(c.building_id).or_insert(0.0);
-            *top = top.max(c.top_height);
-        }
-        lift_labels_onto_roofs(&volumes, &tops, &outline_ids, &mut result);
-        // The trees keep off the footprints the tile raises, the roads and the fills that stand none.
-        let footprints = volumes.iter().map(|v| Footprint { exterior: v.clipped_exterior.clone(), interiors: v.clipped_interiors.clone() }).collect();
-        r.trees.finish(tile, footprints, &mut result);
+        // The trees keep off the roads and the fills that stand none, once
+        // every layer is read. The frame clears the ones under the buildings.
+        r.trees.finish(tile, &mut result);
         result.remove_empty_buckets();
         result
     }
 
     /// A polygon feature by the case of its style: a fill (with the ocean
-    /// split), a building (the footprint as a fill, plus the extrusion), a
+    /// split), a building of the coarse zooms (its footprint as a fill), a
     /// road's fill stroke, a line whose style fills areas.
-    #[allow(clippy::too_many_arguments)]
-    fn read_polygons(
-        &self,
-        r: &Readers<'_>,
-        layer: &PreparedLayer<'_>,
-        index: usize,
-        parts: &PartInfo,
-        tile: Tile,
-        parse: &mut ParsePolygon,
-        candidates: &mut Vec<BuildingExtrusionCandidate>,
-        outline_ids: &mut HashSet<u64>,
-        result: &mut ReadingStageResult,
-    ) {
+    fn read_polygons(&self, r: &Readers<'_>, layer: &PreparedLayer<'_>, index: usize, tile: Tile, parse: &mut ParsePolygon, result: &mut ReadingStageResult) {
         let f = &layer.features[index];
         let polygons = layer.geometry.polygons(&f.feature);
         match &f.style {
@@ -225,34 +199,9 @@ impl TileMvtParser {
             }
             FeatureStyle::Extrusion(extrusion) => {
                 result.register_style(BakedStyle::from_extrusion(extrusion, &self.style.palette), extrusion.key, LinePlacement::Ground);
-                let building = f.facts.building();
-                let info = r.buildings.extrusion(f.id(), building, extrusion, &polygons, parts, tile);
-                // Every outline, raised or not: a label can name an outline whose volume is its parts.
-                if tile.z >= self.options.building_minimum_source_zoom && building.is_some_and(|b| !b.is_part) && f.id() != 0 {
-                    outline_ids.insert(f.id());
-                }
-                let keeps_quarters = self.options.keeps_quarters(tile.z);
                 for polygon in &polygons {
-                    let Some(geometry) = parse.parse_geometry(polygon, TILE_EXTENT) else { continue };
-                    let Some(info) = info else {
-                        result.append_ground(geometry.parsed, extrusion.key, LinePlacement::Ground);
-                        continue;
-                    };
-                    if !keeps_quarters {
-                        if let Some(c) = r.buildings.candidate(polygon, &geometry, extrusion.key, &info, None) {
-                            candidates.push(c);
-                        }
-                        result.append_ground(geometry.parsed, extrusion.key, LinePlacement::Ground);
-                        continue;
-                    }
-                    result.append_ground(geometry.parsed, extrusion.key, LinePlacement::Ground);
-                    // A tile kept by quarters cuts each volume at the quarters' edges.
-                    for q in 0..quarters::COUNT {
-                        if let Some(piece) = parse.parse_geometry_within(polygon, quarters::square(q))
-                            && let Some(c) = r.buildings.candidate(polygon, &piece, extrusion.key, &info, Some(q))
-                        {
-                            candidates.push(c);
-                        }
+                    if let Some(footprint) = parse.parse(polygon, TILE_EXTENT) {
+                        result.append_ground(footprint, extrusion.key, LinePlacement::Ground);
                     }
                 }
             }
@@ -284,37 +233,4 @@ impl TileMvtParser {
             }
         }
     }
-}
-
-/// The labels whose style stands them in buildings take the roof over their
-/// anchor. Only the label naming the building itself rises to it, and to
-/// that building's own top. A label naming an outline the tile raises only
-/// by its parts rises to the parts' roof over its anchor.
-fn lift_labels_onto_roofs(volumes: &[BuildingExtrusionCandidate], tops: &HashMap<u64, f32>, outline_ids: &HashSet<u64>, result: &mut ReadingStageResult) {
-    if volumes.is_empty() || !result.text_labels.iter().any(|l| l.stands_on_roof) {
-        return;
-    }
-    let mut roofs: Option<BuildingRoofLookup> = None;
-    for label in result.text_labels.iter_mut().filter(|l| l.stands_on_roof) {
-        let position = label.position;
-        let (height, lifts) = label_roof(label.feature_id, tops, outline_ids, || roofs.get_or_insert_with(|| BuildingRoofLookup::new(volumes)).roof_height(position));
-        label.roof_height = height;
-        label.lifts_to_roof = lifts;
-    }
-}
-
-/// The roof a label in a building takes and whether it draws on it.
-pub fn label_roof(feature_id: Option<u64>, tops: &HashMap<u64, f32>, outline_ids: &HashSet<u64>, roof_over_anchor: impl FnOnce() -> f32) -> (f32, bool) {
-    if let Some(id) = feature_id {
-        if let Some(&top) = tops.get(&id)
-            && top > 0.0
-        {
-            return (top, true);
-        }
-        if outline_ids.contains(&id) {
-            let roof = roof_over_anchor();
-            return (roof, roof > 0.0);
-        }
-    }
-    (0.0, false)
 }

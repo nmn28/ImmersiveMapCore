@@ -83,8 +83,7 @@ pub fn build(layout: &TextLayout, labels: &[&ParsedTextLabel]) -> TextLabelSet {
         let label_index = sorted_index as i32;
         let placement = |size: [f32; 2]| TextLabelPlacementInput {
             uv: [(label.position[0] as f64 / TILE_EXTENT_F64) as f32, (label.position[1] as f64 / TILE_EXTENT_F64) as f32],
-            roof_height: label.roof_height,
-            lifts_to_roof: label.lifts_to_roof,
+            building_feature_id: if label.stands_on_roof { label.feature_id.unwrap_or(0) } else { 0 },
             key: label.key,
             sort_key: label.sort_key,
             collision_priority: label.collision_priority,
@@ -372,8 +371,7 @@ mod tests {
     fn placement(index: usize) -> TextLabelPlacementInput {
         TextLabelPlacementInput {
             uv: [index as f32, index as f32],
-            roof_height: 0.0,
-            lifts_to_roof: false,
+            building_feature_id: 0,
             key: index as u64 + 1,
             sort_key: index as i32,
             collision_priority: index as i32,

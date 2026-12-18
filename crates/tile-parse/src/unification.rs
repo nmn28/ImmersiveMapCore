@@ -9,24 +9,22 @@
 //! `GroundStyleRunScanner`.
 //!
 //! The ground layer is class-split (fills, then ribbons), the roads are
-//! bucketed by structure and pass role and ranked by class priority, the
-//! buildings are one mesh, each building's distinct vertices held once (not
-//! in Swift, docs/STATUS.md). The arena's slot order, strides, 256-byte span
-//! alignment and index narrowing are the contract with the TypeScript
-//! renderer (`tile/store/tile-gpu.ts`) and with the disk cache.
+//! bucketed by structure and pass role and ranked by class priority. The
+//! buildings are in tiles and arenas of their own (`buildings::packing`).
+//! The arena's slot order, strides, 256-byte span alignment and index
+//! narrowing are the contract with the TypeScript renderer
+//! (`tile/store/tile-gpu.ts`) and with the disk cache.
 
 use std::collections::BTreeMap;
 
 use map_style::style::{Palette, TilePolygonStyle};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use text_layout::LabelVertex;
 
-use crate::buildings::mesh_builder::{ParsedExtrudedMesh, ParsedExtrudedVertex};
-use crate::geom::{V2, clamp_i16, round};
+use crate::geom::V2;
 use crate::parse_line::ParseLine;
 use crate::parsed_polygon::ParsedPolygon;
 use crate::prepared_labels::{PreparedLabels, TileLabelsMeta};
-use crate::tile::quarters;
 
 /// The prepared format version: bumped whenever what the parser bakes changes.
 /// 2: the label slots carry the laid-out labels, the metadata their records.
@@ -37,7 +35,11 @@ use crate::tile::quarters;
 /// its flags (`TilePolygonStyle`), 8 bytes in place of the colour's 16, and a
 /// line style carries no globe look (`TileLineStyle`, 48 bytes in place of
 /// 68): the frame resolves the colours.
-pub const PREPARED_FORMAT_VERSION: u32 = 6;
+/// 7: no buildings, neither their slots nor their footprints from the zoom
+/// their own tiles begin at. A label names its building
+/// (`TextLabelPlacementInput::building_feature_id`) where it carried the
+/// roof's height, and the trees no longer keep off the buildings.
+pub const PREPARED_FORMAT_VERSION: u32 = 7;
 
 pub const ARENA_SPAN_ALIGNMENT: usize = 256;
 
@@ -196,7 +198,7 @@ pub struct ReadingStageResult {
     pub road_styles: BTreeMap<u8, BakedStyle>,
     pub bridge_polygon_by_style: BTreeMap<u8, Vec<ParsedPolygon>>,
     pub bridge_styles: BTreeMap<u8, BakedStyle>,
-    pub extruded_by_style: BTreeMap<u8, Vec<ParsedExtrudedMesh>>,
+    /// Whether the tile keeps its trees quarter by quarter (`TileParseOptions::keeps_quarters`).
     pub keeps_quarters: bool,
     /// The fills that grow trees, gathered as the layers are read and placed
     /// once every layer is in (`trees::reader`).
@@ -256,7 +258,6 @@ impl ReadingStageResult {
         self.polygon_by_style.retain(|_, v| !v.is_empty());
         self.road_polygon_by_style.retain(|_, v| !v.is_empty());
         self.bridge_polygon_by_style.retain(|_, v| !v.is_empty());
-        self.extruded_by_style.retain(|_, v| !v.is_empty());
     }
 }
 
@@ -388,156 +389,6 @@ fn unify_ordered_road_layer(sorted: &[&OrderedRoadPolygon], styles: &BTreeMap<u8
     layer
 }
 
-/// The building mesh of a tile, unified, with each building's index range and anchor.
-#[derive(Debug, Default)]
-pub struct ExtrudedLayer {
-    /// 12 bytes per vertex (the Swift `ExtrudedVertexIn`), each building's
-    /// distinct vertices once.
-    pub vertices: Vec<u8>,
-    pub vertex_count: usize,
-    pub indices: Vec<u32>,
-    pub styles: Vec<TilePolygonStyle>,
-    /// (feature id, index start, index count), sorted by id then start.
-    pub building_ranges: Vec<(u64, u32, u32)>,
-    pub building_anchors: Vec<[f32; 2]>,
-    pub quarter_index_starts: Vec<u32>,
-}
-
-/// 14.2 fixed point: a quarter-unit step, two tile squares of headroom.
-const EXTRUDED_POSITION_SCALE: f32 = 4.0;
-
-fn quantize_position(v: f32) -> i16 {
-    clamp_i16(round(v * EXTRUDED_POSITION_SCALE))
-}
-
-fn quantize_normal(v: f32) -> i8 {
-    round(v * 127.0).clamp(-127, 127) as i8
-}
-
-/// Appends a mesh: its vertices as the arena holds them, each distinct one
-/// once, and its triangles over them. The builder emits a vertex per face
-/// corner, and the faces of a rounded building meet in vertices that agree
-/// to the bit (a wall's top edge is the bevel's lower one), so the arena
-/// holds each once and the GPU shades it once. Returns how many vertices
-/// the mesh added.
-#[allow(clippy::too_many_arguments)]
-fn write_extruded_mesh(out: &mut Vec<u8>, out_indices: &mut Vec<u32>, first_vertex: u32, vertices: &[ParsedExtrudedVertex], indices: &[u32], style: u8, ordinal: u16, welded: &mut ExtrudedWeld) -> u32 {
-    welded.slots.clear();
-    welded.remap.clear();
-    let mut count = 0u32;
-    for v in vertices {
-        let mut bytes = [0u8; 16];
-        for (axis, c) in [v.position.x, v.position.y, v.position.z].into_iter().enumerate() {
-            bytes[axis * 2..axis * 2 + 2].copy_from_slice(&quantize_position(c).to_le_bytes());
-        }
-        bytes[6..10].copy_from_slice(&[quantize_normal(v.normal.x) as u8, quantize_normal(v.normal.y) as u8, quantize_normal(v.normal.z) as u8, style]);
-        bytes[10..12].copy_from_slice(&ordinal.to_le_bytes());
-        let index = *welded.slots.entry(u128::from_le_bytes(bytes)).or_insert_with(|| {
-            out.extend_from_slice(&bytes[..EXTRUDED_VERTEX_BYTES]);
-            count += 1;
-            first_vertex + count - 1
-        });
-        welded.remap.push(index);
-    }
-    out_indices.extend(indices.iter().map(|&i| welded.remap[i as usize]));
-    count
-}
-
-const EXTRUDED_VERTEX_BYTES: usize = 12;
-
-/// The scratch of `write_extruded_mesh`, kept across a tile's meshes: a
-/// vertex's bytes to its index, and each of the mesh's vertices to its own.
-#[derive(Default)]
-struct ExtrudedWeld {
-    slots: std::collections::HashMap<u128, u32, std::hash::BuildHasherDefault<VertexHasher>>,
-    remap: Vec<u32>,
-}
-
-/// A multiplicative hash of a vertex's bytes: the keys are a building's own
-/// vertices, a few dozen, so the default hasher's guard against chosen keys
-/// buys nothing here and costs a seventh of the parse.
-#[derive(Default)]
-struct VertexHasher(u64);
-
-impl std::hash::Hasher for VertexHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_u128(&mut self, value: u128) {
-        self.write_u64(value as u64);
-        self.write_u64((value >> 64) as u64);
-    }
-}
-
-/// A quarter starts at an even index, so its byte offset in 16-bit indices is a multiple of four.
-fn start_quarter(indices: &mut Vec<u32>, starts: &mut Vec<u32>) {
-    if indices.len() % 2 == 1 {
-        indices.extend_from_slice(&[0, 0, 0]);
-    }
-    starts.push(indices.len() as u32);
-}
-
-fn unify_extruded(extruded_by_style: &BTreeMap<u8, Vec<ParsedExtrudedMesh>>, styles: &BTreeMap<u8, BakedStyle>, keeps_quarters: bool) -> ExtrudedLayer {
-    let mut out = ExtrudedLayer::default();
-    let keys: Vec<u8> = extruded_by_style.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| *k).collect();
-    let mut index_of: BTreeMap<u8, u8> = BTreeMap::new();
-    for (i, key) in keys.iter().enumerate() {
-        if i > u8::MAX as usize {
-            continue;
-        }
-        index_of.insert(*key, i as u8);
-        if let Some(style) = styles.get(key) {
-            out.styles.push(style.entry);
-        }
-    }
-    let passes: Vec<Option<usize>> = if keeps_quarters { (0..quarters::COUNT).map(Some).collect() } else { vec![None] };
-    let mut welded = ExtrudedWeld::default();
-    let mut vertex_count = 0u32;
-    for pass in &passes {
-        if pass.is_some() {
-            start_quarter(&mut out.indices, &mut out.quarter_index_starts);
-        }
-        for key in &keys {
-            let style = index_of.get(key).copied().unwrap_or(0);
-            for mesh in extruded_by_style[key].iter().filter(|m| m.quarter == *pass) {
-                let ordinal = out.building_anchors.len().min(u16::MAX as usize) as u16;
-                if out.building_anchors.len() <= u16::MAX as usize && !mesh.vertices.is_empty() {
-                    let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
-                    for v in &mesh.vertices {
-                        min = [min[0].min(v.position.x), min[1].min(v.position.y)];
-                        max = [max[0].max(v.position.x), max[1].max(v.position.y)];
-                    }
-                    out.building_anchors.push([(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5]);
-                }
-                let start = out.indices.len() as u32;
-                vertex_count += write_extruded_mesh(&mut out.vertices, &mut out.indices, vertex_count, &mesh.vertices, &mesh.indices, style, ordinal, &mut welded);
-                if mesh.building_id != 0 && !mesh.indices.is_empty() {
-                    out.building_ranges.push((mesh.building_id, start, mesh.indices.len() as u32));
-                }
-            }
-        }
-    }
-    if keeps_quarters {
-        out.quarter_index_starts.push(out.indices.len() as u32);
-    }
-    out.building_ranges.sort();
-    out.vertex_count = vertex_count as usize;
-    out
-}
-
 /// Everything a tile's geometry unifies to.
 #[derive(Debug, Default)]
 pub struct UnifiedTile {
@@ -545,7 +396,6 @@ pub struct UnifiedTile {
     /// By structure (draw order) then role (draw order).
     pub roads: Vec<GeometryLayer>,
     pub bridge: GeometryLayer,
-    pub extruded: ExtrudedLayer,
 }
 
 pub fn unify(result: &ReadingStageResult) -> UnifiedTile {
@@ -573,14 +423,13 @@ pub fn unify(result: &ReadingStageResult) -> UnifiedTile {
         }
     }
     let bridge = unify_polygon_layer(&result.bridge_polygon_by_style, &result.bridge_styles, false);
-    let extruded = unify_extruded(&result.extruded_by_style, &result.styles, result.keeps_quarters);
-    UnifiedTile { ground, roads, bridge, extruded }
+    UnifiedTile { ground, roads, bridge }
 }
 
 // MARK: The arena
 
 /// One span of the arena, as the renderer reads it.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArenaSpan {
     pub byte_offset: usize,
@@ -624,27 +473,25 @@ pub struct TileArenaMeta {
     pub text_run_counts: TextRunCounts,
     pub ground_style_runs: Vec<GroundStyleRun>,
     pub road_edge_line_index_starts: Vec<usize>,
-    /// Feature ids as decimal strings: a u64 does not fit a JS number.
-    pub building_ranges: Vec<(String, u32, u32)>,
-    pub building_anchors: Vec<[f32; 2]>,
-    pub building_quarter_index_starts: Vec<u32>,
     pub tree_quarter_starts: Vec<u32>,
     /// The labels' records and run styles, their vertices the label slots.
     pub labels: TileLabelsMeta,
 }
 
-struct ArenaWriter {
-    bytes: Vec<u8>,
-    spans: Vec<ArenaSpan>,
+/// Lays spans out one after another, each at a multiple of `ARENA_SPAN_ALIGNMENT`.
+#[derive(Default)]
+pub(crate) struct ArenaWriter {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) spans: Vec<ArenaSpan>,
 }
 
 impl ArenaWriter {
-    fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         let aligned = self.bytes.len().div_ceil(ARENA_SPAN_ALIGNMENT) * ARENA_SPAN_ALIGNMENT;
         self.bytes.resize(aligned, 0);
     }
 
-    fn span(&mut self, data: &[u8], element_count: usize, index_width: Option<u8>) {
+    pub(crate) fn span(&mut self, data: &[u8], element_count: usize, index_width: Option<u8>) {
         self.align();
         self.spans.push(ArenaSpan { byte_offset: self.bytes.len(), byte_count: data.len(), element_count, index_width });
         self.bytes.extend_from_slice(data);
@@ -660,7 +507,7 @@ impl ArenaWriter {
         self.span(&data, values.len(), None);
     }
 
-    fn polygon_styles(&mut self, values: &[TilePolygonStyle]) {
+    pub(crate) fn polygon_styles(&mut self, values: &[TilePolygonStyle]) {
         let mut data = Vec::with_capacity(values.len() * TilePolygonStyle::BYTES);
         for s in values {
             data.extend_from_slice(&s.palette_index.to_le_bytes());
@@ -694,7 +541,7 @@ impl ArenaWriter {
 
     /// The 16-bit narrowing, decided once here: vertex counts up to 65535 keep
     /// every narrowed index below 0xFFFF, the strip-restart sentinel.
-    fn indices(&mut self, indices: &[u32], vertex_count: usize) {
+    pub(crate) fn indices(&mut self, indices: &[u32], vertex_count: usize) {
         if !indices.is_empty() && vertex_count <= u16::MAX as usize && indices.iter().all(|&i| i < u16::MAX as u32) {
             let mut data = Vec::with_capacity(indices.len() * 2);
             for &i in indices {
@@ -787,16 +634,12 @@ pub fn scan_ground_runs(ground: &GeometryLayer, flattened: bool) -> Vec<GroundSt
 /// The arena of a unified tile and its labels, in the canonical slot order,
 /// and its metadata.
 pub fn write_arena(unified: &UnifiedTile, ground_is_flattened: bool, trees: &[u8], tree_quarter_starts: &[u32], labels: PreparedLabels) -> (Vec<u8>, TileArenaMeta) {
-    let mut w = ArenaWriter { bytes: Vec::new(), spans: Vec::new() };
+    let mut w = ArenaWriter::default();
     w.geometry_layer(&unified.ground);
     for layer in &unified.roads {
         w.geometry_layer(layer);
     }
     w.geometry_layer(&unified.bridge);
-    let ex = &unified.extruded;
-    w.span(&ex.vertices, ex.vertex_count, None);
-    w.indices(&ex.indices, ex.vertex_count);
-    w.polygon_styles(&ex.styles);
     w.span(trees, trees.len() / 16, None);
     let (label_vertices, labels) = labels.split();
     let text_run_counts = TextRunCounts {
@@ -817,9 +660,6 @@ pub fn write_arena(unified: &UnifiedTile, ground_is_flattened: bool, trees: &[u8
         text_run_counts,
         ground_style_runs: scan_ground_runs(&unified.ground, ground_is_flattened),
         road_edge_line_index_starts: unified.roads.iter().map(|l| l.edge_line_index_start.unwrap_or(l.indices.len())).collect(),
-        building_ranges: ex.building_ranges.iter().map(|(id, s, c)| (id.to_string(), *s, *c)).collect(),
-        building_anchors: ex.building_anchors.clone(),
-        building_quarter_index_starts: ex.quarter_index_starts.clone(),
         tree_quarter_starts: tree_quarter_starts.to_vec(),
         labels,
     };
@@ -899,8 +739,8 @@ mod tests {
         r.register_style(style(1.0), 1, LinePlacement::Ground);
         r.append_ground(quad(0.0, 10.0), 1, LinePlacement::Ground);
         let (bytes, meta) = write_arena(&unify(&r), false, &[], &[], PreparedLabels::default());
-        // 22 geometry layers of 5 spans, 3 extruded, the trees and the two label spans.
-        assert_eq!(meta.spans.len(), 22 * 5 + 3 + 1 + 2);
+        // 22 geometry layers of 5 spans, the trees and the two label spans.
+        assert_eq!(meta.spans.len(), 22 * 5 + 1 + 2);
         assert!(meta.spans.iter().all(|s| s.byte_offset % ARENA_SPAN_ALIGNMENT == 0));
         assert_eq!(meta.spans[0].byte_count, 4 * 16);
         assert_eq!(meta.spans[1].index_width, Some(2));
@@ -911,46 +751,5 @@ mod tests {
         assert_eq!(x, 10.0, "the second vertex's x");
         assert_eq!(bytes[24], 0, "its style index");
         assert_eq!(i16::from_le_bytes([bytes[26], bytes[27]]), i16::MAX, "a fill saturates the parameter");
-    }
-    fn building(min: f32, max: f32, radius: f32, id: u64, quarter: Option<usize>) -> ParsedExtrudedMesh {
-        let ring = vec![V2::new(min, min), V2::new(max, min), V2::new(max, max), V2::new(min, max)];
-        let roof = ParsedPolygon::counter_clockwise_convex_fan(ring.clone());
-        let mut mesh = crate::buildings::mesh_builder::build(&ring, &[], &roof, 0.0, 120.0, radius, 4096.0, quarter).unwrap();
-        mesh.building_id = id;
-        mesh.quarter = quarter;
-        mesh
-    }
-
-    /// A vertex of the arena: its position in quarter units, its normal and its style and ordinal bytes.
-    fn arena_vertex(ex: &ExtrudedLayer, index: u32) -> [u8; 12] {
-        ex.vertices[index as usize * 12..index as usize * 12 + 12].try_into().unwrap()
-    }
-
-    #[test]
-    fn a_building_holds_each_distinct_vertex_once_and_keeps_its_triangles() {
-        let mut r = ReadingStageResult::default();
-        r.register_style(style(1.0), 40, LinePlacement::Ground);
-        let rounded = building(100.0, 300.0, 10.0, 7, None);
-        r.extruded_by_style.insert(40, vec![rounded.clone(), building(100.0, 300.0, 10.0, 8, None)]);
-        let ex = unify(&r).extruded;
-        // Every triangle corner is the vertex the builder gave it, quantized.
-        assert_eq!(ex.indices.len(), rounded.indices.len() * 2);
-        for (corner, &index) in rounded.indices.iter().enumerate() {
-            let v = rounded.vertices[index as usize];
-            let bytes = arena_vertex(&ex, ex.indices[corner]);
-            let position = [0, 2, 4].map(|at| i16::from_le_bytes([bytes[at], bytes[at + 1]]));
-            assert_eq!(position, [v.position.x, v.position.y, v.position.z].map(quantize_position));
-            assert_eq!([bytes[6] as i8, bytes[7] as i8, bytes[8] as i8], [v.normal.x, v.normal.y, v.normal.z].map(quantize_normal));
-        }
-        // No two vertices of a building are alike, and none is left unread.
-        let per_building = ex.vertex_count / 2;
-        let distinct: std::collections::BTreeSet<[u8; 12]> = (0..per_building as u32).map(|i| arena_vertex(&ex, i)).collect();
-        assert_eq!(distinct.len(), per_building);
-        assert!(per_building < rounded.vertices.len());
-        let read: std::collections::BTreeSet<u32> = ex.indices.iter().copied().collect();
-        assert_eq!(read.len(), ex.vertex_count);
-        assert_eq!(ex.vertices.len(), ex.vertex_count * 12);
-        // The second building, the same footprint, shares nothing with the first: its vertices carry its own ordinal.
-        assert!(ex.indices[rounded.indices.len()..].iter().all(|&i| i as usize >= per_building));
     }
 }

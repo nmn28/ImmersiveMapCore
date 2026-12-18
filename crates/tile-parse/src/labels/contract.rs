@@ -35,9 +35,9 @@ pub struct ParsedTextLabel {
     /// The route signs the label draws instead of its text, `None` for a
     /// plain label.
     pub route_shields: Option<RouteShieldStyle>,
-    /// Whether the label belongs to the building it stands in
-    /// (`PointLabelStyle::stands_on_roof`): it takes the roof over its
-    /// anchor, and rises to it when it names the building itself.
+    /// Whether the label rises to the roof of the building it names
+    /// (`PointLabelStyle::stands_on_roof`). The building is in a tile of its
+    /// own, so the frame finds the roof (`buildings::roofs::BuildingRoofs`).
     pub stands_on_roof: bool,
     /// The tile feature's id, `None` for a feature without one. A building
     /// and a point made from the same OSM element share it, which is how a
@@ -46,14 +46,6 @@ pub struct ParsedTextLabel {
     pub feature_id: Option<u64>,
     /// Local detail, shown only near the camera (`PointLabelStyle::is_local`).
     pub is_local: bool,
-    /// The roof the label draws on in tile units, the extrusion mesh's own
-    /// height scale, set once the tile's buildings are resolved when it
-    /// names the building (`lifts_to_roof`). Zero for every other label,
-    /// which draws on the ground.
-    pub roof_height: f32,
-    /// Whether the label draws on the roof over it: it names the building
-    /// itself (the building's own OSM element), not something inside it.
-    pub lifts_to_roof: bool,
 }
 
 impl ParsedTextLabel {
@@ -91,8 +83,6 @@ impl ParsedTextLabel {
             stands_on_roof: false,
             feature_id: has_feature_id.then_some(feature_id),
             is_local: false,
-            roof_height: 0.0,
-            lifts_to_roof: false,
         }
     }
 
@@ -115,8 +105,6 @@ impl ParsedTextLabel {
             stands_on_roof: false,
             feature_id: None,
             is_local: false,
-            roof_height: 0.0,
-            lifts_to_roof: false,
         }
     }
 }

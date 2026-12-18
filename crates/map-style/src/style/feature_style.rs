@@ -605,13 +605,11 @@ pub struct PointLabelStyle {
     /// map draws its text alone: the icon, the ranks and the minimum camera
     /// zoom belong to the screen labels.
     pub placement: LabelPlacement,
-    /// Whether a screen label standing inside an extruded building belongs
-    /// to it. The label takes the roof over its anchor, the top of the
-    /// tallest volume whose footprint holds it (or of the model drawn in
-    /// its place), wherever the frame draws that building. A label naming
-    /// the building itself, the same OSM element as the building, rises to
-    /// the roof, and one naming something inside it stays on the ground. On
-    /// the ground where the frame draws no buildings (the globe, a zoom
+    /// Whether a screen label naming a building stands on its roof. A label
+    /// naming the building itself, the same OSM element as the building,
+    /// rises to the roof wherever the frame draws that building, or a model
+    /// in its place, and one naming something inside it stays on the
+    /// ground. On the ground where the frame draws no buildings (the globe, a zoom
     /// coarser than the building tiles).
     pub stands_on_roof: bool,
     /// Whether the label is local detail, shown only near the camera: the

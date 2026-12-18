@@ -1,14 +1,17 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! PMTiles model-tile archive source: HTTP Range requests, local file, or
-//! in-memory bytes, backed by an optional versioned disk cache. Queries the
-//! PMTiles directory first and never fetches bytes for unlisted tiles.
+//! Model-tile source: supports both PMTiles v3 archives (HTTP Range requests,
+//! local file, or in-memory bytes) and addressed `{z}/{x}/{y}` tile URL
+//! templates (e.g. CloudFront-signed `.../v7/{z}/{x}/{y}.tile?Policy=...`),
+//! backed by an optional versioned disk cache.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::hash_map::DefaultHasher;
 #[cfg(not(target_arch = "wasm32"))]
 use std::hash::{Hash, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Once;
@@ -55,10 +58,164 @@ impl ModelArchiveLocation {
 pub enum FetchOutcome {
     /// Decompressed IMMT tile bytes and whether they came from disk cache.
     Tile { bytes: Vec<u8>, from_disk: bool },
-    /// The archive's directory has no tile at this coordinate.
+    /// The archive's directory has no tile at this coordinate (or an addressed tile returned 204/empty).
     Missing,
     /// The tile's zoom is outside the archive header's `min_zoom..=max_zoom`.
     ZoomMissing,
+}
+
+/// Returns `true` when `url` is an addressed model-tile URL template containing
+/// `{z}`, `{x}`, and `{y}` placeholders (e.g.
+/// `https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=...`).
+pub fn is_tile_url_template(url: &str) -> bool {
+    url.contains("{z}") && url.contains("{x}") && url.contains("{y}")
+}
+
+/// Substitutes `{z}`, `{x}`, and `{y}` in an addressed model-tile URL template,
+/// preserving any signed CloudFront query string verbatim.
+pub fn format_tile_url(template: &str, z: u8, x: u32, y: u32) -> String {
+    template
+        .replace("{z}", &z.to_string())
+        .replace("{x}", &x.to_string())
+        .replace("{y}", &y.to_string())
+}
+
+/// Interprets an HTTP response from an addressed model-tile URL.
+///
+/// - HTTP `204` (or empty `200` body) is a normal empty tile (`FetchOutcome::Missing`).
+/// - HTTP `200` inflates gzip payloads (magic `0x1f 0x8b`) and returns raw IMMT bytes.
+/// - Any other HTTP status (`403`, `404`, `500`, ...) fails loudly with [`ArchiveError::Refused`]
+///   with no fallback to PMTiles.
+pub fn interpret_addressed_response(
+    url: &str,
+    status: u16,
+    retry_after: Option<f64>,
+    body: Vec<u8>,
+) -> Result<FetchOutcome, ArchiveError> {
+    match status {
+        204 => Ok(FetchOutcome::Missing),
+        200 => {
+            if body.is_empty() {
+                return Ok(FetchOutcome::Missing);
+            }
+            let bytes = inflate(body)?;
+            if bytes.is_empty() {
+                return Ok(FetchOutcome::Missing);
+            }
+            Ok(FetchOutcome::Tile { bytes, from_disk: false })
+        }
+        other => Err(ArchiveError::Refused {
+            status: other,
+            retry_after,
+            what: format!("{url} answered {other}"),
+        }),
+    }
+}
+
+/// Raw HTTP response returned by an addressed model-tile fetcher.
+#[derive(Debug, Clone)]
+pub struct ModelTileAnswer {
+    pub status: u16,
+    pub retry_after: Option<f64>,
+    pub body: Vec<u8>,
+}
+
+type ModelTileFetch = Box<dyn Fn(&str) -> Result<ModelTileAnswer, ArchiveError> + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn addressed_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .max_idle_connections_per_host(4)
+        .user_agent("ImmersiveMap-Android")
+        .build();
+    config.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_retry_after(headers: &ureq::http::HeaderMap) -> Option<f64> {
+    headers
+        .get("Retry-After")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+}
+
+/// Addressed model-tile source fetching individual `{z}/{x}/{y}` tile URLs
+/// directly (skipping PMTiles header/directory range requests entirely).
+pub struct ModelTileAddresses {
+    template: String,
+    fetch: ModelTileFetch,
+}
+
+impl ModelTileAddresses {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(template: impl Into<String>) -> Self {
+        let agent = addressed_http_agent();
+        Self::with_fetch(template, move |url| {
+            let mut response = agent
+                .get(url)
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .call()
+                .map_err(|error| ArchiveError::Unreachable(error.to_string()))?;
+            let status = response.status().as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let mut body = Vec::new();
+            response
+                .body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|error| ArchiveError::Unreachable(error.to_string()))?;
+            Ok(ModelTileAnswer { status, retry_after, body })
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(template: impl Into<String>) -> Self {
+        Self::with_fetch(template, |_| {
+            Err(ArchiveError::Unreachable(
+                "synchronous model-tile fetch is unavailable on wasm32".to_owned(),
+            ))
+        })
+    }
+
+    /// Creates an addressed model-tile source backed by a custom fetcher (for tests).
+    pub fn with_fetch(
+        template: impl Into<String>,
+        fetch: impl Fn(&str) -> Result<ModelTileAnswer, ArchiveError> + Send + Sync + 'static,
+    ) -> Self {
+        Self { template: template.into(), fetch: Box::new(fetch) }
+    }
+
+    pub fn template(&self) -> &str {
+        &self.template
+    }
+
+    /// Disk-cache namespace identity: strips ephemeral signed query strings
+    /// while preserving the versioned tile path.
+    pub fn identity(&self) -> String {
+        self.template
+            .split_once('?')
+            .map_or(self.template.as_str(), |(base, _)| base)
+            .to_owned()
+    }
+
+    /// Resolves `{z}`, `{x}`, and `{y}` in the template, preserving any signed query string verbatim.
+    pub fn url(&self, z: u8, x: u32, y: u32) -> String {
+        format_tile_url(&self.template, z, x, y)
+    }
+
+    /// Fetches and inflates (if gzipped) one addressed model tile.
+    pub fn tile(&self, z: u8, x: u32, y: u32) -> Result<FetchOutcome, ArchiveError> {
+        let url = self.url(z, x, y);
+        let answer = (self.fetch)(&url)?;
+        interpret_addressed_response(&url, answer.status, answer.retry_after, answer.body)
+    }
 }
 
 fn inflate_as(bytes: Vec<u8>, compression: Compression) -> Result<Vec<u8>, ArchiveError> {
@@ -257,8 +414,17 @@ impl ModelTileDiskCache {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+enum NativeModelSource {
+    Archive(ModelTileArchive),
+    Addresses(ModelTileAddresses),
+}
+
 #[cfg(target_arch = "wasm32")]
 enum WasmModelSource {
+    Addresses {
+        template: String,
+    },
     Remote {
         url: String,
         index: Arc<Mutex<Option<crate::wasm_fetch::WasmPmTilesIndex>>>,
@@ -267,10 +433,11 @@ enum WasmModelSource {
     Unsupported(String),
 }
 
-/// Thread-safe source combining a `ModelTileArchive` with an optional disk cache.
+/// Thread-safe source combining a PMTiles archive or addressed `{z}/{x}/{y}`
+/// tile source with an optional disk cache.
 pub struct ModelTileSource {
     #[cfg(not(target_arch = "wasm32"))]
-    archive: ModelTileArchive,
+    backend: NativeModelSource,
     #[cfg(not(target_arch = "wasm32"))]
     cache: Option<ModelTileDiskCache>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -292,22 +459,36 @@ impl ModelTileSource {
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let archive = ModelTileArchive::from_location(location);
+            let (backend, identity) = match location {
+                ModelArchiveLocation::Url(url) if is_tile_url_template(url) => {
+                    let addresses = ModelTileAddresses::new(url.clone());
+                    let identity = addresses.identity();
+                    (NativeModelSource::Addresses(addresses), identity)
+                }
+                _ => {
+                    let archive = ModelTileArchive::from_location(location);
+                    let identity = archive.identity();
+                    (NativeModelSource::Archive(archive), identity)
+                }
+            };
             let cache = if disk_cache_bytes > 0 {
                 cache_dir.and_then(|dir| {
-                    ModelTileDiskCache::open(dir, cache_subdir, &archive.identity(), disk_cache_bytes)
+                    ModelTileDiskCache::open(dir, cache_subdir, &identity, disk_cache_bytes)
                         .map_err(|why| log::warn!("no model-tile disk cache in {}: {why}", dir.display()))
                         .ok()
                 })
             } else {
                 None
             };
-            Self { archive, cache, cache_checked: Once::new() }
+            Self { backend, cache, cache_checked: Once::new() }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (cache_dir, cache_subdir, disk_cache_bytes);
             let wasm = match location {
+                ModelArchiveLocation::Url(url) if is_tile_url_template(url) => {
+                    WasmModelSource::Addresses { template: url.clone() }
+                }
                 ModelArchiveLocation::Url(url) => WasmModelSource::Remote {
                     url: url.clone(),
                     index: Arc::new(Mutex::new(None)),
@@ -324,30 +505,83 @@ impl ModelTileSource {
         }
     }
 
+    /// Creates a native `ModelTileSource` backed by an explicit [`ModelTileAddresses`]
+    /// (useful for injecting custom fetchers in tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_addresses(
+        addresses: ModelTileAddresses,
+        cache_dir: Option<&Path>,
+        cache_subdir: &str,
+        disk_cache_bytes: u64,
+    ) -> Self {
+        let identity = addresses.identity();
+        let cache = if disk_cache_bytes > 0 {
+            cache_dir.and_then(|dir| {
+                ModelTileDiskCache::open(dir, cache_subdir, &identity, disk_cache_bytes)
+                    .map_err(|why| log::warn!("no model-tile disk cache in {}: {why}", dir.display()))
+                    .ok()
+            })
+        } else {
+            None
+        };
+        Self { backend: NativeModelSource::Addresses(addresses), cache, cache_checked: Once::new() }
+    }
+
+    /// Returns `true` when this source fetches addressed `{z}/{x}/{y}` tile URLs
+    /// directly instead of reading a PMTiles archive.
+    pub fn is_addressed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self.backend, NativeModelSource::Addresses(_))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            matches!(self.wasm, WasmModelSource::Addresses { .. })
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tile_bytes(&self, tile: ModelTileId) -> Result<FetchOutcome, ArchiveError> {
         let Ok(z) = u8::try_from(tile.z) else {
             return Ok(FetchOutcome::ZoomMissing);
         };
-        // Open header first if possible so cache version reflects latest ETag/mtime.
-        if self.cache.is_some() && self.archive.open().is_ok() {
-            if let Some(cache) = &self.cache {
-                self.cache_checked.call_once(|| cache.check_version(&self.archive.version()));
+        match &self.backend {
+            NativeModelSource::Archive(archive) => {
+                // Open header first if possible so cache version reflects latest ETag/mtime.
+                if self.cache.is_some() && archive.open().is_ok() {
+                    if let Some(cache) = &self.cache {
+                        self.cache_checked.call_once(|| cache.check_version(&archive.version()));
+                    }
+                }
+                if let Some(cache) = &self.cache {
+                    if let Some(bytes) = cache.get(tile) {
+                        return Ok(FetchOutcome::Tile { bytes, from_disk: true });
+                    }
+                }
+                let outcome = archive.tile(z, tile.x, tile.y)?;
+                if let FetchOutcome::Tile { ref bytes, .. } = outcome {
+                    if let Some(cache) = &self.cache {
+                        self.cache_checked.call_once(|| cache.check_version(&archive.version()));
+                        cache.put(tile, bytes);
+                    }
+                }
+                Ok(outcome)
+            }
+            NativeModelSource::Addresses(addresses) => {
+                if let Some(cache) = &self.cache {
+                    if let Some(bytes) = cache.get(tile) {
+                        return Ok(FetchOutcome::Tile { bytes, from_disk: true });
+                    }
+                }
+                let outcome = addresses.tile(z, tile.x, tile.y)?;
+                if let FetchOutcome::Tile { ref bytes, .. } = outcome {
+                    if let Some(cache) = &self.cache {
+                        cache.put(tile, bytes);
+                    }
+                }
+                Ok(outcome)
             }
         }
-        if let Some(cache) = &self.cache {
-            if let Some(bytes) = cache.get(tile) {
-                return Ok(FetchOutcome::Tile { bytes, from_disk: true });
-            }
-        }
-        let outcome = self.archive.tile(z, tile.x, tile.y)?;
-        if let FetchOutcome::Tile { ref bytes, .. } = outcome {
-            if let Some(cache) = &self.cache {
-                self.cache_checked.call_once(|| cache.check_version(&self.archive.version()));
-                cache.put(tile, bytes);
-            }
-        }
-        Ok(outcome)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -356,6 +590,13 @@ impl ModelTileSource {
             return Ok(FetchOutcome::ZoomMissing);
         };
         match &self.wasm {
+            WasmModelSource::Addresses { template } => {
+                let url = format_tile_url(template, z, tile.x, tile.y);
+                let resp = crate::wasm_fetch::fetch_bytes(&url, None)
+                    .await
+                    .map_err(ArchiveError::Unreachable)?;
+                interpret_addressed_response(&url, resp.status, resp.retry_after, resp.body)
+            }
             WasmModelSource::Remote { url, index } => {
                 match crate::wasm_fetch::fetch_pmtiles_tile(url, index, ArchiveContents::ModelTiles, z, tile.x, tile.y).await? {
                     crate::wasm_fetch::WasmPmTilesOutcome::Tile(bytes) => Ok(FetchOutcome::Tile { bytes, from_disk: false }),
@@ -458,6 +699,157 @@ mod tests {
         assert_eq!(c1.get(tile).as_deref(), Some(b"payload-a".as_slice()));
         assert_eq!(c2.get(tile).as_deref(), Some(b"payload-b".as_slice()));
         assert_eq!(c_lmk.get(tile).as_deref(), Some(b"payload-landmark".as_slice()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const SIGNED_MODEL_TEMPLATE: &str = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=eyJTdGF0ZW1lbnQiOltdfQ__&Signature=abc~def-123_&Key-Pair-Id=K2JCJMDEHXQW5F";
+    const SIGNED_LANDMARK_TEMPLATE: &str = "https://assets.endure.health/tiles/landmarks/v7/{z}/{x}/{y}.tile?Policy=eyJTdGF0ZW1lbnQiOltdfQ__&Signature=lmk~sig-456_&Key-Pair-Id=K2JCJMDEHXQW5F";
+    const SIGNED_PMTILES_URL: &str = "https://assets.endure.health/models/models.pmtiles?Policy=eyJTdGF0ZW1lbnQiOltdfQ__&Signature=abc~def-123_&Key-Pair-Id=K2JCJMDEHXQW5F";
+
+    #[test]
+    fn template_detection_distinguishes_addressed_tiles_from_pmtiles() {
+        assert!(is_tile_url_template(SIGNED_MODEL_TEMPLATE));
+        assert!(is_tile_url_template(SIGNED_LANDMARK_TEMPLATE));
+        assert!(is_tile_url_template("https://cdn.example.com/v7/{z}/{x}/{y}.tile"));
+
+        assert!(!is_tile_url_template(SIGNED_PMTILES_URL));
+        assert!(!is_tile_url_template("https://assets.endure.health/models/landmarks.pmtiles"));
+        assert!(!is_tile_url_template("https://cdn.example.com/v7/{z}/{x}.tile"));
+        assert!(!is_tile_url_template("https://cdn.example.com/v7/{x}/{y}.tile"));
+        assert!(!is_tile_url_template("https://cdn.example.com/v7/{z}/{y}.tile"));
+
+        let addressed_models = ModelTileSource::new(&ModelArchiveLocation::from_url_or_path(SIGNED_MODEL_TEMPLATE), None, 0);
+        assert!(addressed_models.is_addressed());
+        let addressed_landmarks = ModelTileSource::new(&ModelArchiveLocation::from_url_or_path(SIGNED_LANDMARK_TEMPLATE), None, 0);
+        assert!(addressed_landmarks.is_addressed());
+        let pmtiles_source = ModelTileSource::new(&ModelArchiveLocation::from_url_or_path(SIGNED_PMTILES_URL), None, 0);
+        assert!(!pmtiles_source.is_addressed());
+    }
+
+    #[test]
+    fn addressed_tile_preserves_signed_cloudfront_query_string_verbatim() {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let log = requested.clone();
+        let addresses = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, move |url| {
+            log.lock().expect("not poisoned").push(url.to_owned());
+            Ok(ModelTileAnswer { status: 204, retry_after: None, body: Vec::new() })
+        });
+
+        assert!(matches!(addresses.tile(14, 4825, 6156).unwrap(), FetchOutcome::Missing));
+        assert_eq!(
+            *requested.lock().expect("not poisoned"),
+            vec![
+                "https://assets.endure.health/tiles/models/v7/14/4825/6156.tile?Policy=eyJTdGF0ZW1lbnQiOltdfQ__&Signature=abc~def-123_&Key-Pair-Id=K2JCJMDEHXQW5F"
+            ]
+        );
+        // Cache identity strips rotating signed query params while keeping the versioned path.
+        assert_eq!(addresses.identity(), "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile");
+    }
+
+    #[test]
+    fn addressed_tile_handles_204_empty_raw_and_gzipped_immt() {
+        use std::io::Write;
+
+        let immt_payload = b"IMMT\x06\x00\x00\x00sample-model-tile-bytes".to_vec();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&immt_payload).expect("gzip encode");
+        let gzipped_immt = encoder.finish().expect("gzip finish");
+        assert!(gzipped_immt.starts_with(&[0x1f, 0x8b]));
+
+        // 204 -> Missing
+        let src_204 = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, |_| {
+            Ok(ModelTileAnswer { status: 204, retry_after: None, body: Vec::new() })
+        });
+        assert!(matches!(src_204.tile(14, 10, 20).unwrap(), FetchOutcome::Missing));
+
+        // 200 + empty body -> Missing
+        let src_empty = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, |_| {
+            Ok(ModelTileAnswer { status: 200, retry_after: None, body: Vec::new() })
+        });
+        assert!(matches!(src_empty.tile(14, 10, 20).unwrap(), FetchOutcome::Missing));
+
+        // 200 + raw IMMT -> Tile with exact bytes
+        let raw_clone = immt_payload.clone();
+        let src_raw = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, move |_| {
+            Ok(ModelTileAnswer { status: 200, retry_after: None, body: raw_clone.clone() })
+        });
+        match src_raw.tile(15, 20, 40).unwrap() {
+            FetchOutcome::Tile { bytes, from_disk: false } => assert_eq!(bytes, immt_payload),
+            other => panic!("expected raw Tile, got {other:?}"),
+        }
+
+        // 200 + gzipped IMMT -> inflated Tile with exact bytes
+        let gz_clone = gzipped_immt.clone();
+        let src_gz = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, move |_| {
+            Ok(ModelTileAnswer { status: 200, retry_after: None, body: gz_clone.clone() })
+        });
+        match src_gz.tile(16, 40, 80).unwrap() {
+            FetchOutcome::Tile { bytes, from_disk: false } => assert_eq!(bytes, immt_payload),
+            other => panic!("expected inflated Tile, got {other:?}"),
+        }
+
+        // 200 + corrupt gzip -> loud Unreadable error
+        let src_bad_gz = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, |_| {
+            Ok(ModelTileAnswer { status: 200, retry_after: None, body: vec![0x1f, 0x8b, 0xff, 0x00] })
+        });
+        assert!(matches!(src_bad_gz.tile(14, 1, 2), Err(ArchiveError::Unreadable(_))));
+    }
+
+    #[test]
+    fn addressed_tile_fails_loudly_on_403_404_500_and_network_errors() {
+        for status in [403u16, 404, 429, 500, 503] {
+            let retry_after = if status == 429 { Some(12.0) } else { None };
+            let src = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, move |_| {
+                Ok(ModelTileAnswer { status, retry_after, body: b"error".to_vec() })
+            });
+            let err = src.tile(14, 100, 200).expect_err("non-200/204 must fail loudly");
+            match err {
+                ArchiveError::Refused { status: got, retry_after: got_ra, what } => {
+                    assert_eq!(got, status);
+                    assert_eq!(got_ra, retry_after);
+                    assert!(what.contains(&status.to_string()), "error message should include status: {what}");
+                }
+                other => panic!("expected ArchiveError::Refused for {status}, got {other:?}"),
+            }
+        }
+
+        let src_net = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, |_| {
+            Err(ArchiveError::Unreachable("connection reset".to_owned()))
+        });
+        assert!(matches!(src_net.tile(14, 100, 200), Err(ArchiveError::Unreachable(_))));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn addressed_model_tile_source_caches_tiles_on_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "immersive-addressed-model-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_clone = fetches.clone();
+        let addresses = ModelTileAddresses::with_fetch(SIGNED_MODEL_TEMPLATE, move |_| {
+            fetches_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelTileAnswer { status: 200, retry_after: None, body: b"IMMT-cached".to_vec() })
+        });
+        let source = ModelTileSource::from_addresses(addresses, Some(&root), "immersivemap-model-tiles", 1 << 20);
+        let tile = ModelTileId::new(14, 4825, 6156);
+
+        match source.tile_bytes(tile).unwrap() {
+            FetchOutcome::Tile { bytes, from_disk: false } => assert_eq!(bytes, b"IMMT-cached"),
+            other => panic!("expected network Tile, got {other:?}"),
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Second fetch must hit disk cache with zero additional HTTP requests.
+        match source.tile_bytes(tile).unwrap() {
+            FetchOutcome::Tile { bytes, from_disk: true } => assert_eq!(bytes, b"IMMT-cached"),
+            other => panic!("expected cached Tile, got {other:?}"),
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

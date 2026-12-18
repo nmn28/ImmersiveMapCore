@@ -81,7 +81,7 @@ fn the_example_file_is_what_this_crate_writes() {
 fn a_file_that_leaves_a_setting_out_is_refused() {
     match read(&write(&StyleFile::new("0.5.0"))) {
         Err(ReadError::Invalid(problems)) => {
-            assert_eq!(problems.len(), 15, "{problems:?}");
+            assert_eq!(problems.len(), 16, "{problems:?}");
             assert_eq!(problems[0].to_string(), "renderLoop: missing: a file holds every setting");
         }
         other => panic!("expected a refusal, got {other:?}"),
@@ -250,7 +250,8 @@ fn the_schema_table_has_every_group_with_keys_and_ranges() {
             "debug",
             "controls",
             "modelArchive",
-            "tileGrid"
+            "tileGrid",
+            "buildingTiles"
         ]
     );
     let network = table["messages"]["NetworkSettings"]["fields"]

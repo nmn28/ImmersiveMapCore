@@ -63,6 +63,10 @@ message Settings {
   // `ImmersiveMapTileGridController` is attached (`ImmersiveMap.tileGrid`).
   // See `TileGridSettings`.
   optional TileGridSettings tile_grid = 15;
+  // The tiles the map's buildings come from at zoom 14 and deeper, apart
+  // from the map's own tiles, and how they load. With no source named the
+  // map draws no building there. See `BuildingTilesSettings`.
+  optional BuildingTilesSettings building_tiles = 16;
 }
 
 message RenderLoopSettings {
@@ -2400,16 +2404,13 @@ message ModelArchiveSettings {
   // kilometres away as if it were a hundred metres closer. Its place on the
   // screen does not change, only what it covers and is covered by.
   //
-  // It puts a model over the map's own building it stands in for where the
-  // map could not leave that building out, as in the map tiles whose
-  // buildings are merged into groups: the building reaches a little out of
-  // the model, by less than the bias takes the model forward. A building
-  // standing well in front of the model is nearer than that and still covers
-  // it. The cost of a larger share is a model showing over a neighbour that
-  // stands right before it, a tree in front of a wall among them. Zero draws
-  // a model where it stands. The day's file has 0.05 at zoom 14, the models'
-  // zoom, falling to 0.01 by zoom 15.5, where the tiles carry every building
-  // apart and the map leaves the ones the models stand in for out. Every stop is kept within
+  // The building a model stands in for is not drawn while the model is
+  // (`BuildingTilesSettings`), so the day's file has zero: a model is drawn
+  // where it stands. A share above zero puts a model over a building that
+  // names no model and reaches a little into it. A building standing well
+  // in front of the model still covers it. The cost of a larger share is a
+  // model showing over a neighbour that stands right before it, a tree in
+  // front of a wall among them. Every stop is kept within
   // 0...`maximumModelDepthBias`. Applies live.
   optional ZoomCurve depth_bias = 6;
   // The camera zoom the models draw from, at the lightest level of detail.
@@ -2433,6 +2434,50 @@ message ModelArchiveSettings {
   // would otherwise swap the two levels with every small move. Zero swaps
   // at the zoom itself, both ways. 0.15 in the day's file. Applies live.
   optional double detail_switch_margin = 10;
+}
+
+// Where the map's buildings come from: tiles of their own, zooms 14 and 15,
+// asked for apart from the map's tiles and from the models'. At those zooms
+// and deeper the buildings of the map's own tiles are never drawn, so with
+// neither address named the map stands no building there. Under zoom 14 the
+// map's tiles still paint theirs flat.
+//
+// A tile is MVT with one layer, `buildings`, of polygons: `kind`
+// (`building` or `building_part`), `height` and `min_height` in metres, and
+// `model`, the id of the model that stands in for the building
+// (`ModelArchiveSettings`). While a model is drawn no building with its id
+// is, and in every other case the building is drawn as any other.
+message BuildingTilesSettings {
+  // The tiles by address: a URL over HTTP(S) with `{z}`, `{x}` and `{y}` in
+  // it, in the XYZ scheme. Null, for none. Read unless `archiveURL` names
+  // an archive. HTTP 204 is a tile with no buildings. A tile may change
+  // under its address: each is kept on disk with its ETag, and a session
+  // asks the host once whether it has. A query string is sent as written,
+  // so a key can live there.
+  oneof tile_url_template {
+    option (nullable) = true;
+    option (key) = "tileURLTemplate";
+    google.protobuf.NullValue tile_url_template_null = 1;
+    string tile_url_template_value = 2;
+  }
+  // The tiles as one PMTiles v3 archive, over HTTP(S) range requests or a
+  // file on the device, for a map with no network, in place of tiles by
+  // address. Null, for none.
+  oneof archive_url {
+    option (nullable) = true;
+    option (key) = "archiveURL";
+    google.protobuf.NullValue archive_url_null = 3;
+    string archive_url_value = 4;
+  }
+  // HTTP header fields added to every request, for credentials that travel as headers.
+  optional StringMap request_headers = 5;
+  // The GPU memory the loaded building tiles may hold. The tiles in view
+  // stay whatever they cost. The ones left behind stay too, for a quick
+  // return, until the total passes this budget, and then the longest unused
+  // go first.
+  optional double memory_budget_in_bytes = 6 [(range) = { min: 0 }];
+  // The byte quota of the building tiles kept on disk, where a tile seen before comes back from without the network.
+  optional double disk_cache_size_in_bytes = 7 [(range) = { min: 0 }];
 }
 
 // The tile grid: the borders of the XYZ tiles drawn over the map, the

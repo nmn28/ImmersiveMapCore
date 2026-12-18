@@ -635,6 +635,7 @@ mod tests {
                     draw_height: 768.0,
                     forced_surface: None,
                     relief_heights: None,
+                    center_offset_ndc: [0.0, 0.0],
                 };
                 let view = frame_view.resolve(&view_settings, &input).expect("valid view");
                 let wupm = world_units_per_meter(lat_deg.to_radians(), view.presentation.flat.render_map_size);

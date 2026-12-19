@@ -42,6 +42,8 @@ pub enum BasemapColor {
     Aeroway,
     /// The faint green of a protected area over the land.
     ProtectedArea,
+    /// A paved pedestrian plaza, square, or bridge deck distinct from raw land.
+    Pedestrian,
     /// A class of the raster-derived land cover, blended toward the grass
     /// by a step of `VEGETATION_BLEND_AMOUNTS`.
     Vegetation(Vegetation, usize),
@@ -364,6 +366,7 @@ impl BasemapColor {
                 Wetland,
                 Aeroway,
                 ProtectedArea,
+                Pedestrian,
             ];
             for vegetation in self::Vegetation::ALL {
                 for step in 0..Self::VEGETATION_BLEND_AMOUNTS.len() {
@@ -445,6 +448,7 @@ impl BasemapColor {
             BasemapColor::Wetland => plain(&layers.wetland),
             BasemapColor::Aeroway => plain(&layers.aeroway),
             BasemapColor::ProtectedArea => PaletteColor::blended(layers.land.clone(), layers.grass.clone(), 0.25),
+            BasemapColor::Pedestrian => PaletteColor::new(layers.land.map(plaza_tone)),
             BasemapColor::Vegetation(vegetation, step) => {
                 let amount = Self::VEGETATION_BLEND_AMOUNTS[step.min(Self::VEGETATION_BLEND_AMOUNTS.len() - 1)];
                 let (own, amount) = match vegetation {
@@ -537,6 +541,17 @@ pub fn shield_appearance(look: &RouteShieldLook, slot: usize) -> RouteShieldAppe
 /// `color` at the tunnel opacity, under its own alpha.
 pub fn tunnel_tone(color: Float4) -> Float4 {
     [color[0], color[1], color[2], color[3] * ProtomapsBasemapDefaultMapStyle::TUNNEL_FILL_OPACITY]
+}
+
+/// Subtle paved plaza tone derived from `land` so pedestrian squares read distinctly
+/// from bare land in both light and dark themes.
+pub fn plaza_tone(land: Float4) -> Float4 {
+    let luma = 0.2126 * land[0] + 0.7152 * land[1] + 0.0722 * land[2];
+    if luma < 0.35 {
+        [(land[0] + 0.058).min(1.0), (land[1] + 0.058).min(1.0), (land[2] + 0.066).min(1.0), land[3]]
+    } else {
+        [(land[0] - 0.045).max(0.0), (land[1] - 0.048).max(0.0), (land[2] - 0.055).max(0.0), land[3]]
+    }
 }
 
 /// The boundary tone moved toward white by `amount`, its alpha scaled by

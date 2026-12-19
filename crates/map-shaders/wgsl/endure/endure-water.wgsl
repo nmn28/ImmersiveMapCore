@@ -123,6 +123,19 @@ fn ggxGlint(n: vec3f, v: vec3f, l: vec3f, roughness: f32) -> f32 {
     return d * ndl;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return vec3f(
+        srgb_to_linear_channel(c.r),
+        srgb_to_linear_channel(c.g),
+        srgb_to_linear_channel(c.b),
+    );
+}
+
 fn linear_to_srgb_channel(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
@@ -145,9 +158,10 @@ fn vs_main(in: WaterVertexIn) -> WaterVertexOut {
         let tileUv = saturate(vec2f(in.pos.x / tileSizeM, 1.0 - in.pos.y / tileSizeM));
         let dispUv = waterRelief.subrect.xy + tileUv * waterRelief.subrect.z;
         let rawM = textureSampleLevel(waterReliefHeights, waterReliefSampler, dispUv, 0.0).r;
+        let isWaterOrPoolTrim = (matId == 16u || matId == 17u || matId == 39u || matId == 40u || matId == 41u || matId == 43u || matId == 44u);
         let isOcean = (matId == 40u || matId == 41u);
         let groundM = select(rawM, max(rawM, 0.0), isOcean);
-        let clearanceM = select(0.30, 0.58, isOcean);
+        let clearanceM = select(0.04, select(0.30, 0.58, isOcean), isWaterOrPoolTrim);
         let liftWorldZ = (groundM - waterRelief.frame.y) * waterRelief.frame.z * waterRelief.frame.x;
         worldPos4.z += liftWorldZ + clearanceM * tile.originMetres.z;
     }
@@ -180,18 +194,14 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     let camDist = distWorld * metersPerUnit;
     let outerFeather = 1.0 - smoothstep(540.0, 860.0, camDist);
 
-    // Matte architectural stone coping (43) & ceramic pool tile (44):
-    // solid opaque shading from linear in.baseColor + worldNormal with directional sun,
-    // hemisphere ambient, subtle night readability floor, distance fog, and outer feather
-    // (no wave ripples, refraction, Fresnel reflection, or ice).
-    if (in.materialId == 43u || in.materialId == 44u) {
+    // Strictly water materials: Lake (16), Pool (17), River (39), Ocean (40/41).
+    // All other materials (PoolCoping 43, PoolTile 44, Grass 8, Park 9, Scrub 12,
+    // Sidewalk 18, Kerb 19, MarkingWhite 21, MarkingYellow 22, Garden 45, Flowerbed 46,
+    // Plaza 47) route into the matte non-rippling ground-detail branch.
+    let isWater = (in.materialId == 16u || in.materialId == 17u || in.materialId == 39u || in.materialId == 40u || in.materialId == 41u);
+    if (!isWater) {
         let n = normalize(in.worldNormal);
         var albedo = in.baseColor;
-
-        let upMask = smoothstep(0.45, 0.85, n.z);
-        let snowFactor = select(0.0, clamp(snowDepth * upMask * 0.90, 0.0, 0.85), in.materialId == 43u);
-        albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
-        albedo *= (1.0 - 0.14 * wetness * (1.0 - snowFactor));
 
         let ndotl = max(dot(n, sunDir), 0.0);
         let hemi = 0.55 + 0.45 * n.z;
@@ -199,14 +209,66 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
         let ambient = env.ambientColorAndHour.rgb * hemi;
         let flash = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(n.z, 0.0));
 
-        let dayLit = albedo * (ambient + direct + flash);
+        var litLinear = vec3f(0.0);
+        if (in.materialId == 43u || in.materialId == 44u) {
+            // PoolCoping (43) & PoolTile (44): unchanged architectural pool trim shading.
+            let upMask = smoothstep(0.45, 0.85, n.z);
+            let snowFactor = select(0.0, clamp(snowDepth * upMask * 0.90, 0.0, 0.85), in.materialId == 43u);
+            albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
+            albedo *= (1.0 - 0.14 * wetness * (1.0 - snowFactor));
 
-        let nightFill = mix(vec3f(0.48, 0.55, 0.68), vec3f(0.76, 0.82, 0.92), hemi * 0.65 + ndotl * 0.35);
-        let nightLight = max(ambient + direct, nightFill * 0.65) + flash;
-        let nightAlbedo = mix(albedo * vec3f(0.28, 0.33, 0.44), vec3f(0.08, 0.11, 0.17), 0.20);
-        let nightLit = nightAlbedo * nightLight;
+            let dayLit = albedo * (ambient + direct + flash);
+            let nightFill = mix(vec3f(0.48, 0.55, 0.68), vec3f(0.76, 0.82, 0.92), hemi * 0.65 + ndotl * 0.35);
+            let nightLight = max(ambient + direct, nightFill * 0.65) + flash;
+            let nightAlbedo = mix(albedo * vec3f(0.28, 0.33, 0.44), vec3f(0.08, 0.11, 0.17), 0.20);
+            let nightLit = nightAlbedo * nightLight;
+            litLinear = mix(dayLit, nightLit, uNight);
+        } else if (in.materialId == 21u || in.materialId == 22u) {
+            // Crisp road paint markings: MarkingWhite (21) & MarkingYellow (22).
+            // Dimmed (not removed) at night so markings read clearly against dark asphalt without bloom.
+            albedo *= (1.0 - 0.08 * wetness);
+            let dayLit = albedo * (ambient + direct + flash);
+            let nightTintSrgb = select(vec3f(0.50, 0.46, 0.34), vec3f(0.46, 0.48, 0.54), in.materialId == 21u);
+            let nightLit = albedo * srgb_to_linear(nightTintSrgb) + albedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
+        } else if (in.materialId == 18u || in.materialId == 19u) {
+            // Sidewalk (18) & 15cm Kerb (19): warm stone by day, distinct readable slate-stone at night.
+            let upMask = smoothstep(0.45, 0.85, n.z);
+            let snowFactor = clamp(snowDepth * upMask * 0.75, 0.0, 0.70);
+            albedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor);
+            albedo *= (1.0 - 0.14 * wetness * (1.0 - snowFactor));
+            let dayLit = albedo * (ambient + direct + flash);
+            let kerbLift = select(1.0, 1.12, in.materialId == 19u);
+            let nightLit = albedo * srgb_to_linear(vec3f(0.24, 0.26, 0.30)) * kerbLift * (0.88 + 0.12 * max(n.z, 0.0)) + albedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
+        } else {
+            // Ground-detail landcover fills: Grass (8), Park (9), Scrub (12),
+            // Garden (45), Flowerbed (46), Plaza (47).
+            let upMask = smoothstep(0.45, 0.85, n.z);
+            let snowFactor = clamp(snowDepth * upMask * 0.85, 0.0, 0.80);
+            let dayAlbedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor) * (1.0 - 0.12 * wetness * (1.0 - snowFactor));
+            let dayLit = dayAlbedo * (ambient + direct + flash);
 
-        let litLinear = mix(dayLit, nightLit, uNight);
+            var nightTargetSrgb = vec3f(0.165, 0.176, 0.208); // Plaza (47) #2a2d35 default
+            if (in.materialId == 8u) {
+                nightTargetSrgb = vec3f(31.0, 58.0, 42.0) / 255.0; // Grass #1f3a2a
+            } else if (in.materialId == 9u) {
+                nightTargetSrgb = vec3f(28.0, 52.0, 38.0) / 255.0; // Park #1c3426
+            } else if (in.materialId == 12u) {
+                nightTargetSrgb = vec3f(33.0, 51.0, 37.0) / 255.0; // Scrub #213325
+            } else if (in.materialId == 45u) {
+                nightTargetSrgb = vec3f(34.0, 66.0, 45.0) / 255.0; // Garden #22422d
+            } else if (in.materialId == 46u) {
+                nightTargetSrgb = vec3f(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
+            } else if (in.materialId == 47u) {
+                nightTargetSrgb = vec3f(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
+            }
+            var nightLinear = srgb_to_linear(nightTargetSrgb) * (0.92 + 0.08 * hemi);
+            nightLinear = mix(nightLinear, srgb_to_linear(vec3f(0.24, 0.29, 0.38)), snowFactor * 0.65);
+            let nightLit = nightLinear + dayAlbedo * flash;
+            litLinear = mix(dayLit, nightLit, uNight);
+        }
+
         let fogged = endureDistanceFog(linear_to_srgb(litLinear), camDist, env);
         return vec4f(fogged, outerFeather);
     }

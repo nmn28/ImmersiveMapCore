@@ -555,6 +555,7 @@ struct GroundWaterTile {
     cached_terrain_key: Option<(TileKey, u64)>,
     cached_center_lift_world_z: f64,
     local_aabb: Option<([f32; 3], [f32; 3])>,
+    has_animated_water: bool,
     byte_size: u64,
     _alloc_guard: GpuAllocGuard,
 }
@@ -2500,6 +2501,9 @@ impl EndureWorldSubsystem {
             + TILE_UNIFORM_BYTES
             + ENDURE_SURFACE_RELIEF_UNIFORM_BYTES;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_WATER_VERTEX_FLOATS);
+        let has_animated_water = vertices
+            .chunks_exact(ENDURE_WATER_VERTEX_FLOATS)
+            .any(|v| matches!((v[9].max(0.0) + 0.5) as u32, 16 | 17 | 39 | 40 | 41));
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 4, 0);
         self.water_tiles.insert(
             key,
@@ -2516,6 +2520,7 @@ impl EndureWorldSubsystem {
                 cached_terrain_key: None,
                 cached_center_lift_world_z: 0.0,
                 local_aabb,
+                has_animated_water,
                 byte_size,
                 _alloc_guard: alloc_guard,
             },
@@ -3089,7 +3094,7 @@ impl EndureWorldSubsystem {
     /// or draped route glow) exist. Used by the 3-tier render-on-demand policy (20 fps idle -> 0 fps after 10 s).
     pub fn has_ambient_animation(&self) -> bool {
         self.weather.is_animating()
-            || !self.water_tiles.is_empty()
+            || self.water_tiles.values().any(|t| t.has_animated_water)
             || self.instanced_batches.values().any(|b| b.has_wind)
             || !self.routes.is_empty()
     }

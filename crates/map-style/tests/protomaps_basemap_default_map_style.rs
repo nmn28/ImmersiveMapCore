@@ -205,7 +205,10 @@ fn bridge_deck_draws_above_the_water() {
         assert!(deck.key() > ferry.key(), "{class} hides the ferry routes under the bridge");
         let fill = deck.fill_style().expect("a deck is a fill");
         assert!(fill.draws_among_ground_lines, "{class} draws with the lines it covers");
-        assert_eq!(color(&style, &deck), style.theme.layers.land.value(STREETS));
+        assert_eq!(
+            color(&style, &deck),
+            map_style::style::default::palette::plaza_tone(style.theme.layers.land.value(STREETS)),
+        );
         assert_eq!(kind(&style, "landuse", class, 10).key(), deck.key(), "{class} draws on the coarser tiles too");
     }
 }

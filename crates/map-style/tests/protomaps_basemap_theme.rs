@@ -32,7 +32,7 @@ fn the_fingerprints_are_the_engines() {
     assert_eq!(day.with_road_metrics(|metrics| metrics.draws_casing = true).cache_fingerprint(), 1993040053);
     assert_eq!(day.with_layers(|layers| layers.biomes.maximum_tile_zoom = -1).cache_fingerprint(), 3133320012);
     assert_eq!(recoloured.cache_fingerprint(), 2723194313);
-    assert_eq!(ProtomapsBasemapDefaultMapStyle::new(day.clone()).palette().layout_fingerprint(), 1460335635);
+    assert_eq!(ProtomapsBasemapDefaultMapStyle::new(day.clone()).palette().layout_fingerprint(), 1185780157);
 }
 
 /// What the tiles are prepared by changes the disk-cache identity: the

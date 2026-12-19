@@ -330,12 +330,11 @@ impl ProtomapsBasemapDefaultMapStyle {
             // The basemap ships a bridge's deck (`man_made=bridge`) as a
             // `pedestrian` area, the same kind as a paved square. The deck
             // lies over the river, so it draws above the water, its waterway
-            // lines and the ferry routes, in the land tone, under the roads
-            // it carries. A square on land in the land tone reads as the
-            // ground it is.
+            // lines and the ferry routes, in a subtle paved plaza tone
+            // distinct from bare land, under the roads it carries.
             Some("pedestrian" | "pier") => FeatureStyle::Fill(FillStyle {
                 draws_among_ground_lines: true,
-                ..self.fill(Self::BRIDGE_DECK_KEY, BasemapColor::Land)
+                ..self.fill(Self::BRIDGE_DECK_KEY, BasemapColor::Pedestrian)
             }),
             // Everything else the basemap ships (retail, construction, a
             // platform, a kindergarten, a stadium, a marina, `other`) is

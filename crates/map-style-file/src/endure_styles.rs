@@ -94,22 +94,22 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
                 set_path(&mut root, &["mapStyle", "theme", "layers", "roads", minor], hex_rgba("#ebebeb", 1.0));
             }
             set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "rail"], hex_rgba("#a7b1b3", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "marking"], hex_rgba("#ffffff", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "marking"], hex_rgba("#c6ccd6", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "overviewRoads", "major"], hex_rgba("#ffffff", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "overviewRoads", "minor"], hex_rgba("#ebebeb", 1.0));
         }
 
         EndureStylePreset::Dark => {
             // Earth, water, parks/greenery, sand, urban landuse
-            set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#1f1f1f", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#31353f", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "wood"], hex_rgba("#202121", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "grass"], hex_rgba("#222323", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "wetland"], hex_rgba("#192a24", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "farmland"], hex_rgba("#192a24", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "sand"], hex_rgba("#28282a", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "residential"], hex_rgba("#1f1f1f", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "industrial"], hex_rgba("#222222", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "land"], hex_rgba("#1a1d24", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "water"], hex_rgba("#243447", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "wood"], hex_rgba("#1b3025", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "grass"], hex_rgba("#223b2c", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "wetland"], hex_rgba("#1c3631", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "farmland"], hex_rgba("#233426", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "sand"], hex_rgba("#32302a", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "residential"], hex_rgba("#1f222a", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "industrial"], hex_rgba("#23262f", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "boundary"], hex_rgba("#5b6374", 0.9));
 
             // Buildings
@@ -125,8 +125,8 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
             for minor in ["minor", "service", "path"] {
                 set_path(&mut root, &["mapStyle", "theme", "layers", "roads", minor], hex_rgba("#333333", 1.0));
             }
-            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "rail"], hex_rgba("#000000", 1.0));
-            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "marking"], hex_rgba("#474747", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "rail"], hex_rgba("#525866", 1.0));
+            set_path(&mut root, &["mapStyle", "theme", "layers", "roads", "marking"], hex_rgba("#7c8290", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "overviewRoads", "major"], hex_rgba("#474747", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "overviewRoads", "minor"], hex_rgba("#333333", 1.0));
         }
@@ -259,9 +259,9 @@ mod tests {
                     assert!((water[2].as_f64().unwrap() - 0xea as f64 / 255.0).abs() < 1e-6);
                 }
                 EndureStylePreset::Dark => {
-                    // #1f1f1f -> r ≈ 0.1215, water #31353f -> b ≈ 0.247
-                    assert!((land[0].as_f64().unwrap() - 0x1f as f64 / 255.0).abs() < 1e-6);
-                    assert!((water[2].as_f64().unwrap() - 0x3f as f64 / 255.0).abs() < 1e-6);
+                    // #1a1d24 -> r ≈ 0.102, water #243447 -> b ≈ 0.278
+                    assert!((land[0].as_f64().unwrap() - 0x1a as f64 / 255.0).abs() < 1e-6);
+                    assert!((water[2].as_f64().unwrap() - 0x47 as f64 / 255.0).abs() < 1e-6);
                 }
                 EndureStylePreset::AncientLight => {
                     // #efe5d2 parchment, roads & buildings suppressed

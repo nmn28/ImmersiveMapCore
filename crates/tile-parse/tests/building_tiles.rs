@@ -290,6 +290,24 @@ fn a_model_across_the_quarters_takes_every_piece() {
 }
 
 #[test]
+fn feature_id_ranges_propagate_from_mvt_features() {
+    let raw_osm_id: u64 = 308_145_178;
+    let full_protomaps_id: u64 = (2u64 << 44) | raw_osm_id;
+    let neighbour_id: u64 = 999;
+    let features = [
+        Spec::building(full_protomaps_id, 400, 400, 400, 326),
+        Spec::building(neighbour_id, 1400, 400, 200, 30),
+    ];
+    let parsed = parse(&features, APART).unwrap();
+    let full_runs = parsed.meta.feature_id_ranges.get(&full_protomaps_id).expect("full Protomaps id recorded");
+    let raw_runs = parsed.meta.feature_id_ranges.get(&raw_osm_id).expect("raw 44-bit OSM id recorded");
+    assert_eq!(full_runs, raw_runs);
+    assert_eq!(full_runs.len(), 1);
+    assert!(full_runs[0].1 > full_runs[0].0);
+    assert!(parsed.meta.feature_id_ranges.contains_key(&neighbour_id));
+}
+
+#[test]
 fn the_roofs_keep_every_building_a_model_stands_in_for_or_not() {
     let tile = parse(&[Spec::building(7, 1024, 1024, 512, 100).tag("model", Tag::Text("tower"))], APART).unwrap();
     assert_eq!(tile.roofs.roof_of_label(7, V2::new(1200.0, 1200.0)), 400.0);

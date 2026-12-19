@@ -41,6 +41,9 @@ pub struct BuildingTileMeta {
     /// 32 bits, `index_width`) and the style table (`TilePolygonStyle`).
     pub spans: [ArenaSpan; 3],
     pub model_ranges: ModelRanges,
+    /// Where each building's volumes lie in the indices, keyed by feature / OSM id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_id_ranges: BTreeMap<u64, Vec<IndexRun>>,
     /// Each volume's anchor by its ordinal, the middle of its footprint's
     /// bounds in render space: where the relief lifts it from.
     pub building_anchors: Vec<[f32; 2]>,
@@ -62,6 +65,7 @@ pub struct ExtrudedLayer {
     pub indices: Vec<u32>,
     pub styles: Vec<TilePolygonStyle>,
     pub model_ranges: ModelRanges,
+    pub feature_id_ranges: BTreeMap<u64, Vec<IndexRun>>,
     pub building_anchors: Vec<[f32; 2]>,
     pub quarter_index_starts: Vec<u32>,
 }
@@ -188,11 +192,19 @@ pub fn pack(extruded_by_style: &BTreeMap<u8, Vec<ParsedExtrudedMesh>>, styles: &
                 }
                 let start = out.indices.len() as u32;
                 vertex_count += write_extruded_mesh(&mut out.vertices, &mut out.indices, vertex_count, &mesh.vertices, &mesh.indices, style, ordinal, &mut welded);
+                let end = out.indices.len() as u32;
                 // A mesh is one building's volume and its indices go in as one run: what a model takes out.
                 if let Some(model) = &mesh.model_id
                     && !mesh.indices.is_empty()
                 {
-                    out.model_ranges.entry(model.to_string()).or_default().push((start, out.indices.len() as u32));
+                    out.model_ranges.entry(model.to_string()).or_default().push((start, end));
+                }
+                if mesh.building_id != 0 && !mesh.indices.is_empty() {
+                    out.feature_id_ranges.entry(mesh.building_id).or_default().push((start, end));
+                    let raw_osm_id = mesh.building_id & ((1u64 << 44) - 1);
+                    if raw_osm_id != 0 && raw_osm_id != mesh.building_id {
+                        out.feature_id_ranges.entry(raw_osm_id).or_default().push((start, end));
+                    }
                 }
             }
         }
@@ -216,6 +228,7 @@ pub fn write_building_arena(mesh: ExtrudedLayer, is_flat: bool) -> (Vec<u8>, Bui
         format_version: BUILDING_TILE_FORMAT_VERSION,
         spans: [w.spans[0], w.spans[1], w.spans[2]],
         model_ranges: mesh.model_ranges,
+        feature_id_ranges: mesh.feature_id_ranges,
         building_anchors: mesh.building_anchors,
         quarter_index_starts: mesh.quarter_index_starts,
         is_flat,
@@ -291,6 +304,34 @@ mod tests {
         assert_eq!((meta.spans[0].byte_count, meta.spans[1].index_width), (meta.spans[0].element_count * 12, Some(2)));
         let json = serde_json::to_string(&meta).unwrap();
         assert!(json.contains(r#""modelRanges":{"mall":[["#), "{json}");
+        assert!(!json.contains("featureIdRanges"), "empty featureIdRanges is skipped: {json}");
+        assert_eq!(serde_json::from_str::<BuildingTileMeta>(&json).unwrap(), meta);
+    }
+
+    #[test]
+    fn feature_id_ranges_record_full_protomaps_and_raw_osm_ids() {
+        let raw_osm_id: u64 = 308_145_178;
+        let full_protomaps_id: u64 = (2u64 << 44) | raw_osm_id;
+        let plain_id: u64 = 42;
+
+        let mut b0 = building(100.0, 200.0, 0.0, None, None);
+        b0.building_id = full_protomaps_id;
+        let mut b1 = building(300.0, 400.0, 0.0, None, None);
+        b1.building_id = 0;
+        let mut b2 = building(500.0, 600.0, 0.0, None, None);
+        b2.building_id = plain_id;
+
+        let lengths: Vec<u32> = [&b0, &b1, &b2].iter().map(|m| m.indices.len() as u32).collect();
+        let ex = pack(&BTreeMap::from([(40, vec![b0, b1, b2])]), &styles(), false);
+
+        assert_eq!(ex.feature_id_ranges.get(&full_protomaps_id), Some(&vec![(0, lengths[0])]));
+        assert_eq!(ex.feature_id_ranges.get(&raw_osm_id), Some(&vec![(0, lengths[0])]));
+        assert_eq!(ex.feature_id_ranges.get(&plain_id), Some(&vec![(lengths[0] + lengths[1], lengths[0] + lengths[1] + lengths[2])]));
+        assert!(!ex.feature_id_ranges.contains_key(&0));
+
+        let (_, meta) = write_building_arena(ex, false);
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(json.contains(r#""featureIdRanges":{"#), "{json}");
         assert_eq!(serde_json::from_str::<BuildingTileMeta>(&json).unwrap(), meta);
     }
 }

@@ -31,6 +31,8 @@ pub struct ParsedExtrudedMesh {
     pub model_id: Option<Arc<str>>,
     /// The quarter of its tile the volume stands in, `None` for a tile kept whole.
     pub quarter: Option<usize>,
+    /// The feature / OSM building id of the volume, `0` when none.
+    pub building_id: u64,
 }
 
 /// The smallest radius worth drawing, in tile units: under it the bevel is

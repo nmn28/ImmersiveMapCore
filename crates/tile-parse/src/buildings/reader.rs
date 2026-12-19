@@ -135,6 +135,7 @@ pub fn extruded_meshes(candidates: &[BuildingExtrusionCandidate]) -> (Vec<Buildi
         if let Some(mut mesh) = mesh_builder::build(&c.clipped_exterior, &c.clipped_interiors, &c.roof, c.base_height, c.top_height, c.edge_radius, TILE_EXTENT, c.quarter) {
             mesh.model_id = c.model_id.clone();
             mesh.quarter = c.quarter;
+            mesh.building_id = c.building_id;
             meshes_by_style.entry(c.style_key).or_default().push(mesh);
         }
     }

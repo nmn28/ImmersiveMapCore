@@ -13,7 +13,7 @@
 //! without their runs (`working_layout`). The host makes the buffer and
 //! keeps it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tile_parse::buildings::packing::{IndexRun, ModelRanges};
 use tile_parse::tile::quarters;
@@ -24,6 +24,54 @@ use tile_parse::tile::quarters;
 pub fn index_runs(model_ranges: &ModelRanges, index_count: u32, models: &BTreeSet<String>) -> Option<Vec<IndexRun>> {
     // A tile names a few models and the frame may draw many.
     let mut hidden: Vec<IndexRun> = model_ranges.iter().filter(|(model, _)| models.contains(*model)).flat_map(|(_, ranges)| ranges).copied().collect();
+    if hidden.is_empty() {
+        return None;
+    }
+    hidden.sort_unstable();
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in hidden {
+        if start > cursor {
+            runs.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < index_count {
+        runs.push((cursor, index_count));
+    }
+    Some(runs)
+}
+
+/// The runs of a tile's `index_count` indices to draw when both the buildings
+/// of `hidden_models` and `hidden_feature_ids` are left out, ascending. `None`
+/// when the tile has none of them and draws whole.
+pub fn index_runs_combined(
+    model_ranges: &ModelRanges,
+    feature_id_ranges: &BTreeMap<u64, Vec<IndexRun>>,
+    index_count: u32,
+    hidden_models: &BTreeSet<String>,
+    hidden_feature_ids: &BTreeSet<u64>,
+) -> Option<Vec<IndexRun>> {
+    const OSM_ID_MASK: u64 = (1u64 << 44) - 1;
+    let mut hidden: Vec<IndexRun> = Vec::new();
+    if !hidden_models.is_empty() {
+        hidden.extend(model_ranges.iter().filter(|(model, _)| hidden_models.contains(*model)).flat_map(|(_, ranges)| ranges).copied());
+    }
+    if !hidden_feature_ids.is_empty() && !feature_id_ranges.is_empty() {
+        for &id in hidden_feature_ids {
+            if let Some(ranges) = feature_id_ranges.get(&id) {
+                hidden.extend(ranges.iter().copied());
+            } else {
+                let raw = id & OSM_ID_MASK;
+                if raw != 0
+                    && raw != id
+                    && let Some(ranges) = feature_id_ranges.get(&raw)
+                {
+                    hidden.extend(ranges.iter().copied());
+                }
+            }
+        }
+    }
     if hidden.is_empty() {
         return None;
     }
@@ -120,5 +168,55 @@ mod tests {
         let source: Vec<u8> = (0u16..8).flat_map(u16::to_le_bytes).collect();
         let copied = copy_indices(&working_layout(&[(1, 3), (5, 7)], &[]), 2, &source);
         assert_eq!(copied, [1u16, 2, 5, 6].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn combined_runs_strip_hidden_models_and_feature_ids() {
+        let raw_salesforce: u64 = 308_145_178;
+        let full_salesforce: u64 = (2u64 << 44) | raw_salesforce;
+        let raw_other: u64 = 123_456;
+        let full_other: u64 = (3u64 << 44) | raw_other;
+
+        // 0..6: mall (model)
+        // 6..12: salesforce (indexed under both full Protomaps ID and raw 44-bit OSM ID)
+        // 12..18: plain building (unhidden)
+        // 18..24: other building (indexed only under raw OSM ID)
+        let model_ranges = ModelRanges::from([("mall".into(), vec![(0, 6)])]);
+        let feature_id_ranges = BTreeMap::from([
+            (full_salesforce, vec![(6, 12)]),
+            (raw_salesforce, vec![(6, 12)]),
+            (raw_other, vec![(18, 24)]),
+        ]);
+
+        // Both a model and a raw 44-bit OSM ID hidden together.
+        assert_eq!(
+            index_runs_combined(&model_ranges, &feature_id_ranges, 24, &models(&["mall"]), &BTreeSet::from([raw_salesforce])),
+            Some(vec![(12, 24)])
+        );
+
+        // Full Protomaps feature ID matches directly AND also falls back to raw 44-bit OSM ID.
+        assert_eq!(
+            index_runs_combined(&model_ranges, &feature_id_ranges, 24, &models(&[]), &BTreeSet::from([full_salesforce, full_other])),
+            Some(vec![(0, 6), (12, 18)])
+        );
+
+        // Model + overlapping/duplicate feature IDs merge cleanly.
+        assert_eq!(
+            index_runs_combined(
+                &model_ranges,
+                &feature_id_ranges,
+                24,
+                &models(&["mall"]),
+                &BTreeSet::from([raw_salesforce, full_salesforce, raw_other])
+            ),
+            Some(vec![(12, 18)])
+        );
+
+        // Neither set matches anything -> None (tile draws whole).
+        assert_eq!(
+            index_runs_combined(&model_ranges, &feature_id_ranges, 24, &models(&["bridge"]), &BTreeSet::from([999_999])),
+            None
+        );
+        assert_eq!(index_runs_combined(&model_ranges, &feature_id_ranges, 24, &models(&[]), &BTreeSet::new()), None);
     }
 }

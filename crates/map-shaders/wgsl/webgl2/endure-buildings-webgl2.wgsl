@@ -196,19 +196,18 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     let floorIdx = floor(wallY / floorH);
     let isGroundFloor = floorIdx < 1.0;
     let storeyV = fract(wallY / floorH);
-    let effectiveSpanY = select(span.y, 1.0, isGroundFloor);
     let cellIdx = min(ft, 11u) * 2u + select(1u, 0u, isGroundFloor);
     let col = cellIdx % kAtlasCols;
     let row = cellIdx / kAtlasCols;
 
     let gridU = in.wall_uv.x / (bayW * span.x);
-    let gridV = wallY / (floorH * effectiveSpanY);
-    let localCellUv = vec2f(fract(gridU), select(1.0 - fract(gridV), 1.0 - storeyV, isGroundFloor));
+    let gridV = wallY / (floorH * span.y);
+    let localCellUv = vec2f(fract(gridU), select(1.0 - fract(gridV), 1.0 - storeyV / span.y, isGroundFloor));
 
     let atlasOrigin = vec2f(f32(col) * kCellPx, f32(row) * kCellPx) / kAtlasSize;
     let atlasExtent = vec2f(kTilePx, kTilePx) / kAtlasSize;
     let atlasUv = atlasOrigin + localCellUv * atlasExtent;
-    let uvScale = vec2f(1.0 / (bayW * span.x), -1.0 / (floorH * effectiveSpanY)) * atlasExtent;
+    let uvScale = vec2f(1.0 / (bayW * span.x), -1.0 / (floorH * span.y)) * atlasExtent;
     let ddxAtlas = ddxWall * uvScale;
     let ddyAtlas = ddyWall * uvScale;
     let facadeSample = textureSampleGrad(facadeAtlasTex, facadeSampler, atlasUv, ddxAtlas, ddyAtlas);
@@ -299,10 +298,10 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
             wallB *= invMax;
             let vts = vec3f(dot(viewDir, wallT), dot(viewDir, wallB), max(dot(viewDir, faceN), 0.15));
             let shiftM = -vts.xy / vts.z * 0.18;
-            let shiftL = vec2f(shiftM.x / (bayW * span.x), -shiftM.y / (floorH * effectiveSpanY));
+            let shiftL = vec2f(shiftM.x / (bayW * span.x), -shiftM.y / (floorH * span.y));
             let sideUv = atlasOrigin + fract(localCellUv + shiftL) * atlasExtent;
             let sideA = textureSampleGrad(facadeAtlasTex, facadeSampler, sideUv, ddxAtlas, ddyAtlas).a;
-            let shadowLocal = fract(localCellUv + vec2f(-0.06 / span.x, -0.09 / effectiveSpanY));
+            let shadowLocal = fract(localCellUv + vec2f(-0.06 / span.x, -0.09 / span.y));
             let shadowUv = atlasOrigin + shadowLocal * atlasExtent;
             let shadowA = textureSampleGrad(facadeAtlasTex, facadeSampler, shadowUv, ddxAtlas, ddyAtlas).a;
             if (sideA < 0.5) {

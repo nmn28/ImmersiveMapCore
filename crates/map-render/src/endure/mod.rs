@@ -26,7 +26,10 @@ pub use immkit::{
 };
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
-pub use subsystem::{EndureWorldSubsystem, GpuAllocCounters, live_gpu_allocations};
+pub use subsystem::{
+    EndureWorldSubsystem, GpuAllocCounters, live_gpu_allocations, prop_density_share,
+    prop_thinned_count, resolve_prop_max_distance_m,
+};
 pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
     DEFAULT_KIT_MESH_BUDGET_BYTES, DEFAULT_PRECIP_PARTICLE_COUNT,
@@ -2370,5 +2373,135 @@ mod tests {
             }
         }
         println!();
+    }
+
+    #[test]
+    fn prop_density_share_and_per_tile_zoom_prefix_thinning() {
+        // Small scatter (<= 160m): z15.2..16.8 -> 0.30..1.0
+        assert_eq!(prop_density_share(120.0, 15.19), 0.0);
+        assert!((prop_density_share(120.0, 15.2) - 0.30).abs() < 1e-5);
+        assert!((prop_density_share(160.0, 16.0) - 0.65).abs() < 1e-5);
+        assert!((prop_density_share(160.0, 16.8) - 1.0).abs() < 1e-5);
+
+        // Medium props (160..=320m): z14.5..16.2 -> 0.35..1.0
+        assert_eq!(prop_density_share(240.0, 14.49), 0.0);
+        assert!((prop_density_share(240.0, 14.5) - 0.35).abs() < 1e-5);
+        assert!((prop_density_share(320.0, 16.2) - 1.0).abs() < 1e-5);
+
+        // Trees / large props (320..=700m): z13.5..15.5 -> 0.40..1.0
+        assert_eq!(prop_density_share(600.0, 13.49), 0.0);
+        assert!((prop_density_share(600.0, 13.5) - 0.40).abs() < 1e-5);
+        assert!((prop_density_share(600.0, 14.5) - 0.70).abs() < 1e-5);
+        assert!((prop_density_share(700.0, 15.5) - 1.0).abs() < 1e-5);
+
+        // Landmarks (> 700m): never thinned
+        assert_eq!(prop_density_share(4500.0, 8.0), 1.0);
+        assert_eq!(prop_density_share(701.0, 11.0), 1.0);
+
+        // Priority prefix slicing
+        assert_eq!(prop_thinned_count(100, 0.0), 0);
+        assert_eq!(prop_thinned_count(100, 0.30), 30);
+        assert_eq!(prop_thinned_count(10, 0.35), 4);
+        assert_eq!(prop_thinned_count(1, 0.30), 1);
+        assert_eq!(prop_thinned_count(100, 1.0), 100);
+
+        // Live render check on both Native SSBO and WebGL2 DataTexture paths
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let lat = 37.3861;
+        let lng = -122.0839;
+
+        for is_webgl2 in [false, true] {
+            let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                128, 128, &tiles, &settings, is_webgl2,
+            ))
+            .expect("offscreen engine");
+            let kv: [f32; ENDURE_KIT_VERTEX_FLOATS * 3] = [
+                -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                 1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+                 0.0,  1.0, 2.0, 0.0, 0.0, 1.0, 0.5, 1.0, 1.0,
+            ];
+            engine.register_instanced_mesh("tuft".to_owned(), &kv, &[0, 1, 2], None);
+
+            // 10 priority-ordered small scatter instances (max_distance_m = 140m) at camera center
+            let near_tufts: Vec<EndureInstanceInput> = (0..10)
+                .map(|i| EndureInstanceInput {
+                    lng: lng + (i as f64) * 1e-6,
+                    lat,
+                    max_distance_m: 140.0,
+                    pick_id: i + 1,
+                    ..Default::default()
+                })
+                .collect();
+            engine.set_instanced_batch(
+                "veg:15/5268/12708:tuft".to_owned(),
+                "tuft".to_owned(),
+                near_tufts,
+            );
+            // Distant tile 3 km away (must early-out to 0 drawn instances)
+            let far_tufts: Vec<EndureInstanceInput> = (0..10)
+                .map(|i| EndureInstanceInput {
+                    lng: lng + 0.04,
+                    lat,
+                    max_distance_m: 140.0,
+                    pick_id: 100 + i,
+                    ..Default::default()
+                })
+                .collect();
+            engine.set_instanced_batch(
+                "veg:15/5270/12708:tuft".to_owned(),
+                "tuft".to_owned(),
+                far_tufts,
+            );
+
+            // Below min_zoom (15.2) -> 0 drawn
+            engine.set_camera_position(lat, lng, 14.8, 0.0, 0.0).unwrap();
+            engine.render().expect("render z14.8");
+            assert_eq!(engine.endure_drawn_instanced_prop_count(), 0);
+
+            // Add 10 trees (max_distance_m = 600m)
+            engine.set_instanced_batch(
+                "veg:15/5268/12708:tree".to_owned(),
+                "tuft".to_owned(),
+                (0..10)
+                    .map(|i| EndureInstanceInput {
+                        lng: lng + (i as f64) * 1e-6,
+                        lat,
+                        max_distance_m: 600.0,
+                        pick_id: 200 + i,
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            // At z18.5 camera is close (<140m) -> all 10 tufts + 10 trees = 20, far tile = 0
+            engine.set_camera_position(lat, lng, 18.5, 0.0, 0.0).unwrap();
+            engine.render().expect("render z18.5");
+            assert_eq!(engine.endure_drawn_instanced_prop_count(), 20);
+
+            // At z13.0 with landmarks (>700m): trees (<13.5) and tufts (<15.2) thin to 0; landmarks draw all 4!
+            engine.set_instanced_batch(
+                "veg:15/5268/12708:lmk".to_owned(),
+                "tuft".to_owned(),
+                (0..4)
+                    .map(|i| EndureInstanceInput {
+                        lng: lng + (i as f64) * 1e-6,
+                        lat,
+                        flags: ENDURE_FLAG_LANDMARK,
+                        max_distance_m: 4500.0,
+                        pick_id: 300 + i,
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            engine.set_camera_position(lat, lng, 13.0, 0.0, 0.0).unwrap();
+            engine.render().expect("render z13.0");
+            assert_eq!(
+                engine.endure_drawn_instanced_prop_count(),
+                4,
+                "landmarks (>700m) must never be zoom-thinned while trees (<13.5), tufts (<15.2), and far tiles cull to 0"
+            );
+        }
     }
 }

@@ -197,7 +197,7 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     // Strictly water materials: Lake (16), Pool (17), River (39), Ocean (40/41).
     // All other materials (PoolCoping 43, PoolTile 44, Grass 8, Park 9, Scrub 12,
     // Sidewalk 18, Kerb 19, MarkingWhite 21, MarkingYellow 22, Garden 45, Flowerbed 46,
-    // Plaza 47) route into the matte non-rippling ground-detail branch.
+    // Plaza 47, Playground 48) route into the matte non-rippling ground-detail branch.
     let isWater = (in.materialId == 16u || in.materialId == 17u || in.materialId == 39u || in.materialId == 40u || in.materialId == 41u);
     if (!isWater) {
         let n = normalize(in.worldNormal);
@@ -243,7 +243,7 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
             litLinear = mix(dayLit, nightLit, uNight);
         } else {
             // Ground-detail landcover fills: Grass (8), Park (9), Scrub (12),
-            // Garden (45), Flowerbed (46), Plaza (47).
+            // Garden (45), Flowerbed (46), Plaza (47), Playground (48).
             let upMask = smoothstep(0.45, 0.85, n.z);
             let snowFactor = clamp(snowDepth * upMask * 0.85, 0.0, 0.80);
             let dayAlbedo = mix(albedo, vec3f(0.92, 0.95, 0.98), snowFactor) * (1.0 - 0.12 * wetness * (1.0 - snowFactor));
@@ -262,6 +262,8 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
                 nightTargetSrgb = vec3f(60.0, 43.0, 44.0) / 255.0; // Flowerbed #3c2b2c
             } else if (in.materialId == 47u) {
                 nightTargetSrgb = vec3f(42.0, 45.0, 53.0) / 255.0; // Plaza #2a2d35
+            } else if (in.materialId == 48u) {
+                nightTargetSrgb = vec3f(0.22, 0.19, 0.16); // Playground warm muted tan/slate
             }
             var nightLinear = srgb_to_linear(nightTargetSrgb) * (0.92 + 0.08 * hemi);
             nightLinear = mix(nightLinear, srgb_to_linear(vec3f(0.24, 0.29, 0.38)), snowFactor * 0.65);

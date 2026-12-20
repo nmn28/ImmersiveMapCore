@@ -417,6 +417,14 @@ struct EndureInstanceWire {
     relative_to_ground: Option<bool>,
     #[serde(alias = "clampSeaLevel", alias = "clamp_sea_level")]
     clamp_sea_level: Option<bool>,
+    #[serde(
+        alias = "maxDistanceMeters",
+        alias = "max_distance_m",
+        alias = "maxDrawDistanceMeters",
+        alias = "max_draw_distance_m"
+    )]
+    max_distance_m: Option<f32>,
+    category: Option<String>,
 }
 
 pub fn parse_instanced_batch_json(json: &str) -> Result<Vec<EndureInstanceInput>, String> {
@@ -451,6 +459,16 @@ pub fn parse_instanced_batch_json(json: &str) -> Result<Vec<EndureInstanceInput>
         if item.wind_enabled.unwrap_or(false) {
             flags |= ENDURE_FLAG_WIND_ENABLED;
         }
+        let max_distance_m = if let Some(d) = item.max_distance_m {
+            d.max(0.0)
+        } else {
+            match item.category.as_deref() {
+                Some("prop") => 450.0,
+                Some("tree") | Some("kit") => 600.0,
+                Some("landmark") => 4500.0,
+                _ => 0.0,
+            }
+        };
         out.push(EndureInstanceInput {
             lng: item.lng,
             lat: item.lat,
@@ -470,6 +488,7 @@ pub fn parse_instanced_batch_json(json: &str) -> Result<Vec<EndureInstanceInput>
             pick_id: item.pick_id.map_or(idx as u64 + 1, |id| id.to_u64()),
             relative_to_ground: item.relative_to_ground.unwrap_or(false),
             clamp_sea_level: item.clamp_sea_level.unwrap_or(false),
+            max_distance_m,
         });
     }
     Ok(out)

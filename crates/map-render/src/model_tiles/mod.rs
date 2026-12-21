@@ -349,8 +349,9 @@ impl ReplacedBuildings {
     }
 
     /// Filters a tile's quarter mask (`0..4`: 0=NW, 1=NE, 2=SW, 3=SE) removing any
-    /// quarter whose child tile `(z+1, x*2+dx, y*2+dy)` is procedurally covered, or
-    /// returning `0` if the whole tile (or an ancestor) is covered.
+    /// quarter whose child tile `(z+1, x*2+dx, y*2+dy)` or any finer descendant of
+    /// that child is procedurally covered, or returning `0` if the whole tile (or an
+    /// ancestor) is covered.
     pub fn procedural_uncovered_quarters(&self, zoom: i32, x: i32, y: i32, mask: u8) -> u8 {
         if self.procedural_covered_tiles.is_empty() || mask == 0 {
             return mask;
@@ -369,7 +370,14 @@ impl ReplacedBuildings {
             }
             let cx = (x as u32) * 2 + (q & 1) as u32;
             let cy = (y as u32) * 2 + (q >> 1) as u32;
-            if self.procedural_covered_tiles.contains(&(child_z, cx, cy)) {
+            let quarter_covered = self.procedural_covered_tiles.contains(&(child_z, cx, cy))
+                || self.procedural_covered_tiles.iter().any(|&(cz, tx, ty)| {
+                    cz > child_z && {
+                        let shift = u32::from(cz - child_z);
+                        shift < 32 && (tx >> shift) == cx && (ty >> shift) == cy
+                    }
+                });
+            if quarter_covered {
                 kept &= !(1 << q);
             }
         }
@@ -453,5 +461,25 @@ mod tests {
         assert_eq!(rb.ids_for_map_tile_zoom(14), None);
         assert_eq!(rb.ids_for_map_tile_zoom(15), Some(&HashSet::from([100u64, 200u64])));
         assert_eq!(rb.ids_for_map_tile_zoom(16), Some(&HashSet::from([100u64, 200u64])));
+    }
+
+    #[test]
+    fn procedural_uncovered_quarters_suppresses_multi_zoom_descendants() {
+        let mut rb = ReplacedBuildings::default();
+        rb.procedural_covered_tiles.insert((15, 5269, 12708));
+
+        // Exact tile and finer child are fully suppressed.
+        assert_eq!(rb.procedural_uncovered_quarters(15, 5269, 12708, 0b1111), 0);
+        assert_eq!(rb.procedural_uncovered_quarters(16, 10538, 25416, 0b1111), 0);
+
+        // Parent z=14 tile (14/2634/6354): 5269 = 2634*2 + 1, 12708 = 6354*2 + 0 -> NE quarter (bit 1) cleared.
+        assert_eq!(rb.procedural_uncovered_quarters(14, 2634, 6354, 0b1111), 0b1101);
+
+        // Grandparent z=13 tile (13/1317/3177): 2634 = 1317*2 + 0, 6354 = 3177*2 + 0 -> NW quarter (bit 0) cleared.
+        // Unrelated quarters (NE=1, SW=2, SE=3) remain visible.
+        assert_eq!(rb.procedural_uncovered_quarters(13, 1317, 3177, 0b1111), 0b1110);
+
+        // Sibling z=13 tile is completely untouched.
+        assert_eq!(rb.procedural_uncovered_quarters(13, 1318, 3177, 0b1111), 0b1111);
     }
 }

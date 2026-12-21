@@ -5,8 +5,16 @@ license.workspace = true
 version.workspace = true
 description = "The map's WGSL shaders, the one copy every port reads, with the rule that puts a module together from its file and the files it requires."
 
+[features]
+msl-gen = ["dep:naga"]
+
 [dependencies]
+naga = { version = "30.0.2", features = ["wgsl-in", "msl-out"], optional = true }
 
 [dev-dependencies]
 # The front end, validator, and GLSL ES 3.00 backend wgpu 30 builds the shaders with.
 naga = { version = "30", features = ["wgsl-in", "glsl-out"] }
+
+[[bin]]
+name = "emit_endure_msl"
+required-features = ["msl-gen"]

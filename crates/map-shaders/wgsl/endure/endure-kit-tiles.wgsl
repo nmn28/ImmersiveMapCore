@@ -206,11 +206,15 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
     let dayLight = directLight + ambientLight + flashBoost;
     let dayOut = albedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
 
-    // Apple-Maps-style cool-blue moonlit night floor so kits are never pitch-black at night.
-    let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    // Linear cool-blue moonlit night lighting matching endure-buildings.wgsl (no pure-black floor).
+    let nightFill = mix(
+        srgb_to_linear(vec3f(0.55, 0.62, 0.74)),
+        srgb_to_linear(vec3f(0.88, 0.92, 1.0)),
+        hemi * 0.6 + ndotl * 0.4,
+    );
     let nightLight = max(directLight + ambientLight, nightFill * 0.85) + flashBoost;
-    let nightTint = mix(albedo * vec3f(0.36, 0.42, 0.54), vec3f(0.14, 0.18, 0.26), 0.25);
-    let nightOut = nightTint * nightLight;
+    let nightAlbedo = mix(max(albedo, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25);
+    let nightOut = nightAlbedo * nightLight;
 
     var litColor = mix(dayOut, nightOut, uNight);
 
@@ -224,9 +228,9 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
         let horiz = select(in.localPos.x, in.localPos.y, absLN.x > absLN.y);
         let windowCell = vec2f(floor(horiz / 2.5), floor(max(in.localPos.z, 0.0) / 3.2));
         let isWinLit = facadeHash21(windowCell + vec2f(in.instSeed * 100.0, 0.0)) < litShare;
-        let litWinColor = mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(in.instSeed * 3.7));
-        let unlitGlass = vec3f(0.15, 0.17, 0.22);
-        let nightWindow = select(unlitGlass * nightLight, litWinColor * 0.85, isWinLit);
+        let litWinColor = srgb_to_linear(mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(in.instSeed * 3.7)) * 0.85);
+        let unlitGlass = srgb_to_linear(vec3f(0.08, 0.10, 0.15));
+        let nightWindow = select(unlitGlass * nightLight, litWinColor, isWinLit);
         litColor = mix(dayOut, nightWindow, uNight);
     }
 

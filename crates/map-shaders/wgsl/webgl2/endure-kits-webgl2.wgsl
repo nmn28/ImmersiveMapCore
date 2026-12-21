@@ -169,9 +169,13 @@ fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @locat
     }
 
     let dayOut = albedo * (direct + ambient + flash);
-    let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);
+    let nightFill = mix(
+        srgb_to_linear(vec3f(0.55, 0.62, 0.74)),
+        srgb_to_linear(vec3f(0.88, 0.92, 1.0)),
+        hemi * 0.6 + ndotl * 0.4,
+    );
     let nightLight = max(direct + ambient, nightFill * 0.85) + flash;
-    let nightTint = mix(albedo * vec3f(0.42, 0.48, 0.58), vec3f(0.10, 0.14, 0.20), 0.18);
+    let nightTint = mix(max(albedo, vec3f(0.015)) * vec3f(0.42, 0.48, 0.58), vec3f(0.0176, 0.0273, 0.0545), 0.22);
     let nightOut = nightTint * nightLight;
     var color = mix(dayOut, nightOut, uNight) + emissive;
     if ((in.flags & 8u) != 0u) {

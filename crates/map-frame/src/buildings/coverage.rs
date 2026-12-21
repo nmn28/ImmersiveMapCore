@@ -185,6 +185,37 @@ pub fn placements(wanted: &[Slot], shown: &HashSet<Slot>, state: &dyn Fn(T) -> T
             }
         }
     }
+
+    // Subtract any quarter of a coarser placement that overlaps a finer drawn
+    // placement in the same world copy (e.g. a coarse Ring-2 z=13 tile whose
+    // footprint also contains a Ready z=14 or z=15 target).
+    let drawn: Vec<Slot> = draws.placements.iter().filter(|p| p.quarters != 0).map(|p| p.place_in).collect();
+    if drawn.len() > 1 {
+        let mut retained = Vec::with_capacity(draws.placements.len());
+        for mut placement in draws.placements {
+            if placement.quarters != 0 && placement.place_in.tile.z < DEEPEST_ZOOM {
+                let children = placement.place_in.tile.children();
+                for (q, child) in children.iter().enumerate() {
+                    if placement.quarters & (1 << q) == 0 {
+                        continue;
+                    }
+                    let overlaps_finer = drawn.iter().any(|finer| {
+                        finer.wrap == placement.place_in.wrap
+                            && finer.tile.z >= child.z
+                            && finer.tile.parent_at(child.z) == Some(*child)
+                    });
+                    if overlaps_finer {
+                        placement.quarters &= !(1 << q);
+                    }
+                }
+            }
+            if placement.quarters != 0 {
+                retained.push(placement);
+            }
+        }
+        return retained;
+    }
+
     draws.placements
 }
 
@@ -327,5 +358,24 @@ mod tests {
     #[test]
     fn the_coarsest_zoom_that_rises() {
         assert_eq!([12.0, 14.9, 15.0, 17.0, f64::INFINITY].map(coarsest_raised_zoom), [13, 14, 15, 15, 15]);
+    }
+
+    /// Coarse Ring-2 z=13 tile overlapping a Ready z=15 tile in `wanted`: the
+    /// z=13 tile must subtract the quarter containing the Ready z=15 tile so
+    /// it never draws over the finer tile.
+    #[test]
+    fn coarse_ring2_tile_subtracts_quarter_overlapping_ready_z15_tile() {
+        let coarse = T { z: 13, x: 1317, y: 3177 };
+        let fine = T { z: 15, x: 5269, y: 12708 };
+        // 5269 >> 1 = 2634 = 1317*2 + 0, 12708 >> 1 = 6354 = 3177*2 + 0 -> NW quarter (bit 0) cleared.
+        assert_eq!(
+            draws(&[coarse, fine], &[], &[coarse, fine], &[]),
+            [(coarse, 0b1110), (fine, quarters::ALL)],
+        );
+
+        // When all four z=14 children of `coarse` are Ready, `coarse` is omitted completely.
+        let all_z14 = coarse.children();
+        let wanted_all = [&[coarse][..], &all_z14].concat();
+        assert_eq!(draws(&wanted_all, &[], &wanted_all, &[]), whole(&all_z14));
     }
 }

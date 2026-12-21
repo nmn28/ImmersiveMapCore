@@ -112,8 +112,8 @@ pub fn endure_style_json(preset: EndureStylePreset) -> Json {
             set_path(&mut root, &["mapStyle", "theme", "layers", "industrial"], hex_rgba("#23262f", 1.0));
             set_path(&mut root, &["mapStyle", "theme", "layers", "boundary"], hex_rgba("#5b6374", 0.9));
 
-            // Buildings
-            set_path(&mut root, &["mapStyle", "theme", "features", "buildingFillColor"], hex_rgba("#111111", 1.0));
+            // Buildings (legible moonlit slate matching night.json so far-horizon basemap extrusions are never pure black)
+            set_path(&mut root, &["mapStyle", "theme", "features", "buildingFillColor"], hex_rgba("#262b36", 1.0));
 
             // Roads & rail
             for highway in ["motorway", "trunk"] {
@@ -259,9 +259,15 @@ mod tests {
                     assert!((water[2].as_f64().unwrap() - 0xea as f64 / 255.0).abs() < 1e-6);
                 }
                 EndureStylePreset::Dark => {
-                    // #1a1d24 -> r ≈ 0.102, water #243447 -> b ≈ 0.278
+                    // #1a1d24 -> r ≈ 0.102, water #243447 -> b ≈ 0.278, buildingFillColor #262b36
                     assert!((land[0].as_f64().unwrap() - 0x1a as f64 / 255.0).abs() < 1e-6);
                     assert!((water[2].as_f64().unwrap() - 0x47 as f64 / 255.0).abs() < 1e-6);
+                    let bldg = roundtripped["mapStyle"]["theme"]["features"]["buildingFillColor"]
+                        .as_array()
+                        .expect("buildingFillColor");
+                    assert!((bldg[0].as_f64().unwrap() - 0x26 as f64 / 255.0).abs() < 1e-6);
+                    assert!((bldg[1].as_f64().unwrap() - 0x2b as f64 / 255.0).abs() < 1e-6);
+                    assert!((bldg[2].as_f64().unwrap() - 0x36 as f64 / 255.0).abs() < 1e-6);
                 }
                 EndureStylePreset::AncientLight => {
                     // #efe5d2 parchment, roads & buildings suppressed

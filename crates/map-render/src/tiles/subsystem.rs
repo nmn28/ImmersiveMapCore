@@ -1821,16 +1821,21 @@ impl FlatTilesSubsystem {
             let Some(extruded) = self.resident.get(&tile_key).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
                 continue;
             };
-            // The roofs' labels stand on every quarter the tile draws, in view or not.
+            let uncovered_quarters = if let Some(shared) = &self.replaced_buildings {
+                let replaced = shared.lock().expect("not poisoned");
+                replaced.procedural_uncovered_quarters(placement.tile.z, placement.tile.x, placement.tile.y, placement.quarters)
+            } else {
+                placement.quarters
+            };
+            if uncovered_quarters == 0 {
+                continue;
+            }
+            // The roofs' labels stand on every uncovered quarter the tile draws, in view or not.
             if let Some(coverage) = &mut coverage {
-                coverage.add(placement.tile, placement.quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
+                coverage.add(placement.tile, uncovered_quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
             }
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let mut quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
-            if let Some(shared) = &self.replaced_buildings {
-                let replaced = shared.lock().expect("not poisoned");
-                quarters = replaced.procedural_uncovered_quarters(placement.tile.z, placement.tile.x, placement.tile.y, quarters);
-            }
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, uncovered_quarters, extruded.by_quarters());
             // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
             let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
             if quarters == 0 {

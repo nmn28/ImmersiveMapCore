@@ -239,9 +239,10 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         }
         let stone = paletteColor * 0.72;
         // Real colours keep their hue at night (row 8 is already darkened): no blue-grey wash.
+        // Clamp very dark/black albedos to a subtle moonlit floor so tagged black walls stay legible (luma >= 6).
         let nightStone = select(
-            mix(stone * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(stone * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10),
+            mix(max(stone, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+            mix(max(stone, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
             isTagColour,
         );
         let wetScale = 1.0 - 0.18 * wetness;
@@ -260,8 +261,8 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
         let dayRoof = roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
         let nightRoofTint = select(
-            mix(roofAlbedo * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(roofAlbedo * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10),
+            mix(max(roofAlbedo, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+            mix(max(roofAlbedo, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
             isTagColour,
         );
         let nightRoof = nightRoofTint * nightLight;
@@ -424,8 +425,8 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         let litWinColor = srgb_to_linear(select(coolSrgb, warmSrgb, winTempHash < warmThresh) * winBri * vertGrad);
         let unlitGlass = srgb_to_linear(vec3f(0.08, 0.10, 0.15));
         let nightWall = select(
-            mix(masonry * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(masonry * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.10),
+            mix(max(masonry, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+            mix(max(masonry, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
             isTagColour,
         );
 

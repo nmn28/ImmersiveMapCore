@@ -1133,6 +1133,23 @@ impl MapEngine {
         self.endure.drawn_instanced_prop_count()
     }
 
+    /// Total Endure instanced prop/tree triangles scheduled for drawing in the last frame
+    /// (reflects detail 0 vs detail 1 `_lod1` mesh triangle counts).
+    pub fn endure_drawn_instanced_triangle_count(&self) -> u64 {
+        self.endure.drawn_instanced_triangle_count()
+    }
+
+    /// Cumulative number of GPU instance buffer builds/rebuilds for tile prop batches
+    /// (must stay constant = 0 rebuilds per frame during steady-state panning & zooming).
+    pub fn endure_instanced_batch_rebuilds_total(&self) -> u64 {
+        self.endure.instanced_batch_rebuilds_total()
+    }
+
+    /// Number of unique deduplicated GPU textures shared by registered instanced prop meshes.
+    pub fn endure_shared_instanced_texture_count(&self) -> u32 {
+        self.endure.shared_instanced_texture_count()
+    }
+
     /// Diagnostic proof helper reporting exact ground-contact error `|objectBaseZ - drawnGroundZ|`
     /// (in metres) for every loaded Endure procedural building and relative-to-ground instanced prop
     /// against the SAME covering `placement.displacement` terrain tile that draws the ground.

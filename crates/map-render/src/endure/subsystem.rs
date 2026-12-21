@@ -18,7 +18,9 @@ use map_camera::SurfaceMode;
 use map_frame::planner::T;
 use map_geo::FlatRenderState;
 use map_geo::matrix::{self, Mat4};
-use map_geo::projection::{latitude_from_normalized_world_y, world_mercator, world_units_per_meter};
+use map_geo::projection::{
+    latitude_from_normalized_world_y, max_mercator_latitude, world_mercator, world_units_per_meter,
+};
 use wgpu::util::DeviceExt;
 
 use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
@@ -32,10 +34,10 @@ use crate::webgl2_data::DataTextureBuffer;
 
 use super::geometry::{
     build_cloud_dome_mesh, build_draped_route_mesh, build_overlay_volume_mesh, compute_vertex_aabb,
-    flat_world_to_geo, geo_to_flat_world, instance_world_matrix_with_ground,
-    mercator_tile_size_meters, parse_endure_tile_key, ray_aabb_intersect,
-    raycast_building_tile_local_with_lifts_and_ordinal, tile_local_model_matrix, transform_dir,
-    transform_point, unproject_screen_ray,
+    flat_world_to_geo, geo_to_flat_world, instance_tile_local_matrix,
+    instance_world_matrix_with_ground, mercator_tile_size_meters, parse_endure_tile_key,
+    ray_aabb_intersect, raycast_building_tile_local_with_lifts_and_ordinal, tile_center_geo,
+    tile_local_model_matrix, transform_dir, transform_point, unproject_screen_ray,
 };
 use super::immkit::{
     IMMKIT_CODEC_RAW, ImmKitContents, decode_immkit_v2_chunk, validate_immkit_v2_raw_payload,
@@ -569,11 +571,108 @@ impl Drop for GroundWaterTile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedTexKey {
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    hash: u64,
+}
+
+fn compute_rgba_content_key(rgba: &[u8], width: u32, height: u32) -> SharedTexKey {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= u64::from(width);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= u64::from(height);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in rgba {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    SharedTexKey { width, height, byte_len: rgba.len(), hash: h }
+}
+
+struct SlotTable<T> {
+    slots: Vec<Option<T>>,
+    free: Vec<usize>,
+}
+
+impl<T> Default for SlotTable<T> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+impl<T> SlotTable<T> {
+    fn insert(&mut self, value: T) -> usize {
+        if let Some(idx) = self.free.pop() {
+            self.slots[idx] = Some(value);
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(value));
+            idx
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<&T> {
+        self.slots.get(idx).and_then(Option::as_ref)
+    }
+
+    fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        self.slots.get_mut(idx).and_then(Option::as_mut)
+    }
+
+    fn remove(&mut self, idx: usize) -> Option<T> {
+        let removed = self.slots.get_mut(idx).and_then(Option::take);
+        if removed.is_some() {
+            self.free.push(idx);
+        }
+        removed
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free.clear();
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
+        self.slots.iter_mut().enumerate().filter_map(|(i, o)| o.as_mut().map(|v| (i, v)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+}
+
+struct SharedInstancedTexture {
+    id: u32,
+    _texture: wgpu::Texture,
+    texture_group: wgpu::BindGroup,
+    byte_size: u64,
+    ref_count: u32,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for SharedInstancedTexture {
+    fn drop(&mut self) {
+        self._texture.destroy();
+    }
+}
+
 struct RegisteredInstancedMesh {
+    tex_sort_id: u32,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    _texture: Option<wgpu::Texture>,
+    shared_tex_key: Option<SharedTexKey>,
     texture_group: wgpu::BindGroup,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     byte_size: u64,
@@ -584,9 +683,6 @@ impl Drop for RegisteredInstancedMesh {
     fn drop(&mut self) {
         self.vertex_buffer.destroy();
         self.index_buffer.destroy();
-        if let Some(tex) = &self._texture {
-            tex.destroy();
-        }
     }
 }
 
@@ -604,14 +700,299 @@ impl Drop for KitInstanceStore {
     }
 }
 
+/// Upstream `TreeSettings` defaults (`ImmersiveMap` / `ImmersiveMapWeb` / `ImmersiveMapCore` / `ImmersiveMapAndroid`).
+pub const TILE_PROP_MINIMUM_ZOOM: f64 = 14.0;
+pub const TILE_PROP_GROUND_SCATTER_MIN_ZOOM: f64 = 15.2;
+pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.2;
+pub const TILE_PROP_NEAR_DETAIL_ZOOM: f64 = 16.5;
+pub const TILE_PROP_MAXIMUM_PER_TILE: usize = 4000;
+
+/// Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`.
+pub fn tree_priority_hash(x: u32, y: u32, salt: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x8DA6_B343);
+    h ^= y.wrapping_mul(0xD816_3841);
+    h ^= salt.wrapping_mul(0xCB1A_B31F);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
+/// Deterministic priority key from quantized Web Mercator `(lng, lat)` at LATTICE_ZOOM=16, TILE_EXTENT=4096.
+pub fn tree_instance_priority(lng: f64, lat: f64) -> (u32, u32, u32) {
+    const LATTICE_SCALE: f64 = 4096.0 * 65536.0;
+    const MAPPED_SALT: u32 = 0x7EE5_0001;
+    let limit = max_mercator_latitude();
+    let [nx, ny] = world_mercator(lat.to_radians().clamp(-limit, limit), lng.to_radians());
+    let cx = (nx * LATTICE_SCALE).floor() as i64 as u32;
+    let cy = (ny * LATTICE_SCALE).floor() as i64 as u32;
+    let h = tree_priority_hash(cx, cy, MAPPED_SALT);
+    let prio = tree_priority_hash(h, 0x9E37_79B9, MAPPED_SALT);
+    (prio, cx, cy)
+}
+
+/// Parses `z/x/y` tile coordinates from any `:`-separated segment of `batch_key`
+/// (e.g. `"tile_props:15/5268/12708:h4bp_tree_oak_m_flat"`, `"veg:15/5268/12708:tree"`, `"15/5268/12708"`).
+pub fn parse_tile_prop_key(batch_key: &str) -> Option<(i32, i32, i32)> {
+    for part in batch_key.split(':') {
+        let trimmed = part.trim();
+        let mut segs = trimmed.split('/');
+        let (Some(zs), Some(xs), Some(ys), None) = (segs.next(), segs.next(), segs.next(), segs.next()) else {
+            continue;
+        };
+        let (Ok(z), Ok(x), Ok(y)) = (zs.parse::<i32>(), xs.parse::<i32>(), ys.parse::<i32>()) else {
+            continue;
+        };
+        if !(0..=22).contains(&z) {
+            continue;
+        }
+        let n = 1i32 << z;
+        if x >= 0 && x < n && y >= 0 && y < n {
+            return Some((z, x, y));
+        }
+    }
+    None
+}
+
+/// Upstream `TileQuarters` quadrant (`0=NW, 1=NE, 2=SW, 3=SE`) relative to tile `(z, x, y)` Mercator midpoint.
+pub fn tile_prop_quarter(z: i32, x: i32, y: i32, lng: f64, lat: f64) -> usize {
+    let n = f64::from(1u32 << (z.clamp(0, 22) as u32));
+    let mid_nx = (f64::from(x) + 0.5) / n;
+    let mid_ny = (f64::from(y) + 0.5) / n;
+    let limit = max_mercator_latitude();
+    let [nx, ny] = world_mercator(lat.to_radians().clamp(-limit, limit), lng.to_radians());
+    let qx = usize::from(nx >= mid_nx);
+    let qy = usize::from(ny >= mid_ny);
+    qx | (qy << 1)
+}
+
+/// Upstream smooth zoom thinning: `share = min(1.0, 2^(zoom - fullDensityZoom))`.
+/// - Landmarks (`> 700m`): always `1.0`.
+/// - Ground tufts/flowers (`<= 160m`): `0.0` below `15.2`, else `min(1.0, 2^(zoom - 18.2))`.
+/// - Canopy trees & shrubs (`160..=700m`): `0.0` below `14.0` (`minimumZoom`), else `min(1.0, 2^(zoom - 18.2))`.
+pub fn tile_prop_density_share(max_draw_distance_m: f64, zoom: f64) -> f32 {
+    if max_draw_distance_m > 700.0 {
+        return 1.0;
+    }
+    let min_zoom = if max_draw_distance_m <= 160.0 {
+        TILE_PROP_GROUND_SCATTER_MIN_ZOOM
+    } else {
+        TILE_PROP_MINIMUM_ZOOM
+    };
+    if zoom < min_zoom {
+        return 0.0;
+    }
+    2.0_f64.powf(zoom - TILE_PROP_FULL_DENSITY_ZOOM).min(1.0) as f32
+}
+
+/// Upstream `TreeDrawer.Item.instanceRanges` per-quarter prefix count:
+/// `min(quarter_len, max(ceil(quarter_len * share), 1))` when `share > 0 && quarter_len > 0`, else `0`.
+pub fn tile_prop_quarter_drawn_count(quarter_len: usize, share: f32) -> usize {
+    if quarter_len == 0 || share <= 0.0 {
+        return 0;
+    }
+    if share >= 1.0 {
+        return quarter_len;
+    }
+    ((quarter_len as f32 * share).ceil() as usize).clamp(1, quarter_len)
+}
+
+/// Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`.
+pub fn tile_prop_detail_level(zoom: f64) -> u8 {
+    if zoom >= TILE_PROP_NEAR_DETAIL_ZOOM { 0 } else { 1 }
+}
+
+/// Partitions `instances` into the 4 geographic quarters (`TileQuarters`), sorts each quarter
+/// deterministically by upstream `scatter.rs::hash` priority, and enforces `cap <= TILE_PROP_MAXIMUM_PER_TILE`
+/// across the 4 quarters while preserving per-quarter priority order.
+pub fn partition_and_sort_tile_quarters(
+    tile: (i32, i32, i32),
+    instances: Vec<EndureInstanceInput>,
+    cap: usize,
+) -> (Vec<EndureInstanceInput>, [usize; 5]) {
+    let mut quarters: [Vec<(u32, u32, u32, u64, EndureInstanceInput)>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for inst in instances {
+        let q = tile_prop_quarter(tile.0, tile.1, tile.2, inst.lng, inst.lat);
+        let (prio, cx, cy) = tree_instance_priority(inst.lng, inst.lat);
+        let pid = inst.pick_id;
+        quarters[q].push((prio, cx, cy, pid, inst));
+    }
+    for q in &mut quarters {
+        q.sort_by_key(|&(prio, cx, cy, pid, _)| (prio, cx, cy, pid));
+    }
+    let total: usize = quarters.iter().map(Vec::len).sum();
+    let max_total = cap.min(TILE_PROP_MAXIMUM_PER_TILE);
+    if total > max_total {
+        // Proportionally trim each quarter's tail while keeping the highest-priority prefix of each quarter.
+        let mut keep = [0usize; 4];
+        let mut kept = 0usize;
+        for q in 0..4 {
+            let k = (quarters[q].len() * max_total) / total;
+            keep[q] = k;
+            kept += k;
+        }
+        let mut rem = max_total.saturating_sub(kept);
+        for q in 0..4 {
+            if rem == 0 {
+                break;
+            }
+            if keep[q] < quarters[q].len() {
+                keep[q] += 1;
+                rem -= 1;
+            }
+        }
+        for q in 0..4 {
+            quarters[q].truncate(keep[q]);
+        }
+    }
+    let mut flat = Vec::with_capacity(total.min(max_total));
+    let mut starts = [0usize; 5];
+    for q in 0..4 {
+        starts[q] = flat.len();
+        flat.extend(quarters[q].drain(..).map(|(_, _, _, _, inst)| inst));
+    }
+    starts[4] = flat.len();
+    (flat, starts)
+}
+
+/// Returns `true` when the closest XY point on the tile-local AABB `[aabb_min, aabb_max]`
+/// to `eye_local` lies within `max_draw_distance_m` metres.
+pub fn tile_aabb_within_xy_distance(
+    eye_local: [f64; 3],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    max_draw_distance_m: f64,
+) -> bool {
+    let cx = eye_local[0].clamp(f64::from(aabb_min[0]), f64::from(aabb_max[0]));
+    let cy = eye_local[1].clamp(f64::from(aabb_min[1]), f64::from(aabb_max[1]));
+    (cx - eye_local[0]).hypot(cy - eye_local[1]) <= max_draw_distance_m
+}
+
+/// Exact 8-corner clip-space AABB frustum test against a column-major `pv_tile` matrix
+/// with `[0, 1]` clip Z (WebGPU / Metal / Vulkan).
+/// Returns `false` (culled) if all 8 corners fail any single frustum plane:
+/// `cx < -cw`, `cx > cw`, `cy < -cw`, `cy > cw`, `cz < 0`, `cz > cw`, or `cw <= 0`.
+pub fn is_tile_aabb_visible_in_clip(
+    pv_tile: &Mat4,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    z_pad_m: f64,
+) -> bool {
+    let xs = [f64::from(aabb_min[0]), f64::from(aabb_max[0])];
+    let ys = [f64::from(aabb_min[1]), f64::from(aabb_max[1])];
+    let zs = [f64::from(aabb_min[2]) - z_pad_m, f64::from(aabb_max[2]) + z_pad_m];
+
+    let mut all_left = true;
+    let mut all_right = true;
+    let mut all_bottom = true;
+    let mut all_top = true;
+    let mut all_near = true;
+    let mut all_far = true;
+    let mut all_behind = true;
+
+    for &x in &xs {
+        let m0x = pv_tile[0] * x + pv_tile[12];
+        let m1x = pv_tile[1] * x + pv_tile[13];
+        let m2x = pv_tile[2] * x + pv_tile[14];
+        let m3x = pv_tile[3] * x + pv_tile[15];
+        for &y in &ys {
+            let m0xy = m0x + pv_tile[4] * y;
+            let m1xy = m1x + pv_tile[5] * y;
+            let m2xy = m2x + pv_tile[6] * y;
+            let m3xy = m3x + pv_tile[7] * y;
+            for &z in &zs {
+                let cx = m0xy + pv_tile[8] * z;
+                let cy = m1xy + pv_tile[9] * z;
+                let cz = m2xy + pv_tile[10] * z;
+                let cw = m3xy + pv_tile[11] * z;
+                all_left &= cx < -cw;
+                all_right &= cx > cw;
+                all_bottom &= cy < -cw;
+                all_top &= cy > cw;
+                all_near &= cz < 0.0;
+                all_far &= cz > cw;
+                all_behind &= cw <= 0.0;
+            }
+        }
+    }
+    !(all_left || all_right || all_bottom || all_top || all_near || all_far || all_behind)
+}
+
+type TilePropCameraKey = (i32, i32, i32, bool);
+const GLOBAL_PROP_CAM_SLOT: u32 = u32::MAX;
+
+struct TilePropCameraSlot {
+    cam_world_buf: wgpu::Buffer,
+    cam_world_group: wgpu::BindGroup,
+    cam_near_buf: wgpu::Buffer,
+    cam_near_group: wgpu::BindGroup,
+    cam_far_buf: wgpu::Buffer,
+    cam_far_group: wgpu::BindGroup,
+    last_computed_frame: u64,
+    last_world_uploaded_frame: u64,
+    last_shadow_uploaded_frame: u64,
+    eye_local: [f64; 3],
+    pv_tile: Mat4,
+    pv_tile_f32: [f32; 16],
+    near_lpv_tile: Mat4,
+    far_lpv_tile: Mat4,
+    _alloc_guard: GpuAllocGuard,
+}
+
+impl Drop for TilePropCameraSlot {
+    fn drop(&mut self) {
+        self.cam_world_buf.destroy();
+        self.cam_near_buf.destroy();
+        self.cam_far_buf.destroy();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SortedPropDraw {
+    tex_sort_id: u32,
+    mesh_slot: u32,
+    cam_slot: u32,
+    batch_slot: u32,
+    quarter_idx: u8,
+    instance_count: u32,
+}
+
+struct TilePropQuarterGpu {
+    count: u32,
+    _store: KitInstanceStore,
+    group: wgpu::BindGroup,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    _alloc_guard: GpuAllocGuard,
+}
+
+struct TilePropBatchData {
+    tile: (i32, i32, i32),
+    tile_lat: f64,
+    tile_lng: f64,
+    cam_key: TilePropCameraKey,
+    quarter_starts: [usize; 5],
+    quarters: [Option<TilePropQuarterGpu>; 4],
+    built_footprints_version: u64,
+    built_building_version: u64,
+    built_relief_sig: u64,
+    byte_size: u64,
+}
+
 struct InstancedBatch {
     asset_id: String,
+    lod1_asset_id: String,
     inputs: Vec<EndureInstanceInput>,
     cached_ground_m: Vec<f32>,
     cached_ground_keys: Vec<Option<(TileKey, u64)>>,
-    instance_store: KitInstanceStore,
-    instance_group: wgpu::BindGroup,
+    instance_store: Option<KitInstanceStore>,
+    instance_group: Option<wgpu::BindGroup>,
+    tile_prop: Option<TilePropBatchData>,
     active_count: u32,
+    active_detail_level: u8,
     has_wind: bool,
     /// Effective max draw distance (metres) driving distance LOD + zoom prefix-thinning tier.
     max_draw_distance_m: f64,
@@ -622,8 +1003,9 @@ struct InstancedBatch {
     bounding_radius_m: f64,
     half_elev_span_m: f64,
     has_relative_to_ground: bool,
+    mesh_radius_m: f64,
     byte_size: u64,
-    _alloc_guard: GpuAllocGuard,
+    _alloc_guard: Option<GpuAllocGuard>,
 }
 
 /// Resolves an instance's effective max draw distance in metres (`> 0` explicit,
@@ -1035,6 +1417,7 @@ pub struct EndureWorldSubsystem {
     building_lru_clock: u64,
 
     // Instanced kits & T3 environment props
+    kit_camera_layout: wgpu::BindGroupLayout,
     kit_instances_layout: wgpu::BindGroupLayout,
     kit_texture_layout: wgpu::BindGroupLayout,
     kit_camera_world_buffer: wgpu::Buffer,
@@ -1047,10 +1430,24 @@ pub struct EndureWorldSubsystem {
     white_texture_group: wgpu::BindGroup,
     kit_pipeline: wgpu::RenderPipeline,
     kit_shadow_pipeline: wgpu::RenderPipeline,
-    instanced_meshes: HashMap<String, RegisteredInstancedMesh>,
-    instanced_batches: BTreeMap<String, InstancedBatch>,
+    shared_instanced_textures: HashMap<SharedTexKey, SharedInstancedTexture>,
+    next_shared_tex_id: u32,
+    instanced_mesh_slots: SlotTable<RegisteredInstancedMesh>,
+    instanced_meshes: HashMap<String, usize>,
+    instanced_batch_slots: SlotTable<InstancedBatch>,
+    instanced_batches: BTreeMap<String, usize>,
+    tile_prop_camera_slots: SlotTable<TilePropCameraSlot>,
+    tile_prop_cameras: HashMap<TilePropCameraKey, usize>,
+    prop_frame_counter: u64,
+    sorted_prop_world_draws: Vec<SortedPropDraw>,
+    sorted_prop_near_shadow_draws: Vec<SortedPropDraw>,
+    sorted_prop_far_shadow_draws: Vec<SortedPropDraw>,
     instance_scratch: Vec<u8>,
     replaced_buildings: Option<SharedReplacedBuildings>,
+    building_footprints_version: u64,
+    drawn_instanced_prop_count_last_frame: u32,
+    drawn_instanced_triangle_count_last_frame: u64,
+    instanced_batch_rebuilds_total: u64,
 
     // Tree-pattern pack-building kit tiles (`endure-kit-tiles.wgsl`)
     kit_tile_uniform_layout: wgpu::BindGroupLayout,
@@ -2147,6 +2544,7 @@ impl EndureWorldSubsystem {
             building_shadow_pipeline,
             building_tiles: BTreeMap::new(),
             building_lru_clock: 0,
+            kit_camera_layout,
             kit_instances_layout,
             kit_texture_layout,
             kit_camera_world_buffer,
@@ -2159,10 +2557,24 @@ impl EndureWorldSubsystem {
             white_texture_group,
             kit_pipeline,
             kit_shadow_pipeline,
+            shared_instanced_textures: HashMap::new(),
+            next_shared_tex_id: 1,
+            instanced_mesh_slots: SlotTable::default(),
             instanced_meshes: HashMap::new(),
+            instanced_batch_slots: SlotTable::default(),
             instanced_batches: BTreeMap::new(),
+            tile_prop_camera_slots: SlotTable::default(),
+            tile_prop_cameras: HashMap::new(),
+            prop_frame_counter: 0,
+            sorted_prop_world_draws: Vec::new(),
+            sorted_prop_near_shadow_draws: Vec::new(),
+            sorted_prop_far_shadow_draws: Vec::new(),
             instance_scratch: Vec::new(),
             replaced_buildings: None,
+            building_footprints_version: 0,
+            drawn_instanced_prop_count_last_frame: 0,
+            drawn_instanced_triangle_count_last_frame: 0,
+            instanced_batch_rebuilds_total: 0,
             kit_tile_uniform_layout,
             kit_tile_uniforms_buf,
             kit_tile_uniforms_group,
@@ -2304,9 +2716,271 @@ impl EndureWorldSubsystem {
     }
 
     /// Total instanced prop/tree instances actively scheduled for drawing in the last frame
-    /// (after distance culling and archive-model footprint suppression).
+    /// (after distance culling, frustum culling, zoom thinning, and building/archive suppression).
     pub fn drawn_instanced_prop_count(&self) -> u32 {
-        self.instanced_batches.values().map(|b| b.active_count).sum()
+        self.drawn_instanced_prop_count_last_frame
+    }
+
+    /// Total instanced prop/tree triangles scheduled for drawing in the last frame
+    /// (reflects detail 0 vs detail 1 `_lod1` mesh triangle counts).
+    pub fn drawn_instanced_triangle_count(&self) -> u64 {
+        self.drawn_instanced_triangle_count_last_frame
+    }
+
+    /// Cumulative number of GPU instance buffer builds/rebuilds for tile prop batches.
+    /// Must remain constant (0 per-frame rebuilds) during steady-state rendering, panning, and zooming.
+    pub fn instanced_batch_rebuilds_total(&self) -> u64 {
+        self.instanced_batch_rebuilds_total
+    }
+
+    /// Number of unique deduplicated GPU textures shared by registered instanced prop meshes.
+    pub fn shared_instanced_texture_count(&self) -> u32 {
+        self.shared_instanced_textures.len() as u32
+    }
+
+    fn ensure_tile_prop_camera_slot(&mut self, key: TilePropCameraKey) -> usize {
+        if let Some(&slot_idx) = self.tile_prop_cameras.get(&key) {
+            return slot_idx;
+        }
+        let make_tile_cam = |label: &str| {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: KIT_CAMERA_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.kit_camera_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.env_buffer.as_entire_binding() },
+                ],
+            });
+            (buf, grp)
+        };
+        let (cam_world_buf, cam_world_group) = make_tile_cam("endure tile prop cam world");
+        let (cam_near_buf, cam_near_group) = make_tile_cam("endure tile prop cam near");
+        let (cam_far_buf, cam_far_group) = make_tile_cam("endure tile prop cam far");
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, KIT_CAMERA_BYTES * 3, 3, 0);
+        let slot_idx = self.tile_prop_camera_slots.insert(TilePropCameraSlot {
+            cam_world_buf,
+            cam_world_group,
+            cam_near_buf,
+            cam_near_group,
+            cam_far_buf,
+            cam_far_group,
+            last_computed_frame: 0,
+            last_world_uploaded_frame: 0,
+            last_shadow_uploaded_frame: 0,
+            eye_local: [0.0; 3],
+            pv_tile: matrix::IDENTITY,
+            pv_tile_f32: [0.0; 16],
+            near_lpv_tile: matrix::IDENTITY,
+            far_lpv_tile: matrix::IDENTITY,
+            _alloc_guard: alloc_guard,
+        });
+        self.tile_prop_cameras.insert(key, slot_idx);
+        slot_idx
+    }
+
+    fn prune_unused_tile_prop_cameras(&mut self) {
+        let mut active_keys: HashSet<TilePropCameraKey> = HashSet::new();
+        for batch in self.instanced_batch_slots.values() {
+            if let Some(tp) = &batch.tile_prop {
+                active_keys.insert(tp.cam_key);
+            }
+        }
+        let stale: Vec<TilePropCameraKey> = self
+            .tile_prop_cameras
+            .keys()
+            .copied()
+            .filter(|k| !active_keys.contains(k))
+            .collect();
+        for k in stale {
+            if let Some(slot_idx) = self.tile_prop_cameras.remove(&k) {
+                self.tile_prop_camera_slots.remove(slot_idx);
+            }
+        }
+    }
+
+    fn release_shared_instanced_texture(&mut self, key: SharedTexKey) {
+        let should_remove = if let Some(entry) = self.shared_instanced_textures.get_mut(&key) {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.shared_instanced_textures.remove(&key);
+        }
+    }
+
+    fn is_suppressed_by_tile_buildings(
+        tile: (i32, i32, i32),
+        inst: &EndureInstanceInput,
+        building_tiles: &BTreeMap<String, ProceduralBuildingTile>,
+        kit_tiles: &BTreeMap<String, KitTileInstances>,
+    ) -> bool {
+        if (inst.flags & ENDURE_FLAG_LANDMARK) != 0 {
+            return false;
+        }
+        let target = T { z: tile.0, x: tile.1, y: tile.2 };
+        let limit = max_mercator_latitude();
+        let [inst_nx, inst_ny] = world_mercator(inst.lat.to_radians().clamp(-limit, limit), inst.lng.to_radians());
+        let hits_spans = |origin_lat: f64, origin_lng: f64, spans: &[EndureKitBuildingPickSpan]| -> bool {
+            if spans.is_empty() {
+                return false;
+            }
+            let o_lat_rad = origin_lat.to_radians().clamp(-limit, limit);
+            let [o_nx, o_ny] = world_mercator(o_lat_rad, origin_lng.to_radians());
+            let m_per_norm = 40_075_016.686 * o_lat_rad.cos().abs().max(1e-6);
+            let mut dnx = inst_nx - o_nx;
+            if dnx > 0.5 { dnx -= 1.0; } else if dnx < -0.5 { dnx += 1.0; }
+            let east_m = (dnx * m_per_norm) as f32;
+            let north_m = ((o_ny - inst_ny) * m_per_norm) as f32;
+            spans.iter().any(|s| {
+                let min_x = s.min_x.min(s.max_x);
+                let max_x = s.min_x.max(s.max_x);
+                let min_y = s.min_y.min(s.max_y);
+                let max_y = s.min_y.max(s.max_y);
+                east_m >= min_x && east_m <= max_x && north_m >= min_y && north_m <= max_y
+            })
+        };
+        for (k, bt) in building_tiles {
+            if parse_endure_tile_key(k) == Some(target)
+                && hits_spans(bt.tile_lat, bt.tile_lng, &bt.building_spans)
+            {
+                return true;
+            }
+        }
+        for (k, kt) in kit_tiles {
+            if parse_endure_tile_key(k) == Some(target)
+                && hits_spans(kt.tile_lat, kt.tile_lng, &kt.building_spans)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tile_prop_quarters(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        is_webgl2: bool,
+        alloc_counters: &Arc<GpuAllocCounters>,
+        kit_instances_layout: &wgpu::BindGroupLayout,
+        tile: (i32, i32, i32),
+        tile_lat: f64,
+        tile_lng: f64,
+        inputs: &[EndureInstanceInput],
+        quarter_starts: &[usize; 5],
+        cached_ground_m: &[f32],
+        relief_strength: f64,
+        mesh_radius_m: f64,
+        model_footprints: &[ArchiveModelFootprint],
+        building_tiles: &BTreeMap<String, ProceduralBuildingTile>,
+        kit_tiles: &BTreeMap<String, KitTileInstances>,
+    ) -> ([Option<TilePropQuarterGpu>; 4], u64) {
+        let mut quarters: [Option<TilePropQuarterGpu>; 4] = [None, None, None, None];
+        let mut total_bytes = 0u64;
+        let limit = max_mercator_latitude();
+        let mut bytes_scratch = Vec::new();
+        let _ = mesh_radius_m;
+
+        for q in 0..4 {
+            let start = quarter_starts[q];
+            let end = quarter_starts[q + 1].min(inputs.len());
+            if start >= end {
+                continue;
+            }
+            bytes_scratch.clear();
+            let mut count = 0u32;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut min_z = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut max_z = f32::NEG_INFINITY;
+            let mut max_scale_xz = 0.0f32;
+            let mut max_scale_y = 0.0f32;
+            for idx in start..end {
+                let inst = &inputs[idx];
+                if !model_footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
+                    let [nx, ny] = world_mercator(inst.lat.to_radians().clamp(-limit, limit), inst.lng.to_radians());
+                    if model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
+                        continue;
+                    }
+                }
+                if Self::is_suppressed_by_tile_buildings(tile, inst, building_tiles, kit_tiles) {
+                    continue;
+                }
+                let gm = cached_ground_m.get(idx).copied();
+                let model = instance_tile_local_matrix(inst, tile_lat, tile_lng, gm, relief_strength);
+                for &v in &model {
+                    bytes_scratch.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+                bytes_scratch.extend_from_slice(&inst.tint_rgb[0].to_le_bytes());
+                bytes_scratch.extend_from_slice(&inst.tint_rgb[1].to_le_bytes());
+                bytes_scratch.extend_from_slice(&inst.tint_rgb[2].to_le_bytes());
+                bytes_scratch.extend_from_slice(&(inst.flags as f32).to_le_bytes());
+
+                let tx = model[12] as f32;
+                let ty = model[13] as f32;
+                let tz = model[14] as f32;
+                min_x = min_x.min(tx);
+                max_x = max_x.max(tx);
+                min_y = min_y.min(ty);
+                max_y = max_y.max(ty);
+                min_z = min_z.min(tz);
+                max_z = max_z.max(tz);
+                max_scale_xz = max_scale_xz.max(inst.scale_xyz[0].abs().max(inst.scale_xyz[1].abs()));
+                max_scale_y = max_scale_y.max(inst.scale_xyz[2].abs());
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            let pad_xy = max_scale_xz * 4.0;
+            let aabb_min = [min_x - pad_xy, min_y - pad_xy, min_z - 2.0];
+            let aabb_max = [max_x + pad_xy, max_y + pad_xy, max_z + max_scale_y * 12.0];
+            let (store, group, byte_size, buf_c, tex_c) = if is_webgl2 {
+                let mut tex = DataTextureBuffer::new(device, "endure tile prop quarter tex", (count as usize) * 5);
+                tex.write_bytes(device, queue, &bytes_scratch);
+                let grp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("endure tile prop quarter webgl2"),
+                    layout: kit_instances_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
+                });
+                let b = tex.byte_size();
+                (KitInstanceStore::DataTexture(tex), grp, b, 0, 1)
+            } else {
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("endure tile prop quarter"),
+                    contents: &bytes_scratch,
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let grp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("endure tile prop quarter"),
+                    layout: kit_instances_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+                });
+                let b = bytes_scratch.len() as u64;
+                (KitInstanceStore::Storage(buf), grp, b, 1, 0)
+            };
+            let alloc_guard = GpuAllocGuard::new(alloc_counters, byte_size, buf_c, tex_c);
+            total_bytes += byte_size;
+            quarters[q] = Some(TilePropQuarterGpu {
+                count,
+                _store: store,
+                group,
+                aabb_min,
+                aabb_max,
+                _alloc_guard: alloc_guard,
+            });
+        }
+        (quarters, total_bytes)
     }
 
     /// Validates that a procedural building tile buffer strictly uses the v2 14-float layout
@@ -2513,6 +3187,7 @@ impl EndureWorldSubsystem {
             + u32::from(opaque_index_buffer.is_some())
             + u32::from(contact_index_buffer.is_some());
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, buf_count, 0);
+        self.building_footprints_version = self.building_footprints_version.wrapping_add(1);
         self.building_tiles.insert(
             key.clone(),
             ProceduralBuildingTile {
@@ -2569,6 +3244,7 @@ impl EndureWorldSubsystem {
         let removed = self.building_tiles.remove(key).is_some();
         if removed {
             self.content_version = self.content_version.wrapping_add(1);
+            self.building_footprints_version = self.building_footprints_version.wrapping_add(1);
         }
         removed
     }
@@ -2650,6 +3326,7 @@ impl EndureWorldSubsystem {
     }
 
     /// Registers an instanced mesh asset (`pos3 + normal3 + uv2 + wind_flex1`) for T1 kits & T3 props.
+    /// Deduplicates identical palette textures by content hash so shared palettes upload ONCE.
     pub fn register_instanced_mesh(
         &mut self,
         asset_id: String,
@@ -2657,8 +3334,13 @@ impl EndureWorldSubsystem {
         indices: &[u32],
         texture_rgba: Option<(&[u8], u32, u32)>,
     ) {
+        if let Some(old_slot) = self.instanced_meshes.remove(&asset_id)
+            && let Some(old) = self.instanced_mesh_slots.remove(old_slot)
+            && let Some(tex_key) = old.shared_tex_key
+        {
+            self.release_shared_instanced_texture(tex_key);
+        }
         if vertices.len() < ENDURE_KIT_VERTEX_FLOATS || indices.is_empty() {
-            self.instanced_meshes.remove(&asset_id);
             return;
         }
         let v_bytes = f32_slice_as_bytes(vertices);
@@ -2673,42 +3355,63 @@ impl EndureWorldSubsystem {
             contents: &i_bytes,
             usage: wgpu::BufferUsages::INDEX,
         });
-        let (tex_opt, texture_group, tex_bytes) = match texture_rgba {
+        let (shared_tex_key, tex_sort_id, texture_group) = match texture_rgba {
             Some((rgba, w, h)) if w > 0 && h > 0 => {
-                let (tex, view, bytes) =
-                    create_srgb_texture_no_mips(&self.device, &self.queue, "endure kit albedo", rgba, w, h);
-                let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("endure kit texture"),
-                    layout: &self.kit_texture_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    ],
-                });
-                (Some(tex), grp, bytes)
+                let key = compute_rgba_content_key(rgba, w, h);
+                if let Some(existing) = self.shared_instanced_textures.get_mut(&key) {
+                    existing.ref_count += 1;
+                    (Some(key), existing.id, existing.texture_group.clone())
+                } else {
+                    let (tex, view, bytes) =
+                        create_srgb_texture_no_mips(&self.device, &self.queue, "endure kit albedo", rgba, w, h);
+                    let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("endure kit texture"),
+                        layout: &self.kit_texture_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        ],
+                    });
+                    let tex_guard = GpuAllocGuard::new(&self.alloc_counters, bytes, 0, 1);
+                    let id = self.next_shared_tex_id;
+                    self.next_shared_tex_id = self.next_shared_tex_id.wrapping_add(1).max(1);
+                    self.shared_instanced_textures.insert(
+                        key,
+                        SharedInstancedTexture {
+                            id,
+                            _texture: tex,
+                            texture_group: grp.clone(),
+                            byte_size: bytes,
+                            ref_count: 1,
+                            _alloc_guard: tex_guard,
+                        },
+                    );
+                    (Some(key), id, grp)
+                }
             }
-            _ => (None, self.white_texture_group.clone(), 0),
+            _ => (None, 0, self.white_texture_group.clone()),
         };
-        let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64 + tex_bytes;
+        let byte_size = v_bytes.len() as u64 + i_bytes.len() as u64;
         let local_aabb = compute_vertex_aabb(vertices, ENDURE_KIT_VERTEX_FLOATS);
-        let tex_count = u32::from(tex_opt.is_some());
-        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, tex_count);
-        self.instanced_meshes.insert(
-            asset_id,
-            RegisteredInstancedMesh {
-                vertex_buffer,
-                index_buffer,
-                index_count: indices.len() as u32,
-                _texture: tex_opt,
-                texture_group,
-                local_aabb,
-                byte_size,
-                _alloc_guard: alloc_guard,
-            },
-        );
+        let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, 0);
+        let slot = self.instanced_mesh_slots.insert(RegisteredInstancedMesh {
+            tex_sort_id,
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+            shared_tex_key,
+            texture_group,
+            local_aabb,
+            byte_size,
+            _alloc_guard: alloc_guard,
+        });
+        self.instanced_meshes.insert(asset_id, slot);
     }
 
     /// Sets or replaces an instanced placement batch for `asset_id`.
+    /// For tile prop batches (`parse_tile_prop_key(batch_key)` succeeds and non-landmark),
+    /// partitions once into the 4 priority-sorted `TileQuarters` static GPU buffers (`<= 4000` per tile)
+    /// so steady-state panning & zooming require ZERO CPU buffer rebuilds.
     pub fn set_instanced_batch(
         &mut self,
         batch_key: String,
@@ -2716,9 +3419,122 @@ impl EndureWorldSubsystem {
         instances: Vec<EndureInstanceInput>,
     ) {
         if instances.is_empty() {
-            self.instanced_batches.remove(&batch_key);
+            self.remove_instanced_batch(&batch_key);
             return;
         }
+        let lod1_asset_id = format!("{asset_id}_lod1");
+        let mesh_radius_m = self
+            .instanced_meshes
+            .get(&asset_id)
+            .and_then(|&slot| self.instanced_mesh_slots.get(slot))
+            .and_then(|m| m.local_aabb)
+            .map_or(8.0, |(mn, mx)| {
+                let rx = f64::from(mn[0].abs().max(mx[0].abs()));
+                let ry = f64::from(mn[1].abs().max(mx[1].abs()));
+                let rz = f64::from(mn[2].abs().max(mx[2].abs()));
+                (rx * rx + ry * ry + rz * rz).sqrt()
+            });
+        let raw_max_draw_m = instances
+            .iter()
+            .map(resolve_prop_max_distance_m)
+            .fold(0.0_f64, f64::max);
+        let parsed_tile = parse_tile_prop_key(&batch_key);
+        let is_static_tile_prop = parsed_tile.is_some() && raw_max_draw_m <= 700.0;
+
+        self.content_version = self.content_version.wrapping_add(1);
+        if let Some(old_slot) = self.instanced_batches.remove(&batch_key) {
+            self.instanced_batch_slots.remove(old_slot);
+        }
+
+        if let (true, Some(tile)) = (is_static_tile_prop, parsed_tile) {
+            let (sorted_inputs, quarter_starts) =
+                partition_and_sort_tile_quarters(tile, instances, TILE_PROP_MAXIMUM_PER_TILE);
+            let has_wind = sorted_inputs.iter().any(|i| (i.flags & ENDURE_FLAG_WIND_ENABLED) != 0);
+            let (
+                center_lng,
+                center_lat,
+                center_elev_m,
+                bounding_radius_m,
+                half_elev_span_m,
+                max_draw_distance_m,
+                has_relative_to_ground,
+            ) = compute_batch_bounds(&sorted_inputs, mesh_radius_m);
+            let n = sorted_inputs.len();
+            let cached_ground_m = vec![0.0; n];
+            let cached_ground_keys = vec![None; n];
+            let (tile_lat, tile_lng) = tile_center_geo(tile.0, tile.1, tile.2);
+
+            let (model_footprints, footprints_version) = self
+                .replaced_buildings
+                .as_ref()
+                .map(|shared| {
+                    let rb = shared.lock().expect("not poisoned");
+                    (rb.model_footprints.clone(), rb.footprints_version)
+                })
+                .unwrap_or_else(|| (Vec::new(), 0));
+
+            let (quarters, q_bytes) = Self::build_tile_prop_quarters(
+                &self.device,
+                &self.queue,
+                self.is_webgl2,
+                &self.alloc_counters,
+                &self.kit_instances_layout,
+                tile,
+                tile_lat,
+                tile_lng,
+                &sorted_inputs,
+                &quarter_starts,
+                &cached_ground_m,
+                0.0,
+                mesh_radius_m,
+                &model_footprints,
+                &self.building_tiles,
+                &self.kit_tiles,
+            );
+            self.instanced_batch_rebuilds_total += 1;
+
+            let cam_key = (tile.0, tile.1, tile.2, has_relative_to_ground);
+            self.ensure_tile_prop_camera_slot(cam_key);
+
+            let slot = self.instanced_batch_slots.insert(InstancedBatch {
+                asset_id,
+                lod1_asset_id,
+                inputs: sorted_inputs,
+                cached_ground_m,
+                cached_ground_keys,
+                instance_store: None,
+                instance_group: None,
+                tile_prop: Some(TilePropBatchData {
+                    tile,
+                    tile_lat,
+                    tile_lng,
+                    cam_key,
+                    quarter_starts,
+                    quarters,
+                    built_footprints_version: footprints_version,
+                    built_building_version: self.building_footprints_version,
+                    built_relief_sig: 0,
+                    byte_size: q_bytes,
+                }),
+                active_count: 0,
+                active_detail_level: 0,
+                has_wind,
+                max_draw_distance_m,
+                center_lng,
+                center_lat,
+                center_elev_m,
+                bounding_radius_m,
+                half_elev_span_m,
+                has_relative_to_ground,
+                mesh_radius_m,
+                byte_size: q_bytes,
+                _alloc_guard: None,
+            });
+            self.instanced_batches.insert(batch_key, slot);
+            self.prune_unused_tile_prop_cameras();
+            return;
+        }
+
         let has_wind = instances.iter().any(|i| (i.flags & ENDURE_FLAG_WIND_ENABLED) != 0);
         let cap = instances.len().max(1) as u64;
         let (instance_store, instance_group, byte_size) = if self.is_webgl2 {
@@ -2750,17 +3566,6 @@ impl EndureWorldSubsystem {
             KitInstanceStore::DataTexture(_) => (0, 1),
         };
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, buf_c, tex_c);
-        self.content_version = self.content_version.wrapping_add(1);
-        let mesh_radius_m = self
-            .instanced_meshes
-            .get(&asset_id)
-            .and_then(|m| m.local_aabb)
-            .map_or(8.0, |(mn, mx)| {
-                let rx = f64::from(mn[0].abs().max(mx[0].abs()));
-                let ry = f64::from(mn[1].abs().max(mx[1].abs()));
-                let rz = f64::from(mn[2].abs().max(mx[2].abs()));
-                (rx * rx + ry * ry + rz * rz).sqrt()
-            });
         let (
             center_lng,
             center_lat,
@@ -2771,33 +3576,41 @@ impl EndureWorldSubsystem {
             has_relative_to_ground,
         ) = compute_batch_bounds(&instances, mesh_radius_m);
         let n = instances.len();
-        self.instanced_batches.insert(
-            batch_key,
-            InstancedBatch {
-                asset_id,
-                inputs: instances,
-                cached_ground_m: vec![0.0; n],
-                cached_ground_keys: vec![None; n],
-                instance_store,
-                instance_group,
-                active_count: 0,
-                has_wind,
-                max_draw_distance_m,
-                center_lng,
-                center_lat,
-                center_elev_m,
-                bounding_radius_m,
-                half_elev_span_m,
-                has_relative_to_ground,
-                byte_size,
-                _alloc_guard: alloc_guard,
-            },
-        );
+        let slot = self.instanced_batch_slots.insert(InstancedBatch {
+            asset_id,
+            lod1_asset_id,
+            inputs: instances,
+            cached_ground_m: vec![0.0; n],
+            cached_ground_keys: vec![None; n],
+            instance_store: Some(instance_store),
+            instance_group: Some(instance_group),
+            tile_prop: None,
+            active_count: 0,
+            active_detail_level: 0,
+            has_wind,
+            max_draw_distance_m,
+            center_lng,
+            center_lat,
+            center_elev_m,
+            bounding_radius_m,
+            half_elev_span_m,
+            has_relative_to_ground,
+            mesh_radius_m,
+            byte_size,
+            _alloc_guard: Some(alloc_guard),
+        });
+        self.instanced_batches.insert(batch_key, slot);
+        self.prune_unused_tile_prop_cameras();
     }
 
     pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
-        let removed = self.instanced_batches.remove(batch_key).is_some();
+        let removed = if let Some(slot) = self.instanced_batches.remove(batch_key) {
+            self.instanced_batch_slots.remove(slot).is_some()
+        } else {
+            false
+        };
         if removed {
+            self.prune_unused_tile_prop_cameras();
             self.content_version = self.content_version.wrapping_add(1);
         }
         removed
@@ -3150,6 +3963,7 @@ impl EndureWorldSubsystem {
         });
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 2, 0);
         self.content_version = self.content_version.wrapping_add(1);
+        self.building_footprints_version = self.building_footprints_version.wrapping_add(1);
         self.kit_tiles.insert(
             tile_key,
             KitTileInstances {
@@ -3180,6 +3994,7 @@ impl EndureWorldSubsystem {
     pub fn remove_kit_tile_instances(&mut self, tile_key: &str) -> bool {
         if let Some(prev) = self.kit_tiles.remove(tile_key) {
             self.decrement_tile_kit_refcounts(&prev);
+            self.building_footprints_version = self.building_footprints_version.wrapping_add(1);
             self.evict_kit_modules_if_over_budget(None);
             true
         } else {
@@ -3189,6 +4004,9 @@ impl EndureWorldSubsystem {
 
     /// Clears all per-tile pack-building kit instance buffers.
     pub fn clear_kit_tile_instances(&mut self) {
+        if !self.kit_tiles.is_empty() {
+            self.building_footprints_version = self.building_footprints_version.wrapping_add(1);
+        }
         self.kit_tiles.clear();
         self.kit_module_refcounts.clear();
         self.kit_tile_draws.clear();
@@ -3239,7 +4057,7 @@ impl EndureWorldSubsystem {
     pub fn has_ambient_animation(&self) -> bool {
         self.weather.is_animating()
             || self.water_tiles.values().any(|t| t.has_animated_water)
-            || self.instanced_batches.values().any(|b| b.has_wind)
+            || self.instanced_batch_slots.values().any(|b| b.has_wind)
             || !self.routes.is_empty()
     }
 
@@ -3259,7 +4077,17 @@ impl EndureWorldSubsystem {
         self.building_tiles.clear();
         self.water_tiles.clear();
         self.instanced_meshes.clear();
+        self.instanced_mesh_slots.clear();
+        self.shared_instanced_textures.clear();
         self.instanced_batches.clear();
+        self.instanced_batch_slots.clear();
+        self.tile_prop_cameras.clear();
+        self.tile_prop_camera_slots.clear();
+        self.sorted_prop_world_draws.clear();
+        self.sorted_prop_near_shadow_draws.clear();
+        self.sorted_prop_far_shadow_draws.clear();
+        self.drawn_instanced_prop_count_last_frame = 0;
+        self.drawn_instanced_triangle_count_last_frame = 0;
         self.kit_palettes.clear();
         self.kit_modules.clear();
         self.kit_module_refcounts.clear();
@@ -3717,7 +4545,7 @@ impl EndureWorldSubsystem {
 
         // 4. Instanced props / trees / T3 landmarks (`relative_to_ground == true`)
         if relief.is_active {
-            for batch in self.instanced_batches.values_mut() {
+            for batch in self.instanced_batch_slots.values_mut() {
                 for (i, inst) in batch.inputs.iter().enumerate() {
                     if !inst.relative_to_ground {
                         continue;
@@ -3823,7 +4651,8 @@ impl EndureWorldSubsystem {
             }
         }
 
-        for (batch_key, batch) in &self.instanced_batches {
+        for (batch_key, &batch_slot) in &self.instanced_batches {
+            let Some(batch) = self.instanced_batch_slots.get(batch_slot) else { continue };
             for (i, inst) in batch.inputs.iter().enumerate() {
                 if !inst.relative_to_ground {
                     continue;
@@ -3888,11 +4717,13 @@ impl EndureWorldSubsystem {
         let kit_tile_count = self.kit_tiles.len() as u32;
         let kit_instance_count: u32 = self.kit_tiles.values().map(|t| t.instance_count).sum();
 
-        let meshes: u64 = self.instanced_meshes.values().map(|m| m.byte_size).sum();
-        let batches: u64 = self.instanced_batches.values().map(|b| b.byte_size).sum();
+        let meshes: u64 = self.instanced_mesh_slots.values().map(|m| m.byte_size).sum();
+        let shared_prop_tex: u64 = self.shared_instanced_textures.values().map(|t| t.byte_size).sum();
+        let batches: u64 = self.instanced_batch_slots.values().map(|b| b.byte_size).sum();
+        let tile_prop_cam_bytes: u64 = self.tile_prop_cameras.len() as u64 * (KIT_CAMERA_BYTES * 3);
         let routes = self.route_mesh.as_ref().map_or(0, |m| m.byte_size);
         let volumes = self.volume_mesh.as_ref().map_or(0, |m| m.byte_size);
-        let props_and_other_bytes = meshes + batches + routes + volumes;
+        let props_and_other_bytes = meshes + shared_prop_tex + batches + tile_prop_cam_bytes + routes + volumes;
 
         let kit_cpu_pack_bytes: u64 = self
             .kit_immkit_packs
@@ -3988,58 +4819,84 @@ impl EndureWorldSubsystem {
             .unwrap_or_default();
 
         // 1a. Registered instanced props (transformed AABB ray test, respecting zoom prefix-thinning
-        //     and skipping props suppressed by archive models).
-        for (batch_key, batch) in &self.instanced_batches {
-            let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
-            let Some((lmin, lmax)) = mesh.local_aabb else { continue };
-            let share = prop_density_share(batch.max_draw_distance_m, cam.planning_zoom);
-            let prefix_len = prop_thinned_count(batch.inputs.len(), share);
-            if prefix_len == 0 {
+        //     and skipping props suppressed by archive models / tile buildings).
+        for (batch_key, &batch_slot) in &self.instanced_batches {
+            let Some(batch) = self.instanced_batch_slots.get(batch_slot) else { continue };
+            let Some(mesh) = self
+                .instanced_meshes
+                .get(&batch.asset_id)
+                .and_then(|&s| self.instanced_mesh_slots.get(s))
+            else {
                 continue;
-            }
+            };
+            let Some((lmin, lmax)) = mesh.local_aabb else { continue };
             let aabb_min = [f64::from(lmin[0]), f64::from(lmin[1]), f64::from(lmin[2])];
             let aabb_max = [f64::from(lmax[0]), f64::from(lmax[1]), f64::from(lmax[2])];
-            for (inst_idx, inst) in batch.inputs[..prefix_len].iter().enumerate() {
-                if !model_footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
-                    let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
-                    if model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
-                        continue;
-                    }
+            let ranges: Vec<std::ops::Range<usize>> = if let Some(tp) = &batch.tile_prop {
+                let share = tile_prop_density_share(batch.max_draw_distance_m, cam.planning_zoom);
+                if share <= 0.0 {
+                    continue;
                 }
-                let ground_m = batch.cached_ground_m.get(inst_idx).copied();
-                let (model, _, _) = instance_world_matrix_with_ground(inst, ground_m, &cam.flat, cam.relief);
-                let Some(inv_model) = matrix::inverted(&model) else { continue };
-                let local_orig = transform_point(&inv_model, ray_origin);
-                let local_dir = transform_dir(&inv_model, ray_dir);
-                if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max)
-                    && t > 0.0
-                {
-                    let hit_world = [
-                        ray_origin[0] + ray_dir[0] * t,
-                        ray_origin[1] + ray_dir[1] * t,
-                        ray_origin[2] + ray_dir[2] * t,
-                    ];
-                    let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
-                    let reported_elev = if inst.relative_to_ground && cam.relief.is_active {
-                        ground_m.unwrap_or(0.0) + inst.elev_m
-                    } else {
-                        inst.elev_m
-                    };
-                    consider_solid(
-                        t,
-                        EndurePickResult {
-                            kind: EndurePickKind::InstancedProp,
-                            id: inst.pick_id,
-                            seed: 0.0,
-                            tile_key: batch_key.clone(),
-                            lng,
-                            lat,
-                            elev_m: reported_elev,
-                            distance_m: (t * meters_per_unit) as f32,
-                            model_id: String::new(),
-                            landmark_slug: String::new(),
-                        },
-                    );
+                (0..4)
+                    .filter_map(|q| {
+                        let s = tp.quarter_starts[q];
+                        let e = tp.quarter_starts[q + 1].min(batch.inputs.len());
+                        let drawn = tile_prop_quarter_drawn_count(e.saturating_sub(s), share);
+                        (drawn > 0).then_some(s..(s + drawn))
+                    })
+                    .collect()
+            } else {
+                let share = prop_density_share(batch.max_draw_distance_m, cam.planning_zoom);
+                let prefix_len = prop_thinned_count(batch.inputs.len(), share);
+                if prefix_len == 0 {
+                    continue;
+                }
+                vec![0..prefix_len]
+            };
+            for range in ranges {
+                for inst_idx in range {
+                    let inst = &batch.inputs[inst_idx];
+                    if !model_footprints.is_empty() && (inst.flags & ENDURE_FLAG_LANDMARK) == 0 {
+                        let [nx, ny] = world_mercator(inst.lat.to_radians(), inst.lng.to_radians());
+                        if model_footprints.iter().any(|fp| fp.contains_mercator_xyz(nx, ny, inst.elev_m)) {
+                            continue;
+                        }
+                    }
+                    let ground_m = batch.cached_ground_m.get(inst_idx).copied();
+                    let (model, _, _) = instance_world_matrix_with_ground(inst, ground_m, &cam.flat, cam.relief);
+                    let Some(inv_model) = matrix::inverted(&model) else { continue };
+                    let local_orig = transform_point(&inv_model, ray_origin);
+                    let local_dir = transform_dir(&inv_model, ray_dir);
+                    if let Some(t) = ray_aabb_intersect(local_orig, local_dir, aabb_min, aabb_max)
+                        && t > 0.0
+                    {
+                        let hit_world = [
+                            ray_origin[0] + ray_dir[0] * t,
+                            ray_origin[1] + ray_dir[1] * t,
+                            ray_origin[2] + ray_dir[2] * t,
+                        ];
+                        let (lng, lat) = flat_world_to_geo([hit_world[0], hit_world[1]], &cam.flat);
+                        let reported_elev = if inst.relative_to_ground && cam.relief.is_active {
+                            ground_m.unwrap_or(0.0) + inst.elev_m
+                        } else {
+                            inst.elev_m
+                        };
+                        consider_solid(
+                            t,
+                            EndurePickResult {
+                                kind: EndurePickKind::InstancedProp,
+                                id: inst.pick_id,
+                                seed: 0.0,
+                                tile_key: batch_key.clone(),
+                                lng,
+                                lat,
+                                elev_m: reported_elev,
+                                distance_m: (t * meters_per_unit) as f32,
+                                model_id: String::new(),
+                                landmark_slug: String::new(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -4478,7 +5335,6 @@ impl RenderSubsystem for EndureWorldSubsystem {
             RenderLayer::ShadowCasters,
             RenderLayer::FarShadowCasters,
             RenderLayer::BuildingExtrusion,
-            RenderLayer::SceneModels,
             RenderLayer::AppLayers,
         ]
     }
@@ -4546,28 +5402,265 @@ impl RenderSubsystem for EndureWorldSubsystem {
         }
 
         // 4. Update instanced kit & prop batches:
-        //    - Zoom prefix-thinning by max_draw_distance_m tier (priority-ordered blue-noise prefix slice)
-        //    - Fast per-tile bounding-sphere distance & frustum early-out (skips distant/off-screen tiles in O(1))
-        //    - Float64 -> float32 world matrices, per-instance distance cull, archive-model suppression
-        //    - 1 instanced draw per model per tile (both WebGPU SSBO and WebGL2 DataTexture paths)
-        let model_footprints: Vec<ArchiveModelFootprint> = self
-            .replaced_buildings
-            .as_ref()
-            .map(|shared| {
-                let rb = shared.lock().expect("not poisoned");
-                if rb.model_footprints.is_empty() {
-                    Vec::new()
-                } else {
-                    rb.model_footprints.clone()
-                }
-            })
-            .unwrap_or_default();
+        //    - Tile prop batches: static 4-quarter GPU buffers built ONCE at upload (0 per-frame rebuilds!),
+        //      upstream smooth zoom thinning `share = min(1, 2^(zoom - 16.5))` (`minimumZoom = 14.0`),
+        //      detail 0 (`>= 16.5`) vs detail 1 (`< 16.5`, `_lod1`) mesh selection,
+        //      per-quarter O(1) 6-plane frustum culling, per-tile 4000 cap, and revision-gated building/archive clearance.
+        //    - Non-tile / landmark batches: existing world-space path with detail 0/1 mesh selection.
+        self.prop_frame_counter = self.prop_frame_counter.wrapping_add(1).max(1);
+        let prop_frame_id = self.prop_frame_counter;
+        self.sorted_prop_world_draws.clear();
+        self.sorted_prop_near_shadow_draws.clear();
+        self.sorted_prop_far_shadow_draws.clear();
+
+        let (footprints_version, has_non_tile_batches) = {
+            let ver = self
+                .replaced_buildings
+                .as_ref()
+                .map_or(0, |shared| shared.lock().expect("not poisoned").footprints_version);
+            let non_tile = self.instanced_batch_slots.values().any(|b| b.tile_prop.is_none());
+            (ver, non_tile)
+        };
+        let needs_footprints_vec = has_non_tile_batches
+            || self.instanced_batch_slots.values().any(|b| {
+                b.tile_prop
+                    .as_ref()
+                    .is_some_and(|tp| tp.built_footprints_version != footprints_version)
+            });
+        let model_footprints: Vec<ArchiveModelFootprint> = if needs_footprints_vec {
+            self.replaced_buildings
+                .as_ref()
+                .map(|shared| {
+                    let rb = shared.lock().expect("not poisoned");
+                    if rb.model_footprints.is_empty() {
+                        Vec::new()
+                    } else {
+                        rb.model_footprints.clone()
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let camera_frustum = &context.view.camera.frustum;
-        for batch in self.instanced_batches.values_mut() {
-            if !self.instanced_meshes.contains_key(&batch.asset_id) {
+        let detail_level = tile_prop_detail_level(context.planning_zoom);
+        let relief_strength = if context.relief.is_active { context.relief.strength } else { 0.0 };
+        let relief_sig = if context.relief.is_active {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            h ^= context.relief.strength.to_bits();
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= self.last_shadow_signature;
+            h
+        } else {
+            0
+        };
+
+        // Precompute per-tile total instance counts to enforce cross-batch `maximumPerTile = 4000`.
+        let mut tile_totals: HashMap<(i32, i32, i32), usize> = HashMap::new();
+        for batch in self.instanced_batch_slots.values() {
+            if let Some(tp) = &batch.tile_prop {
+                let c: usize = tp.quarters.iter().flatten().map(|q| q.count as usize).sum();
+                *tile_totals.entry(tp.tile).or_insert(0) += c;
+            }
+        }
+
+        let mut total_drawn_props = 0u32;
+        let mut total_drawn_tris = 0u64;
+        for (batch_slot, batch) in self.instanced_batch_slots.iter_mut() {
+            batch.active_detail_level = detail_level;
+            let resolved_mesh = if detail_level >= 1
+                && let Some(&lod1_slot) = self.instanced_meshes.get(&batch.lod1_asset_id)
+                && let Some(m) = self.instanced_mesh_slots.get(lod1_slot)
+            {
+                Some((lod1_slot, m.index_count, m.tex_sort_id))
+            } else {
+                self.instanced_meshes
+                    .get(&batch.asset_id)
+                    .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)))
+            };
+            let Some((mesh_slot, mesh_index_count, tex_sort_id)) = resolved_mesh else {
                 batch.active_count = 0;
                 continue;
+            };
+
+            if let Some(tp) = &mut batch.tile_prop {
+                // Rebuild static quarter buffers ONLY when archive footprints, tile buildings, or active relief changed!
+                let needs_relief_rebuild = batch.has_relative_to_ground && tp.built_relief_sig != relief_sig;
+                if tp.built_footprints_version != footprints_version
+                    || tp.built_building_version != self.building_footprints_version
+                    || needs_relief_rebuild
+                {
+                    let (new_quarters, q_bytes) = Self::build_tile_prop_quarters(
+                        &self.device,
+                        queue,
+                        self.is_webgl2,
+                        &self.alloc_counters,
+                        &self.kit_instances_layout,
+                        tp.tile,
+                        tp.tile_lat,
+                        tp.tile_lng,
+                        &batch.inputs,
+                        &tp.quarter_starts,
+                        &batch.cached_ground_m,
+                        relief_strength,
+                        batch.mesh_radius_m,
+                        &model_footprints,
+                        &self.building_tiles,
+                        &self.kit_tiles,
+                    );
+                    tp.quarters = new_quarters;
+                    tp.built_footprints_version = footprints_version;
+                    tp.built_building_version = self.building_footprints_version;
+                    tp.built_relief_sig = relief_sig;
+                    tp.byte_size = q_bytes;
+                    batch.byte_size = q_bytes;
+                    self.instanced_batch_rebuilds_total += 1;
+                }
+
+                let raw_share = tile_prop_density_share(batch.max_draw_distance_m, context.planning_zoom);
+                let tile_total = tile_totals.get(&tp.tile).copied().unwrap_or(0);
+                let cap_scale = if tile_total > TILE_PROP_MAXIMUM_PER_TILE {
+                    TILE_PROP_MAXIMUM_PER_TILE as f32 / tile_total as f32
+                } else {
+                    1.0
+                };
+                let effective_share = raw_share * cap_scale;
+                if effective_share <= 0.0 {
+                    batch.active_count = 0;
+                    continue;
+                }
+
+                // Shared per-tile camera uniform: compute `pv_tile`, `eye_local`, `light_pv_tile`
+                // AT MOST ONCE per active tile per frame (<= 4 tiles instead of 91 batches!).
+                let Some(&cam_slot_idx) = self.tile_prop_cameras.get(&tp.cam_key) else {
+                    batch.active_count = 0;
+                    continue;
+                };
+                let Some(cam_slot) = self.tile_prop_camera_slots.get_mut(cam_slot_idx) else {
+                    batch.active_count = 0;
+                    continue;
+                };
+                if cam_slot.last_computed_frame != prop_frame_id {
+                    let (mut t_tile, tile_origin, tile_u) =
+                        tile_local_model_matrix(tp.tile_lat, tp.tile_lng, &flat, context.relief);
+                    if context.relief.is_active && batch.has_relative_to_ground {
+                        t_tile[14] = -context.relief.datum_metres
+                            * context.relief.strength
+                            * context.relief.world_units_per_meter;
+                    }
+                    let inv_u = 1.0 / tile_u.max(1e-12);
+                    cam_slot.eye_local = [
+                        (eye[0] - tile_origin[0]) * inv_u,
+                        (eye[1] - tile_origin[1]) * inv_u,
+                        (eye[2] - t_tile[14]) * inv_u,
+                    ];
+                    cam_slot.pv_tile = matrix::multiply(&context.view.camera.projection_view, &t_tile);
+                    // GPU depth buffer uses `RenderCamera::gpu_clip_depth_adjustment()` (scaling clip Z by
+                    // REAL_DEPTH_SCALE so basemap flat layers & Endure ground/water share exact clip depth).
+                    let gpu_pv_tile = matrix::multiply(
+                        &map_camera::RenderCamera::gpu_clip_depth_adjustment(),
+                        &cam_slot.pv_tile,
+                    );
+                    for (dst, &src) in cam_slot.pv_tile_f32.iter_mut().zip(&gpu_pv_tile) {
+                        *dst = src as f32;
+                    }
+                    cam_slot.near_lpv_tile = matrix::multiply(&context.shadow.near_light_proj_view, &t_tile);
+                    if context.shadow.is_active {
+                        cam_slot.far_lpv_tile = matrix::multiply(&context.shadow.far_light_proj_view, &t_tile);
+                    }
+                    cam_slot.last_computed_frame = prop_frame_id;
+                }
+
+                let mut batch_world = 0u32;
+                let mut batch_near_shadow = 0u32;
+                let mut batch_far_shadow = 0u32;
+                let relief_pad_m = if context.relief.is_active && batch.has_relative_to_ground { 250.0 } else { 0.0 };
+
+                for (q_idx, q_opt) in tp.quarters.iter().enumerate() {
+                    let Some(q) = q_opt.as_ref() else { continue };
+                    if q.count == 0 {
+                        continue;
+                    }
+                    if !tile_aabb_within_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max, batch.max_draw_distance_m) {
+                        continue;
+                    }
+                    let in_view = is_tile_aabb_visible_in_clip(&cam_slot.pv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
+                    let in_near_shadow = context.shadow.is_active
+                        && is_tile_aabb_visible_in_clip(&cam_slot.near_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
+                    let in_far_shadow = context.shadow.is_active
+                        && is_tile_aabb_visible_in_clip(&cam_slot.far_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
+                    let drawn = tile_prop_quarter_drawn_count(q.count as usize, effective_share) as u32;
+                    if in_view && drawn > 0 {
+                        batch_world = batch_world.saturating_add(drawn);
+                        self.sorted_prop_world_draws.push(SortedPropDraw {
+                            tex_sort_id,
+                            mesh_slot: mesh_slot as u32,
+                            cam_slot: cam_slot_idx as u32,
+                            batch_slot: batch_slot as u32,
+                            quarter_idx: q_idx as u8,
+                            instance_count: drawn,
+                        });
+                    }
+                    if in_near_shadow && drawn > 0 {
+                        batch_near_shadow = batch_near_shadow.saturating_add(drawn);
+                        self.sorted_prop_near_shadow_draws.push(SortedPropDraw {
+                            tex_sort_id,
+                            mesh_slot: mesh_slot as u32,
+                            cam_slot: cam_slot_idx as u32,
+                            batch_slot: batch_slot as u32,
+                            quarter_idx: q_idx as u8,
+                            instance_count: drawn,
+                        });
+                    }
+                    if in_far_shadow && drawn > 0 {
+                        batch_far_shadow = batch_far_shadow.saturating_add(drawn);
+                        self.sorted_prop_far_shadow_draws.push(SortedPropDraw {
+                            tex_sort_id,
+                            mesh_slot: mesh_slot as u32,
+                            cam_slot: cam_slot_idx as u32,
+                            batch_slot: batch_slot as u32,
+                            quarter_idx: q_idx as u8,
+                            instance_count: drawn,
+                        });
+                    }
+                }
+                batch.active_count = batch_world;
+                if batch_world > 0 && cam_slot.last_world_uploaded_frame != prop_frame_id {
+                    Self::write_camera_with_light(
+                        queue,
+                        &cam_slot.cam_world_buf,
+                        &cam_slot.pv_tile_f32,
+                        cam_slot.eye_local,
+                        1.0,
+                        &cam_slot.near_lpv_tile,
+                    );
+                    cam_slot.last_world_uploaded_frame = prop_frame_id;
+                }
+                if (batch_near_shadow > 0 || batch_far_shadow > 0) && cam_slot.last_shadow_uploaded_frame != prop_frame_id {
+                    Self::write_camera_with_light(
+                        queue,
+                        &cam_slot.cam_near_buf,
+                        &cam_slot.pv_tile_f32,
+                        cam_slot.eye_local,
+                        1.0,
+                        &cam_slot.near_lpv_tile,
+                    );
+                    Self::write_camera_with_light(
+                        queue,
+                        &cam_slot.cam_far_buf,
+                        &cam_slot.pv_tile_f32,
+                        cam_slot.eye_local,
+                        1.0,
+                        &cam_slot.far_lpv_tile,
+                    );
+                    cam_slot.last_shadow_uploaded_frame = prop_frame_id;
+                }
+                total_drawn_props = total_drawn_props.saturating_add(batch_world);
+                total_drawn_tris = total_drawn_tris
+                    .saturating_add(u64::from(mesh_index_count / 3) * u64::from(batch_world));
+                continue;
             }
+
             let share = prop_density_share(batch.max_draw_distance_m, context.planning_zoom);
             let prefix_len = prop_thinned_count(batch.inputs.len(), share);
             if prefix_len == 0 {
@@ -4640,24 +5733,52 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 active += 1;
             }
             batch.active_count = active;
-            if !self.instance_scratch.is_empty() {
-                match &mut batch.instance_store {
+            if !self.instance_scratch.is_empty()
+                && let Some(store) = &mut batch.instance_store
+            {
+                match store {
                     KitInstanceStore::Storage(buf) => {
                         queue.write_buffer(buf, 0, &self.instance_scratch);
                     }
                     KitInstanceStore::DataTexture(tex) => {
                         if tex.write_bytes(&self.device, queue, &self.instance_scratch) {
-                            batch.instance_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            batch.instance_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("endure kit instances webgl2"),
                                 layout: &self.kit_instances_layout,
                                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(tex.view()) }],
-                            });
+                            }));
                             batch.byte_size = tex.byte_size();
                         }
                     }
                 }
             }
+            if active > 0 {
+                let draw = SortedPropDraw {
+                    tex_sort_id,
+                    mesh_slot: mesh_slot as u32,
+                    cam_slot: GLOBAL_PROP_CAM_SLOT,
+                    batch_slot: batch_slot as u32,
+                    quarter_idx: u8::MAX,
+                    instance_count: active,
+                };
+                self.sorted_prop_world_draws.push(draw);
+                if context.shadow.is_active {
+                    self.sorted_prop_near_shadow_draws.push(draw);
+                    self.sorted_prop_far_shadow_draws.push(draw);
+                }
+            }
+            total_drawn_props = total_drawn_props.saturating_add(active);
+            total_drawn_tris = total_drawn_tris
+                .saturating_add(u64::from(mesh_index_count / 3) * u64::from(active));
         }
+        self.sorted_prop_world_draws
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+        self.sorted_prop_near_shadow_draws
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+        self.sorted_prop_far_shadow_draws
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+        self.drawn_instanced_prop_count_last_frame = total_drawn_props;
+        self.drawn_instanced_triangle_count_last_frame = total_drawn_tris;
 
         // 4b. Update dynamic-offset per-tile uniforms & thinned draw list for pack-building kit tiles.
         // Mirrors `trees.rs`: no draws below `KIT_MINIMUM_ZOOM` (14.5), linear density ramp 0.25..1.0
@@ -4856,11 +5977,6 @@ impl RenderSubsystem for EndureWorldSubsystem {
         if !self.has_flat_frame {
             return;
         }
-        let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0)
-            || !self.kit_tile_draws.is_empty();
-        if has_kits {
-            availability.scene_models_enabled = true;
-        }
         let has_app = !self.water_tiles.is_empty()
             || self.weather.is_animating()
             || self.route_mesh.is_some()
@@ -4900,24 +6016,56 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
                     }
                 }
-                let has_kits = self.instanced_batches.values().any(|b| b.active_count > 0);
-                if has_kits {
+                let shadow_draws = if is_near {
+                    &self.sorted_prop_near_shadow_draws
+                } else {
+                    &self.sorted_prop_far_shadow_draws
+                };
+                if !shadow_draws.is_empty() {
                     pass.set_pipeline(&self.kit_shadow_pipeline);
-                    pass.set_bind_group(
-                        0,
-                        if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
-                        &[],
-                    );
-                    for batch in self.instanced_batches.values() {
-                        if batch.active_count == 0 {
-                            continue;
+                    let mut last_tex_id = u32::MAX;
+                    let mut last_mesh_slot = u32::MAX;
+                    let mut last_cam_slot = u32::MAX - 1;
+                    for draw in shadow_draws {
+                        let Some(mesh) = self.instanced_mesh_slots.get(draw.mesh_slot as usize) else { continue };
+                        let Some(batch) = self.instanced_batch_slots.get(draw.batch_slot as usize) else { continue };
+                        let inst_group = if draw.quarter_idx < 4 {
+                            batch
+                                .tile_prop
+                                .as_ref()
+                                .and_then(|tp| tp.quarters[draw.quarter_idx as usize].as_ref())
+                                .map(|q| &q.group)
+                        } else {
+                            batch.instance_group.as_ref()
+                        };
+                        let Some(ig) = inst_group else { continue };
+                        if draw.tex_sort_id != last_tex_id {
+                            pass.set_bind_group(2, &mesh.texture_group, &[]);
+                            last_tex_id = draw.tex_sort_id;
                         }
-                        let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
-                        pass.set_bind_group(1, &batch.instance_group, &[]);
-                        pass.set_bind_group(2, &mesh.texture_group, &[]);
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
+                        if draw.mesh_slot != last_mesh_slot {
+                            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                            last_mesh_slot = draw.mesh_slot;
+                        }
+                        if draw.cam_slot != last_cam_slot {
+                            if draw.cam_slot == GLOBAL_PROP_CAM_SLOT {
+                                pass.set_bind_group(
+                                    0,
+                                    if is_near { &self.kit_camera_near_group } else { &self.kit_camera_far_group },
+                                    &[],
+                                );
+                            } else if let Some(slot) = self.tile_prop_camera_slots.get(draw.cam_slot as usize) {
+                                pass.set_bind_group(
+                                    0,
+                                    if is_near { &slot.cam_near_group } else { &slot.cam_far_group },
+                                    &[],
+                                );
+                            }
+                            last_cam_slot = draw.cam_slot;
+                        }
+                        pass.set_bind_group(1, ig, &[]);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..draw.instance_count);
                     }
                 }
                 if !self.kit_tile_draws.is_empty() && self.kit_tile_uniform_slot_count > 0 {
@@ -4962,35 +6110,13 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 }
             }
             RenderLayer::BuildingExtrusion => {
-                if self.building_tiles.is_empty() {
-                    return;
-                }
-                pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-                pass.set_pipeline(&self.building_opaque_pipeline);
-                pass.set_bind_group(0, &self.building_camera_world_group, &[]);
-                for tile in self.building_tiles.values() {
-                    let Some(ib) = &tile.opaque_index_buffer else { continue };
-                    if tile.opaque_index_count == 0 {
-                        continue;
-                    }
-                    pass.set_bind_group(1, &tile.tile_bind_group, &[]);
-                    pass.set_bind_group(
-                        2,
-                        tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
-                        &[],
-                    );
-                    pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
-                }
-                // Contact-shadow AO rings
-                let any_contact = self.building_tiles.values().any(|t| t.contact_index_count > 0);
-                if any_contact {
-                    pass.set_pipeline(&self.building_contact_pipeline);
+                if !self.building_tiles.is_empty() {
+                    pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
+                    pass.set_pipeline(&self.building_opaque_pipeline);
                     pass.set_bind_group(0, &self.building_camera_world_group, &[]);
                     for tile in self.building_tiles.values() {
-                        let Some(ib) = &tile.contact_index_buffer else { continue };
-                        if tile.contact_index_count == 0 {
+                        let Some(ib) = &tile.opaque_index_buffer else { continue };
+                        if tile.opaque_index_count == 0 {
                             continue;
                         }
                         pass.set_bind_group(1, &tile.tile_bind_group, &[]);
@@ -5001,26 +6127,47 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         );
                         pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
+                        pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
                     }
                 }
-            }
-            RenderLayer::SceneModels => {
-                let has_prop_batches = self.instanced_batches.values().any(|b| b.active_count > 0);
-                if has_prop_batches {
+                if !self.sorted_prop_world_draws.is_empty() {
                     pass.set_pipeline(&self.kit_pipeline);
-                    pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
                     pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-                    for batch in self.instanced_batches.values() {
-                        if batch.active_count == 0 {
-                            continue;
+                    let mut last_tex_id = u32::MAX;
+                    let mut last_mesh_slot = u32::MAX;
+                    let mut last_cam_slot = u32::MAX - 1;
+                    for draw in &self.sorted_prop_world_draws {
+                        let Some(mesh) = self.instanced_mesh_slots.get(draw.mesh_slot as usize) else { continue };
+                        let Some(batch) = self.instanced_batch_slots.get(draw.batch_slot as usize) else { continue };
+                        let inst_group = if draw.quarter_idx < 4 {
+                            batch
+                                .tile_prop
+                                .as_ref()
+                                .and_then(|tp| tp.quarters[draw.quarter_idx as usize].as_ref())
+                                .map(|q| &q.group)
+                        } else {
+                            batch.instance_group.as_ref()
+                        };
+                        let Some(ig) = inst_group else { continue };
+                        if draw.tex_sort_id != last_tex_id {
+                            pass.set_bind_group(2, &mesh.texture_group, &[]);
+                            last_tex_id = draw.tex_sort_id;
                         }
-                        let Some(mesh) = self.instanced_meshes.get(&batch.asset_id) else { continue };
-                        pass.set_bind_group(1, &batch.instance_group, &[]);
-                        pass.set_bind_group(2, &mesh.texture_group, &[]);
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.active_count);
+                        if draw.mesh_slot != last_mesh_slot {
+                            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                            last_mesh_slot = draw.mesh_slot;
+                        }
+                        if draw.cam_slot != last_cam_slot {
+                            if draw.cam_slot == GLOBAL_PROP_CAM_SLOT {
+                                pass.set_bind_group(0, &self.kit_camera_world_group, &[]);
+                            } else if let Some(slot) = self.tile_prop_camera_slots.get(draw.cam_slot as usize) {
+                                pass.set_bind_group(0, &slot.cam_world_group, &[]);
+                            }
+                            last_cam_slot = draw.cam_slot;
+                        }
+                        pass.set_bind_group(1, ig, &[]);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..draw.instance_count);
                     }
                 }
                 if !self.kit_tile_draws.is_empty() && self.kit_tile_uniform_slot_count > 0 {
@@ -5132,6 +6279,27 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         }
                     }
                 }
+                // Contact-shadow AO rings
+                let any_contact = self.building_tiles.values().any(|t| t.contact_index_count > 0);
+                if any_contact {
+                    pass.set_pipeline(&self.building_contact_pipeline);
+                    pass.set_bind_group(0, &self.building_camera_world_group, &[]);
+                    for tile in self.building_tiles.values() {
+                        let Some(ib) = &tile.contact_index_buffer else { continue };
+                        if tile.contact_index_count == 0 {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                        pass.set_bind_group(
+                            2,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
+                            &[],
+                        );
+                        pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..tile.contact_index_count, 0, 0..1);
+                    }
+                }
             }
             RenderLayer::AppLayers => {
                 // 1. Ground water tiles
@@ -5204,7 +6372,15 @@ impl Drop for EndureWorldSubsystem {
         self.building_tiles.clear();
         self.water_tiles.clear();
         self.instanced_meshes.clear();
+        self.instanced_mesh_slots.clear();
+        self.shared_instanced_textures.clear();
         self.instanced_batches.clear();
+        self.instanced_batch_slots.clear();
+        self.tile_prop_cameras.clear();
+        self.tile_prop_camera_slots.clear();
+        self.sorted_prop_world_draws.clear();
+        self.sorted_prop_near_shadow_draws.clear();
+        self.sorted_prop_far_shadow_draws.clear();
         self.kit_palettes.clear();
         self.kit_modules.clear();
         self.kit_module_refcounts.clear();
@@ -5296,5 +6472,33 @@ mod tests {
         assert!(
             EndureWorldSubsystem::validate_procedural_building_buffer(&v2_3_verts, &[0, 1, 2], &[]).is_ok()
         );
+    }
+
+    #[test]
+    fn tight_aabb_quarter_culling_accepts_onscreen_and_rejects_offscreen() {
+        // Orthographic-like clip transform mapping tile-local [-100, 100] x [-100, 100] x [0, 100] -> NDC [-1, 1] x [-1, 1] x [0, 1].
+        #[rustfmt::skip]
+        let pv_tile: Mat4 = [
+            0.01, 0.0,  0.0,  0.0,
+            0.0,  0.01, 0.0,  0.0,
+            0.0,  0.0,  0.01, 0.0,
+            0.0,  0.0,  0.0,  1.0,
+        ];
+        // On-screen quarter near tile origin.
+        let on_min = [-20.0f32, -20.0, 0.0];
+        let on_max = [40.0f32, 40.0, 15.0];
+        assert!(is_tile_aabb_visible_in_clip(&pv_tile, on_min, on_max, 0.0));
+        assert!(tile_aabb_within_xy_distance([0.0, 0.0, 50.0], on_min, on_max, 600.0));
+
+        // Off-screen quarter to the right (x in [150, 350] => clip x in [1.5, 3.5] > w=1).
+        let off_right_min = [150.0f32, -20.0, 0.0];
+        let off_right_max = [350.0f32, 40.0, 15.0];
+        assert!(!is_tile_aabb_visible_in_clip(&pv_tile, off_right_min, off_right_max, 0.0));
+
+        // Distant quarter beyond 600 m XY distance (closest point at x=700, eye at x=0).
+        let far_min = [700.0f32, -20.0, 0.0];
+        let far_max = [900.0f32, 40.0, 15.0];
+        assert!(!tile_aabb_within_xy_distance([0.0, 0.0, 50.0], far_min, far_max, 600.0));
+        assert!(tile_aabb_within_xy_distance([200.0, 0.0, 50.0], far_min, far_max, 600.0));
     }
 }

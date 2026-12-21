@@ -27,8 +27,12 @@ pub use immkit::{
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::{
-    EndureWorldSubsystem, GpuAllocCounters, live_gpu_allocations, prop_density_share,
-    prop_thinned_count, resolve_prop_max_distance_m,
+    EndureWorldSubsystem, GpuAllocCounters, TILE_PROP_FULL_DENSITY_ZOOM,
+    TILE_PROP_GROUND_SCATTER_MIN_ZOOM, TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM,
+    TILE_PROP_NEAR_DETAIL_ZOOM, live_gpu_allocations, parse_tile_prop_key,
+    partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
+    resolve_prop_max_distance_m, tile_prop_density_share, tile_prop_detail_level,
+    tile_prop_quarter, tile_prop_quarter_drawn_count, tree_instance_priority, tree_priority_hash,
 };
 pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
@@ -2501,6 +2505,174 @@ mod tests {
                 engine.endure_drawn_instanced_prop_count(),
                 4,
                 "landmarks (>700m) must never be zoom-thinned while trees (<13.5), tufts (<15.2), and far tiles cull to 0"
+            );
+        }
+    }
+
+    #[test]
+    fn step2b_upstream_tree_quarter_runs_share_lod_dedup_and_zero_rebuilds() {
+        // 1. Upstream constants & smooth zoom share
+        assert_eq!(TILE_PROP_MINIMUM_ZOOM, 14.0);
+        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.2);
+        assert_eq!(TILE_PROP_NEAR_DETAIL_ZOOM, 16.5);
+        assert_eq!(TILE_PROP_MAXIMUM_PER_TILE, 4000);
+
+        assert_eq!(tile_prop_density_share(250.0, 13.99), 0.0);
+        let share_159 = tile_prop_density_share(250.0, 15.9);
+        let share_161 = tile_prop_density_share(250.0, 16.1);
+        let share_162 = tile_prop_density_share(250.0, 16.2);
+        let share_172 = tile_prop_density_share(250.0, 17.2);
+        let share_182 = tile_prop_density_share(250.0, 18.2);
+        assert!((share_159 - 2f32.powf(15.9 - 18.2)).abs() < 1e-5);
+        assert!((share_161 - 2f32.powf(16.1 - 18.2)).abs() < 1e-5);
+        assert!((share_162 - 0.25).abs() < 1e-5);
+        assert!((share_172 - 0.5).abs() < 1e-5);
+        assert_eq!(share_182, 1.0);
+        assert!(share_161 > share_159 && (share_161 - share_159) < 0.12, "smooth z15.9->z16.1 transition");
+
+        assert_eq!(tile_prop_detail_level(16.49), 1);
+        assert_eq!(tile_prop_detail_level(16.5), 0);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_162), 25);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_172), 50);
+        assert_eq!(tile_prop_quarter_drawn_count(100, 0.001), 1);
+        assert_eq!(tile_prop_quarter_drawn_count(0, 1.0), 0);
+
+        // 2. Tile key parsing & quarter partitioning + maximumPerTile=4000 cap
+        assert_eq!(parse_tile_prop_key("tile_props:15/5268/12708:h4bp_tree_oak_m_flat"), Some((15, 5268, 12708)));
+        assert_eq!(parse_tile_prop_key("15/5268/12708"), Some((15, 5268, 12708)));
+        assert_eq!(parse_tile_prop_key("london_trees"), None);
+
+        let tile = (15, 5268, 12708);
+        let (tile_lat, tile_lng) = geometry::tile_center_geo(tile.0, tile.1, tile.2);
+        let mut raw_instances = Vec::with_capacity(4400);
+        for i in 0..4400u64 {
+            let qx = if (i & 1) == 0 { -0.0004 } else { 0.0004 };
+            let qy = if (i & 2) == 0 { 0.0004 } else { -0.0004 };
+            raw_instances.push(EndureInstanceInput {
+                lng: tile_lng + qx + ((i / 4) as f64) * 1e-7,
+                lat: tile_lat + qy + ((i / 4) as f64) * 1e-7,
+                max_distance_m: 250.0,
+                pick_id: i + 1,
+                ..Default::default()
+            });
+        }
+        let (sorted, starts) = partition_and_sort_tile_quarters(tile, raw_instances, TILE_PROP_MAXIMUM_PER_TILE);
+        assert_eq!(sorted.len(), 4000, "enforces maximumPerTile=4000");
+        assert_eq!(starts[4], 4000);
+        for q in 0..4 {
+            let slice = &sorted[starts[q]..starts[q + 1]];
+            assert_eq!(slice.len(), 1000, "balanced cap across all 4 quarters");
+            for pair in slice.windows(2) {
+                let k0 = (tree_instance_priority(pair[0].lng, pair[0].lat), pair[0].pick_id);
+                let k1 = (tree_instance_priority(pair[1].lng, pair[1].lat), pair[1].pick_id);
+                assert!(k0 <= k1, "quarter {q} must be priority-sorted");
+            }
+        }
+
+        // 3. End-to-end GPU check on both WebGPU/Native SSBO & WebGL2 DataTexture:
+        //    - Content-hash palette dedup (48 meshes sharing 2 palettes -> 2 GPU textures!)
+        //    - Detail 0 (4 tris) vs Detail 1 _lod1 (1 tri) switch at z16.5
+        //    - Smooth z15.9 -> z16.1 thinning with 0 per-frame buffer rebuilds across pan/zoom!
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let lod0_v: [f32; ENDURE_KIT_VERTEX_FLOATS * 6] = [
+            -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+             1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+             1.0,  1.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+            -1.0,  1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+             0.0,  0.0, 4.0, 0.0, 0.0, 1.0, 0.5, 0.5, 1.0,
+             0.0,  0.5, 3.0, 0.0, 0.0, 1.0, 0.5, 0.7, 1.0,
+        ];
+        let lod0_i: [u32; 12] = [0, 1, 2, 0, 2, 3, 2, 3, 4, 1, 2, 5]; // 4 triangles
+        let lod1_i: [u32; 3] = [0, 1, 4]; // 1 triangle
+
+        for is_webgl2 in [false, true] {
+            let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen_with_webgl2(
+                128, 128, &tiles, &settings, is_webgl2,
+            ))
+            .expect("offscreen engine");
+
+            // Register 48 meshes sharing just 2 distinct palette textures
+            let pal_a = vec![120u8; 16 * 16 * 4];
+            let pal_b = vec![200u8; 16 * 16 * 4];
+            for i in 0..48 {
+                let pal = if i % 2 == 0 { &pal_a } else { &pal_b };
+                engine.register_instanced_mesh(format!("kit_{i}"), &lod0_v, &lod0_i, Some((pal, 16, 16)));
+            }
+            assert_eq!(
+                engine.endure_shared_instanced_texture_count(),
+                2,
+                "48 meshes sharing 2 palettes must deduplicate to 2 GPU textures"
+            );
+
+            engine.register_instanced_mesh("oak".to_owned(), &lod0_v, &lod0_i, Some((&pal_a, 16, 16)));
+            engine.register_instanced_mesh("oak_lod1".to_owned(), &lod0_v, &lod1_i, Some((&pal_a, 16, 16)));
+            assert_eq!(engine.endure_shared_instanced_texture_count(), 2);
+
+            let instances: Vec<EndureInstanceInput> = (0..80u64)
+                .map(|i| {
+                    let qx = if (i & 1) == 0 { -0.0002 } else { 0.0002 };
+                    let qy = if (i & 2) == 0 { 0.0002 } else { -0.0002 };
+                    EndureInstanceInput {
+                        lng: tile_lng + qx + ((i / 4) as f64) * 1e-6,
+                        lat: tile_lat + qy + ((i / 4) as f64) * 1e-6,
+                        max_distance_m: 250.0,
+                        pick_id: i + 1,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            engine.set_instanced_batch(
+                format!("tile_props:{}/{}/{}:oak", tile.0, tile.1, tile.2),
+                "oak".to_owned(),
+                instances,
+            );
+            let rebuilds_after_upload = engine.endure_instanced_batch_rebuilds_total();
+            assert_eq!(rebuilds_after_upload, 1, "static quarter buffers built once at upload");
+
+            // Below minimumZoom (14.0) -> 0 instances, 0 triangles, 0 rebuilds
+            engine.set_camera_position(tile_lat, tile_lng, 13.8, 0.0, 0.0).unwrap();
+            engine.render().unwrap();
+            assert_eq!(engine.endure_drawn_instanced_prop_count(), 0);
+            assert_eq!(engine.endure_drawn_instanced_triangle_count(), 0);
+
+            // At z15.9 -> detail 1 (_lod1: 1 tri/instance) + thinned smoothly
+            engine.set_camera_position(tile_lat, tile_lng, 15.9, 0.0, 0.0).unwrap();
+            engine.render().unwrap();
+            let drawn_159 = engine.endure_drawn_instanced_prop_count();
+            let tris_159 = engine.endure_drawn_instanced_triangle_count();
+            assert!(drawn_159 > 0 && drawn_159 < 80, "z15.9 must draw thinned prefix, got {drawn_159}");
+            assert_eq!(tris_159, u64::from(drawn_159), "z15.9 must use _lod1 (1 tri/instance)");
+
+            // At z16.4 -> still detail 1 (_lod1), smoothly higher count than z15.9
+            engine.set_camera_position(tile_lat, tile_lng, 16.4, 0.0, 0.0).unwrap();
+            engine.render().unwrap();
+            let drawn_164 = engine.endure_drawn_instanced_prop_count();
+            let tris_164 = engine.endure_drawn_instanced_triangle_count();
+            assert!(drawn_164 > drawn_159 && drawn_164 < 80, "z16.4 ({drawn_164}) > z15.9 ({drawn_159})");
+            assert_eq!(tris_164, u64::from(drawn_164), "z16.4 must use _lod1 (1 tri/instance)");
+
+            // At z16.6 -> detail 0 (4 tris/instance) and 100% density (all visible quarters)
+            engine.set_camera_position(tile_lat, tile_lng, 16.6, 0.0, 0.0).unwrap();
+            engine.render().unwrap();
+            let drawn_166 = engine.endure_drawn_instanced_prop_count();
+            let tris_166 = engine.endure_drawn_instanced_triangle_count();
+            assert!(drawn_166 > 0);
+            assert_eq!(tris_166, u64::from(drawn_166) * 4, "z16.6 must use detail 0 (4 tris/instance)");
+
+            // Pan slightly and render 5 steady-state frames -> ZERO rebuilds!
+            for step in 0..5 {
+                engine
+                    .set_camera_position(tile_lat + (step as f64) * 1e-5, tile_lng + (step as f64) * 1e-5, 16.6, 0.0, 0.0)
+                    .unwrap();
+                engine.render().unwrap();
+            }
+            assert_eq!(
+                engine.endure_instanced_batch_rebuilds_total(),
+                rebuilds_after_upload,
+                "ZERO per-frame GPU instance buffer rebuilds across pan/zoom (is_webgl2={is_webgl2})"
             );
         }
     }

@@ -182,6 +182,70 @@ pub fn instance_world_matrix_with_ground(
     (m, pos, u)
 }
 
+/// Center `(lat_deg, lng_deg)` of slippy-map Mercator tile `(z, x, y)`.
+pub fn tile_center_geo(z: i32, x: i32, y: i32) -> (f64, f64) {
+    let n = f64::from(1u32 << (z.clamp(0, 22) as u32));
+    let nx = (f64::from(x) + 0.5) / n;
+    let ny = (f64::from(y) + 0.5) / n;
+    let lng_deg = longitude_from_normalized_world_x(nx).to_degrees();
+    let lat_deg = latitude_from_normalized_world_y(ny).to_degrees();
+    (lat_deg, lng_deg)
+}
+
+/// Camera-independent tile-local Z-up metres model matrix relative to `(tile_lng, tile_lat, 0.0)`.
+/// When premultiplied by `tile_local_model_matrix(tile_lat, tile_lng, flat, relief)` via per-tile
+/// `EndureKitCamera`, reproduces `instance_world_matrix_with_ground` with zero pan/zoom rebuilds.
+pub fn instance_tile_local_matrix(
+    inst: &EndureInstanceInput,
+    tile_lat: f64,
+    tile_lng: f64,
+    ground_m: Option<f32>,
+    relief_strength: f64,
+) -> Mat4 {
+    let limit = max_mercator_latitude();
+    let tile_lat_rad = tile_lat.to_radians().clamp(-limit, limit);
+    let inst_lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+    let [tile_nx, tile_ny] = world_mercator(tile_lat_rad, tile_lng.to_radians());
+    let [inst_nx, inst_ny] = world_mercator(inst_lat_rad, inst.lng.to_radians());
+    let tile_cos = tile_lat_rad.cos().abs().max(1e-6);
+    let inst_cos = inst_lat_rad.cos().abs().max(1e-6);
+    let tile_m_per_norm = 40_075_016.686 * tile_cos;
+    let mut dnx = inst_nx - tile_nx;
+    if dnx > 0.5 {
+        dnx -= 1.0;
+    } else if dnx < -0.5 {
+        dnx += 1.0;
+    }
+    let east_m = dnx * tile_m_per_norm;
+    let north_m = (tile_ny - inst_ny) * tile_m_per_norm;
+    let scale_ratio = tile_cos / inst_cos;
+    let local_z_m = if relief_strength > 0.0 && inst.relative_to_ground {
+        let gm = f64::from(ground_m.unwrap_or(0.0));
+        gm * relief_strength + f64::from(inst.elev_m) * scale_ratio
+    } else {
+        f64::from(inst.elev_m) * scale_ratio
+    };
+    let sx = f64::from(inst.scale_xyz[0]) * scale_ratio;
+    let sy = f64::from(inst.scale_xyz[1]) * scale_ratio;
+    let sz = f64::from(inst.scale_xyz[2]) * scale_ratio;
+    #[rustfmt::skip]
+    let scale_m: Mat4 = [
+        sx,  0.0, 0.0, 0.0,
+        0.0, sy,  0.0, 0.0,
+        0.0, 0.0, sz,  0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let r = matrix::multiply(
+        &rot_z(f64::from(inst.yaw_rad)),
+        &matrix::multiply(&rot_x(f64::from(inst.pitch_rad)), &rot_y(f64::from(inst.roll_rad))),
+    );
+    let mut m = matrix::multiply(&r, &scale_m);
+    m[12] = east_m;
+    m[13] = north_m;
+    m[14] = local_z_m;
+    m
+}
+
 /// Computes local-space AABB `(min, max)` over an interleaved building/water/kit vertex slice.
 pub fn compute_vertex_aabb(vertices: &[f32], stride_floats: usize) -> Option<([f32; 3], [f32; 3])> {
     if stride_floats < 3 || vertices.len() < stride_floats {

@@ -262,6 +262,23 @@ pub fn compute_vertex_aabb(vertices: &[f32], stride_floats: usize) -> Option<([f
     Some((min, max))
 }
 
+/// Computes horizontal local half-extent `max_i hypot(v.x, v.y)` (metres) over a Z-up
+/// interleaved vertex buffer (`pos3` at offsets `0..3` where X=east, Y=north, Z=up).
+pub fn compute_vertex_horizontal_radius_xy(vertices: &[f32], stride_floats: usize) -> f32 {
+    if stride_floats < 3 || vertices.len() < stride_floats {
+        return 0.0;
+    }
+    let mut max_r2 = 0.0_f32;
+    for chunk in vertices.chunks_exact(stride_floats) {
+        let x = chunk[0];
+        let y = chunk[1];
+        if x.is_finite() && y.is_finite() {
+            max_r2 = max_r2.max(x * x + y * y);
+        }
+    }
+    max_r2.sqrt()
+}
+
 /// Builds a smooth mitered 3D terrain-draped route ribbon for `endure-overlays.wgsl` (`vs_route`).
 /// Vertex layout: `pos: [f32; 3], uv: [f32; 2], color: [f32; 4]` (9 floats = 36 bytes).
 pub fn build_draped_route_mesh(

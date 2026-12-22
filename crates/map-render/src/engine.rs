@@ -1150,6 +1150,12 @@ impl MapEngine {
         self.endure.shared_instanced_texture_count()
     }
 
+    /// Total instanced prop/tree instances currently suppressed by procedural, kit, or archive
+    /// building clearance across all resident batches (static tile-prop + non-tile).
+    pub fn endure_rejected_by_building_clearance_count(&self) -> u32 {
+        self.endure.rejected_by_building_clearance_count()
+    }
+
     /// Diagnostic proof helper reporting exact ground-contact error `|objectBaseZ - drawnGroundZ|`
     /// (in metres) for every loaded Endure procedural building and relative-to-ground instanced prop
     /// against the SAME covering `placement.displacement` terrain tile that draws the ground.

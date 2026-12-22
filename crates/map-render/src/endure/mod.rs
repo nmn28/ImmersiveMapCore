@@ -32,11 +32,12 @@ pub use subsystem::{
     TILE_PROP_FULL_DENSITY_ZOOM, TILE_PROP_FULL_DETAIL_ZOOM, TILE_PROP_GROUND_SCATTER_MIN_ZOOM,
     TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM, TILE_PROP_NEAR_DETAIL_ZOOM,
     TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M, build_endure_tree_suppression,
-    is_endure_tree_asset_id, is_low_groundcover_asset_id, live_gpu_allocations,
-    parse_tile_prop_key,
-    partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
-    resolve_prop_max_distance_m, tile_aabb_center_xy_distance, tile_aabb_within_xy_distance,
-    tile_aabb_xy_distance,
+    is_endure_foliage_asset_id, is_endure_tree_asset_id,
+    is_instance_suppressed_by_building_clearance, is_low_groundcover_asset_id,
+    live_gpu_allocations, parse_tile_prop_key,
+    partition_and_sort_tile_quarters, prop_building_clearance_radius_m, prop_density_share,
+    prop_thinned_count, resolve_prop_max_distance_m, tile_aabb_center_xy_distance,
+    tile_aabb_within_xy_distance, tile_aabb_xy_distance,
     tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter,
     tile_prop_quarter_detail_level, tile_prop_quarter_drawn_count, tree_instance_priority,
     tree_priority_hash,
@@ -2838,5 +2839,107 @@ mod tests {
             .is_none(),
             "z14 overview tile stays untouched even when z15 child is CHM-covered"
         );
+    }
+
+    #[test]
+    fn step4_crown_radius_building_clearance_and_zero_steady_state_rebuilds() {
+        let mut settings = crate::settings::day();
+        settings.tile_source =
+            crate::engine::TileArchiveLocation::File(std::path::PathBuf::from("/nonexistent.pmtiles"));
+        let tiles = crate::engine::TileSettings::new(None);
+        let (tile_lat, tile_lng) = geometry::tile_center_geo(15, 5269, 12708);
+        let offset = |east_m: f64, north_m: f64| -> (f64, f64) {
+            let limit = map_geo::projection::max_mercator_latitude();
+            let o_lat_rad = tile_lat.to_radians().clamp(-limit, limit);
+            let [o_nx, o_ny] = world_mercator(o_lat_rad, tile_lng.to_radians());
+            let m_per_norm = 40_075_016.686 * o_lat_rad.cos().abs().max(1e-6);
+            let lat = map_geo::projection::latitude_from_normalized_world_y(o_ny - north_m / m_per_norm).to_degrees();
+            let lng = map_geo::projection::longitude_from_normalized_world_x(o_nx + east_m / m_per_norm).to_degrees();
+            (lat, lng)
+        };
+
+        let mut engine = pollster::block_on(crate::engine::MapEngine::offscreen(128, 128, &tiles, &settings))
+            .expect("offscreen engine");
+
+        // Tree mesh with horizontal crown radius = 4.0 m in Z-up XY.
+        let tree_v: [f32; 27] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+            4.0, 0.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+            0.0, -4.0, 8.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        let tri_i: [u32; 3] = [0, 1, 2];
+        engine.register_instanced_mesh("h4bp_tree_oak_m_flat".to_owned(), &tree_v, &tri_i, None);
+        engine.register_instanced_mesh("wisl_53_table".to_owned(), &tree_v, &tri_i, None);
+
+        // Procedural building on 15/5269/12708 with span [-10, +10] x [-10, +10].
+        let bldg_v = vec![0.0f32; 3 * ENDURE_BUILDING_VERTEX_FLOATS];
+        let proc_span = EndureKitBuildingPickSpan {
+            osm_id: 1001,
+            seed: 1.0,
+            min_x: -10.0,
+            min_y: -10.0,
+            min_z: 0.0,
+            max_x: 10.0,
+            max_y: 10.0,
+            max_z: 20.0,
+        };
+        engine.upsert_procedural_building_tile_with_spans(
+            "15/5269/12708".to_owned(),
+            tile_lat,
+            tile_lng,
+            &bldg_v,
+            &[0, 1, 2],
+            &[],
+            &[],
+            vec![proc_span],
+            0,
+        );
+
+        let (lat_2m, lng_2m) = offset(12.0, 0.0); // 2.0 m outside wall -> suppressed for 4.0 m tree
+        let (lat_55m, lng_55m) = offset(15.5, 0.0); // 5.5 m outside wall -> kept for 4.0 m tree
+        let (lat_tbl, lng_tbl) = offset(10.7, 0.0); // 0.7 m outside wall -> kept for cafe table
+
+        // Static veg:* tree batch: 1 suppressed (2.0 m), 1 kept (5.5 m)
+        engine.set_instanced_batch(
+            "veg:15/5269/12708:h4bp_tree_oak_m_flat".to_owned(),
+            "h4bp_tree_oak_m_flat".to_owned(),
+            vec![
+                EndureInstanceInput { lng: lng_2m, lat: lat_2m, max_distance_m: 400.0, pick_id: 1, ..Default::default() },
+                EndureInstanceInput { lng: lng_55m, lat: lat_55m, max_distance_m: 400.0, pick_id: 2, ..Default::default() },
+            ],
+        );
+        // Non-tile prop_* tree batch: 1 suppressed (2.0 m), 1 landmark inside building (kept!)
+        engine.set_instanced_batch(
+            "prop_trees_nontile".to_owned(),
+            "h4bp_tree_oak_m_flat".to_owned(),
+            vec![
+                EndureInstanceInput { lng: lng_2m, lat: lat_2m, max_distance_m: 400.0, pick_id: 3, ..Default::default() },
+                EndureInstanceInput { lng: tile_lng, lat: tile_lat, flags: ENDURE_FLAG_LANDMARK, pick_id: 4, ..Default::default() },
+            ],
+        );
+        // Cafe table batch 0.7 m from building wall: NOT suppressed!
+        engine.set_instanced_batch(
+            "veg:15/5269/12708:wisl_53_table".to_owned(),
+            "wisl_53_table".to_owned(),
+            vec![EndureInstanceInput { lng: lng_tbl, lat: lat_tbl, max_distance_m: 200.0, pick_id: 5, ..Default::default() }],
+        );
+
+        assert_eq!(engine.endure_rejected_by_building_clearance_count(), 2);
+
+        engine.set_camera_position(tile_lat, tile_lng, 18.5, 0.0, 0.0).unwrap();
+        engine.render().unwrap();
+        let rebuilds_after_f1 = engine.endure_instanced_batch_rebuilds_total();
+        assert_eq!(engine.endure_rejected_by_building_clearance_count(), 2);
+        // 3 surviving instances drawn: 1 static tree + 1 landmark + 1 cafe table
+        assert_eq!(engine.endure_drawn_instanced_prop_count(), 3);
+
+        // Steady-state pan frames -> ZERO rebuilds (`rebuilds_delta == 0`)!
+        for step in 1..=5 {
+            engine
+                .set_camera_position(tile_lat + f64::from(step) * 1e-6, tile_lng, 18.5, 0.0, 0.0)
+                .unwrap();
+            engine.render().unwrap();
+        }
+        assert_eq!(engine.endure_instanced_batch_rebuilds_total(), rebuilds_after_f1);
     }
 }

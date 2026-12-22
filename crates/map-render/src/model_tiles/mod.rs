@@ -201,6 +201,18 @@ impl ArchiveModelFootprint {
         self.contains_mercator_xy(nx, ny) && elev_m <= self.max_z_m
     }
 
+    /// Returns `true` if normalized Web Mercator `(nx, ny)` expanded horizontally by `pad_norm`
+    /// lies inside this footprint's XY bounds and at or below its 3D AABB top (`max_z_m`).
+    #[inline]
+    pub fn contains_mercator_xyz_expanded(&self, nx: f64, ny: f64, elev_m: f32, pad_norm: f64) -> bool {
+        let pad = pad_norm.max(0.0);
+        nx >= self.min_x - pad
+            && nx <= self.max_x + pad
+            && ny >= self.min_y - pad
+            && ny <= self.max_y + pad
+            && elev_m <= self.max_z_m
+    }
+
     /// Returns `true` if this footprint's XY bounds intersect the given normalized Mercator rect.
     #[inline]
     pub fn overlaps_mercator_rect(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {

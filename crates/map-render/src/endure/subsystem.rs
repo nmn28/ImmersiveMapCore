@@ -703,9 +703,90 @@ impl Drop for KitInstanceStore {
 /// Upstream `TreeSettings` defaults (`ImmersiveMap` / `ImmersiveMapWeb` / `ImmersiveMapCore` / `ImmersiveMapAndroid`).
 pub const TILE_PROP_MINIMUM_ZOOM: f64 = 14.0;
 pub const TILE_PROP_GROUND_SCATTER_MIN_ZOOM: f64 = 15.2;
-pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.2;
+pub const TILE_PROP_FULL_DENSITY_ZOOM: f64 = 18.4;
 pub const TILE_PROP_NEAR_DETAIL_ZOOM: f64 = 16.5;
+pub const TILE_PROP_FULL_DETAIL_ZOOM: f64 = 17.5;
+pub const TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M: f64 = 180.0;
 pub const TILE_PROP_MAXIMUM_PER_TILE: usize = 4000;
+
+/// G3 Selective Upstream-Tree Suppression constants:
+/// - Only upstream basemap tiles with `z >= 15` are suppressed (`z14` overview forests stay intact).
+/// - A `z15` tile with `>= 30` Endure trees is treated as CHM-covered and suppresses the whole `z15` tile.
+/// - Sparse Endure trees (`1..29` in a `z15` tile) suppress colliding upstream trees within `8.0 m`.
+pub const ENDURE_TREE_SUPPRESSION_MIN_ZOOM: i32 = 15;
+pub const ENDURE_TREE_CHM_TILE_THRESHOLD: usize = 30;
+pub const ENDURE_TREE_SUPPRESSION_RADIUS_M: f64 = 8.0;
+
+/// Returns `true` when `asset_id` identifies an Endure tree prop (`tree_*`, `h4bp_tree_*`, `tp_tree_*`)
+/// and NOT bushes, grass tufts, flowers, benches, tables, chairs, umbrellas, or playgrounds.
+pub fn is_endure_tree_asset_id(asset_id: &str) -> bool {
+    let starts_icase = |prefix: &str| {
+        asset_id.len() >= prefix.len()
+            && asset_id.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    starts_icase("tree_") || starts_icase("h4bp_tree_") || starts_icase("tp_tree_")
+}
+
+/// Returns `true` when `asset_id` identifies low groundcover (`grass`, `flower`, `bush`)
+/// that skips shadow-map rendering. Trees, landmarks, benches, lamps, tables, and structures
+/// return `false` and keep casting shadows.
+pub fn is_low_groundcover_asset_id(asset_id: &str) -> bool {
+    let lower = asset_id.to_ascii_lowercase();
+    lower.contains("grass") || lower.contains("flower") || lower.contains("bush")
+}
+
+/// Computes G3 selective upstream-tree suppression sets from all resident Endure tree prop batches:
+/// - `z15` tiles with `>= 30` Endure trees -> `(15, x, y)` in `covered_z15_tiles` (O(1) whole-tile skip at `z >= 15`).
+/// - `z15` tiles with `1..29` Endure trees -> `8.0 m` normalized Mercator clearance boxes in `sparse_footprints`.
+/// - Uncovered `z15` tiles (`0` Endure trees) -> nothing suppressed.
+pub fn build_endure_tree_suppression<'a>(
+    tree_batches: impl IntoIterator<Item = &'a [EndureInstanceInput]>,
+) -> (HashSet<(i32, i32, i32)>, Vec<ArchiveModelFootprint>) {
+    const Z15_TILES_PER_AXIS: f64 = 32_768.0; // 1 << 15
+    let limit = max_mercator_latitude();
+    let mut by_z15: HashMap<(i32, i32), Vec<(f64, f64, f64)>> = HashMap::new();
+    for instances in tree_batches {
+        for inst in instances {
+            if !inst.lat.is_finite() || !inst.lng.is_finite() {
+                continue;
+            }
+            let lat_rad = inst.lat.to_radians().clamp(-limit, limit);
+            let lng_rad = inst.lng.to_radians();
+            let [nx, ny] = world_mercator(lat_rad, lng_rad);
+            let tx = (nx * Z15_TILES_PER_AXIS).floor().clamp(0.0, Z15_TILES_PER_AXIS - 1.0) as i32;
+            let ty = (ny * Z15_TILES_PER_AXIS).floor().clamp(0.0, Z15_TILES_PER_AXIS - 1.0) as i32;
+            by_z15.entry((tx, ty)).or_default().push((nx, ny, lat_rad));
+        }
+    }
+    let mut covered_z15_tiles = HashSet::new();
+    let mut sparse_footprints = Vec::new();
+    let mut sparse_tiles: Vec<((i32, i32), Vec<(f64, f64, f64)>)> = Vec::new();
+    for (tile_xy, points) in by_z15 {
+        if points.len() >= ENDURE_TREE_CHM_TILE_THRESHOLD {
+            covered_z15_tiles.insert((15, tile_xy.0, tile_xy.1));
+        } else {
+            sparse_tiles.push((tile_xy, points));
+        }
+    }
+    // Deterministic ordering so equality checks avoid spurious version bumps.
+    sparse_tiles.sort_by_key(|&(xy, _)| xy);
+    for (_, points) in sparse_tiles {
+        for (nx, ny, lat_rad) in points {
+            let half_n = ENDURE_TREE_SUPPRESSION_RADIUS_M * world_units_per_meter(lat_rad, 1.0);
+            if half_n > 0.0 && half_n.is_finite() {
+                sparse_footprints.push(ArchiveModelFootprint {
+                    min_x: nx - half_n,
+                    min_y: ny - half_n,
+                    max_x: nx + half_n,
+                    max_y: ny + half_n,
+                    min_z_m: 0.0,
+                    max_z_m: 1_000.0,
+                });
+            }
+        }
+    }
+    (covered_z15_tiles, sparse_footprints)
+}
 
 /// Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`.
 pub fn tree_priority_hash(x: u32, y: u32, salt: u32) -> u32 {
@@ -770,8 +851,8 @@ pub fn tile_prop_quarter(z: i32, x: i32, y: i32, lng: f64, lat: f64) -> usize {
 
 /// Upstream smooth zoom thinning: `share = min(1.0, 2^(zoom - fullDensityZoom))`.
 /// - Landmarks (`> 700m`): always `1.0`.
-/// - Ground tufts/flowers (`<= 160m`): `0.0` below `15.2`, else `min(1.0, 2^(zoom - 18.2))`.
-/// - Canopy trees & shrubs (`160..=700m`): `0.0` below `14.0` (`minimumZoom`), else `min(1.0, 2^(zoom - 18.2))`.
+/// - Ground tufts/flowers (`<= 160m`): `0.0` below `15.2`, else `min(1.0, 2^(zoom - 18.4))`.
+/// - Canopy trees & shrubs (`160..=700m`): `0.0` below `14.0` (`minimumZoom`), else `min(1.0, 2^(zoom - 18.4))`.
 pub fn tile_prop_density_share(max_draw_distance_m: f64, zoom: f64) -> f32 {
     if max_draw_distance_m > 700.0 {
         return 1.0;
@@ -802,6 +883,22 @@ pub fn tile_prop_quarter_drawn_count(quarter_len: usize, share: f32) -> usize {
 /// Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`.
 pub fn tile_prop_detail_level(zoom: f64) -> u8 {
     if zoom >= TILE_PROP_NEAR_DETAIL_ZOOM { 0 } else { 1 }
+}
+
+/// G2 Per-Quarter Distance-Aware LOD:
+/// - `zoom < 16.5`: detail `1` (`_lod1`).
+/// - `zoom >= 17.5`: detail `0` (`d0`, full detail out to full draw distance).
+/// - `16.5 <= zoom < 17.5`: detail `0` when `quarter_center_dist_m <= 180.0 m`, else detail `1` (`_lod1`).
+pub fn tile_prop_quarter_detail_level(zoom: f64, quarter_center_dist_m: f64) -> u8 {
+    if zoom < TILE_PROP_NEAR_DETAIL_ZOOM {
+        1
+    } else if zoom >= TILE_PROP_FULL_DETAIL_ZOOM {
+        0
+    } else if quarter_center_dist_m <= TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M {
+        0
+    } else {
+        1
+    }
 }
 
 /// Partitions `instances` into the 4 geographic quarters (`TileQuarters`), sorts each quarter
@@ -858,6 +955,28 @@ pub fn partition_and_sort_tile_quarters(
     (flat, starts)
 }
 
+/// Returns the closest XY distance (metres) from `eye_local` to the tile-local AABB `[aabb_min, aabb_max]`.
+pub fn tile_aabb_xy_distance(
+    eye_local: [f64; 3],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> f64 {
+    let cx = eye_local[0].clamp(f64::from(aabb_min[0]), f64::from(aabb_max[0]));
+    let cy = eye_local[1].clamp(f64::from(aabb_min[1]), f64::from(aabb_max[1]));
+    (cx - eye_local[0]).hypot(cy - eye_local[1])
+}
+
+/// Returns the XY distance (metres) from `eye_local` to the center of the tile-local AABB `[aabb_min, aabb_max]`.
+pub fn tile_aabb_center_xy_distance(
+    eye_local: [f64; 3],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> f64 {
+    let cx = 0.5 * (f64::from(aabb_min[0]) + f64::from(aabb_max[0]));
+    let cy = 0.5 * (f64::from(aabb_min[1]) + f64::from(aabb_max[1]));
+    (cx - eye_local[0]).hypot(cy - eye_local[1])
+}
+
 /// Returns `true` when the closest XY point on the tile-local AABB `[aabb_min, aabb_max]`
 /// to `eye_local` lies within `max_draw_distance_m` metres.
 pub fn tile_aabb_within_xy_distance(
@@ -866,9 +985,7 @@ pub fn tile_aabb_within_xy_distance(
     aabb_max: [f32; 3],
     max_draw_distance_m: f64,
 ) -> bool {
-    let cx = eye_local[0].clamp(f64::from(aabb_min[0]), f64::from(aabb_max[0]));
-    let cy = eye_local[1].clamp(f64::from(aabb_min[1]), f64::from(aabb_max[1]));
-    (cx - eye_local[0]).hypot(cy - eye_local[1]) <= max_draw_distance_m
+    tile_aabb_xy_distance(eye_local, aabb_min, aabb_max) <= max_draw_distance_m
 }
 
 /// Exact 8-corner clip-space AABB frustum test against a column-major `pv_tile` matrix
@@ -1393,6 +1510,7 @@ pub struct EndureWorldSubsystem {
     _empty_surface_relief_uniform: wgpu::Buffer,
     empty_surface_relief_group: wgpu::BindGroup,
     content_version: u64,
+    last_relief_shadow_signature: u64,
     last_shadow_signature: u64,
 
     // Procedural buildings
@@ -1445,6 +1563,9 @@ pub struct EndureWorldSubsystem {
     instance_scratch: Vec<u8>,
     replaced_buildings: Option<SharedReplacedBuildings>,
     building_footprints_version: u64,
+    endure_tree_covered_z15_tiles: HashSet<(i32, i32, i32)>,
+    endure_tree_sparse_footprints: Vec<ArchiveModelFootprint>,
+    endure_tree_suppression_version: u64,
     drawn_instanced_prop_count_last_frame: u32,
     drawn_instanced_triangle_count_last_frame: u64,
     instanced_batch_rebuilds_total: u64,
@@ -2524,6 +2645,7 @@ impl EndureWorldSubsystem {
             _empty_surface_relief_uniform: empty_surface_relief_uniform,
             empty_surface_relief_group,
             content_version: 0,
+            last_relief_shadow_signature: 0,
             last_shadow_signature: 0,
             building_camera_layout,
             building_tile_layout,
@@ -2572,6 +2694,9 @@ impl EndureWorldSubsystem {
             instance_scratch: Vec::new(),
             replaced_buildings: None,
             building_footprints_version: 0,
+            endure_tree_covered_z15_tiles: HashSet::new(),
+            endure_tree_sparse_footprints: Vec::new(),
+            endure_tree_suppression_version: 0,
             drawn_instanced_prop_count_last_frame: 0,
             drawn_instanced_triangle_count_last_frame: 0,
             instanced_batch_rebuilds_total: 0,
@@ -2710,9 +2835,53 @@ impl EndureWorldSubsystem {
     #[allow(clippy::too_many_arguments)]
     /// Connects the shared replaced-buildings / archive-model footprint store from
     /// `ModelTileSubsystem` so instanced props/trees falling inside loaded archive models
-    /// are dynamically suppressed.
+    /// are dynamically suppressed, and syncs Endure tree suppression state to `FlatTilesSubsystem`.
     pub fn set_replaced_buildings_source(&mut self, replaced: SharedReplacedBuildings) {
+        {
+            let mut rb = replaced.lock().expect("not poisoned");
+            rb.set_endure_tree_suppression(
+                self.endure_tree_covered_z15_tiles.clone(),
+                self.endure_tree_sparse_footprints.clone(),
+            );
+        }
         self.replaced_buildings = Some(replaced);
+    }
+
+    /// Dense CHM-covered `z15` tiles (`>= 30` Endure trees) whose upstream basemap trees are
+    /// suppressed at `z >= 15` (`z14` overview tiles remain intact).
+    pub fn endure_tree_covered_z15_tiles(&self) -> &HashSet<(i32, i32, i32)> {
+        &self.endure_tree_covered_z15_tiles
+    }
+
+    /// `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per `z15` tile),
+    /// applied on upstream tiles with `z >= 15`.
+    pub fn endure_tree_sparse_footprints(&self) -> &[ArchiveModelFootprint] {
+        &self.endure_tree_sparse_footprints
+    }
+
+    /// Monotonic revision bumped ONLY when an Endure tree prop batch is added, updated, or removed.
+    pub fn endure_tree_suppression_version(&self) -> u64 {
+        self.endure_tree_suppression_version
+    }
+
+    fn rebuild_endure_tree_suppression(&mut self) {
+        let (covered, sparse) = build_endure_tree_suppression(
+            self.instanced_batches.values().filter_map(|&slot| {
+                let batch = self.instanced_batch_slots.get(slot)?;
+                is_endure_tree_asset_id(&batch.asset_id).then_some(batch.inputs.as_slice())
+            }),
+        );
+        if self.endure_tree_covered_z15_tiles != covered || self.endure_tree_sparse_footprints != sparse {
+            self.endure_tree_covered_z15_tiles = covered;
+            self.endure_tree_sparse_footprints = sparse;
+            self.endure_tree_suppression_version = self.endure_tree_suppression_version.wrapping_add(1);
+            if let Some(shared) = &self.replaced_buildings {
+                shared.lock().expect("not poisoned").set_endure_tree_suppression(
+                    self.endure_tree_covered_z15_tiles.clone(),
+                    self.endure_tree_sparse_footprints.clone(),
+                );
+            }
+        }
     }
 
     /// Total instanced prop/tree instances actively scheduled for drawing in the last frame
@@ -3442,9 +3611,14 @@ impl EndureWorldSubsystem {
         let is_static_tile_prop = parsed_tile.is_some() && raw_max_draw_m <= 700.0;
 
         self.content_version = self.content_version.wrapping_add(1);
-        if let Some(old_slot) = self.instanced_batches.remove(&batch_key) {
-            self.instanced_batch_slots.remove(old_slot);
-        }
+        let old_was_tree = if let Some(old_slot) = self.instanced_batches.remove(&batch_key) {
+            self.instanced_batch_slots
+                .remove(old_slot)
+                .is_some_and(|b| is_endure_tree_asset_id(&b.asset_id))
+        } else {
+            false
+        };
+        let new_is_tree = is_endure_tree_asset_id(&asset_id);
 
         if let (true, Some(tile)) = (is_static_tile_prop, parsed_tile) {
             let (sorted_inputs, quarter_starts) =
@@ -3532,6 +3706,9 @@ impl EndureWorldSubsystem {
             });
             self.instanced_batches.insert(batch_key, slot);
             self.prune_unused_tile_prop_cameras();
+            if old_was_tree || new_is_tree {
+                self.rebuild_endure_tree_suppression();
+            }
             return;
         }
 
@@ -3601,17 +3778,29 @@ impl EndureWorldSubsystem {
         });
         self.instanced_batches.insert(batch_key, slot);
         self.prune_unused_tile_prop_cameras();
+        if old_was_tree || new_is_tree {
+            self.rebuild_endure_tree_suppression();
+        }
     }
 
     pub fn remove_instanced_batch(&mut self, batch_key: &str) -> bool {
+        let mut removed_tree = false;
         let removed = if let Some(slot) = self.instanced_batches.remove(batch_key) {
-            self.instanced_batch_slots.remove(slot).is_some()
+            if let Some(batch) = self.instanced_batch_slots.remove(slot) {
+                removed_tree = is_endure_tree_asset_id(&batch.asset_id);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
         if removed {
             self.prune_unused_tile_prop_cameras();
             self.content_version = self.content_version.wrapping_add(1);
+            if removed_tree {
+                self.rebuild_endure_tree_suppression();
+            }
         }
         removed
     }
@@ -4081,6 +4270,7 @@ impl EndureWorldSubsystem {
         self.shared_instanced_textures.clear();
         self.instanced_batches.clear();
         self.instanced_batch_slots.clear();
+        self.rebuild_endure_tree_suppression();
         self.tile_prop_cameras.clear();
         self.tile_prop_camera_slots.clear();
         self.sorted_prop_world_draws.clear();
@@ -4258,7 +4448,9 @@ impl EndureWorldSubsystem {
     ) {
         let relief = context.relief;
         let relief_rev = flat_tiles.relief_revision();
-        self.last_shadow_signature = self.shadow_reuse_signature(relief, relief_rev);
+        let relief_sig = self.shadow_reuse_signature(relief, relief_rev);
+        self.last_relief_shadow_signature = relief_sig;
+        self.last_shadow_signature = relief_sig;
 
         // 1. Procedural buildings + contact-shadow rings
         for (tile_key, btile) in &mut self.building_tiles {
@@ -5449,7 +5641,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             h ^= context.relief.strength.to_bits();
             h = h.wrapping_mul(0x0100_0000_01b3);
-            h ^= self.last_shadow_signature;
+            h ^= self.last_relief_shadow_signature;
             h
         } else {
             0
@@ -5468,20 +5660,21 @@ impl RenderSubsystem for EndureWorldSubsystem {
         let mut total_drawn_tris = 0u64;
         for (batch_slot, batch) in self.instanced_batch_slots.iter_mut() {
             batch.active_detail_level = detail_level;
-            let resolved_mesh = if detail_level >= 1
-                && let Some(&lod1_slot) = self.instanced_meshes.get(&batch.lod1_asset_id)
-                && let Some(m) = self.instanced_mesh_slots.get(lod1_slot)
-            {
-                Some((lod1_slot, m.index_count, m.tex_sort_id))
-            } else {
-                self.instanced_meshes
-                    .get(&batch.asset_id)
-                    .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)))
-            };
+            let lod0_mesh = self
+                .instanced_meshes
+                .get(&batch.asset_id)
+                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)));
+            let lod1_mesh = self
+                .instanced_meshes
+                .get(&batch.lod1_asset_id)
+                .and_then(|&s| self.instanced_mesh_slots.get(s).map(|m| (s, m.index_count, m.tex_sort_id)))
+                .or(lod0_mesh);
+            let resolved_mesh = if detail_level >= 1 { lod1_mesh } else { lod0_mesh.or(lod1_mesh) };
             let Some((mesh_slot, mesh_index_count, tex_sort_id)) = resolved_mesh else {
                 batch.active_count = 0;
                 continue;
             };
+            let (shadow_mesh_slot, _, shadow_tex_sort_id) = lod1_mesh.unwrap_or((mesh_slot, mesh_index_count, tex_sort_id));
 
             if let Some(tp) = &mut batch.tile_prop {
                 // Rebuild static quarter buffers ONLY when archive footprints, tile buildings, or active relief changed!
@@ -5572,29 +5765,41 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 }
 
                 let mut batch_world = 0u32;
+                let mut batch_world_tris = 0u64;
                 let mut batch_near_shadow = 0u32;
-                let mut batch_far_shadow = 0u32;
                 let relief_pad_m = if context.relief.is_active && batch.has_relative_to_ground { 250.0 } else { 0.0 };
+                let casts_near_shadow =
+                    context.shadow.is_active && !is_low_groundcover_asset_id(&batch.asset_id);
 
                 for (q_idx, q_opt) in tp.quarters.iter().enumerate() {
                     let Some(q) = q_opt.as_ref() else { continue };
                     if q.count == 0 {
                         continue;
                     }
-                    if !tile_aabb_within_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max, batch.max_draw_distance_m) {
+                    let quarter_dist_m = tile_aabb_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max);
+                    if quarter_dist_m > batch.max_draw_distance_m {
                         continue;
                     }
+                    let quarter_center_dist_m = tile_aabb_center_xy_distance(cam_slot.eye_local, q.aabb_min, q.aabb_max);
+                    let q_detail = tile_prop_quarter_detail_level(context.planning_zoom, quarter_center_dist_m);
+                    let Some((q_mesh_slot, q_mesh_index_count, q_tex_sort_id)) =
+                        (if q_detail >= 1 { lod1_mesh } else { lod0_mesh.or(lod1_mesh) })
+                    else {
+                        continue;
+                    };
                     let in_view = is_tile_aabb_visible_in_clip(&cam_slot.pv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
-                    let in_near_shadow = context.shadow.is_active
+                    // Static tile props (<= 700 m) cast NEAR shadows only (never FarShadowCasters),
+                    // and low groundcover (grass/flower/bush) skips shadow-map rendering.
+                    let in_near_shadow = casts_near_shadow
                         && is_tile_aabb_visible_in_clip(&cam_slot.near_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
-                    let in_far_shadow = context.shadow.is_active
-                        && is_tile_aabb_visible_in_clip(&cam_slot.far_lpv_tile, q.aabb_min, q.aabb_max, relief_pad_m);
                     let drawn = tile_prop_quarter_drawn_count(q.count as usize, effective_share) as u32;
                     if in_view && drawn > 0 {
                         batch_world = batch_world.saturating_add(drawn);
+                        batch_world_tris = batch_world_tris
+                            .saturating_add(u64::from(q_mesh_index_count / 3) * u64::from(drawn));
                         self.sorted_prop_world_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
+                            tex_sort_id: q_tex_sort_id,
+                            mesh_slot: q_mesh_slot as u32,
                             cam_slot: cam_slot_idx as u32,
                             batch_slot: batch_slot as u32,
                             quarter_idx: q_idx as u8,
@@ -5604,19 +5809,8 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     if in_near_shadow && drawn > 0 {
                         batch_near_shadow = batch_near_shadow.saturating_add(drawn);
                         self.sorted_prop_near_shadow_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
-                            cam_slot: cam_slot_idx as u32,
-                            batch_slot: batch_slot as u32,
-                            quarter_idx: q_idx as u8,
-                            instance_count: drawn,
-                        });
-                    }
-                    if in_far_shadow && drawn > 0 {
-                        batch_far_shadow = batch_far_shadow.saturating_add(drawn);
-                        self.sorted_prop_far_shadow_draws.push(SortedPropDraw {
-                            tex_sort_id,
-                            mesh_slot: mesh_slot as u32,
+                            tex_sort_id: shadow_tex_sort_id,
+                            mesh_slot: shadow_mesh_slot as u32,
                             cam_slot: cam_slot_idx as u32,
                             batch_slot: batch_slot as u32,
                             quarter_idx: q_idx as u8,
@@ -5636,7 +5830,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                     );
                     cam_slot.last_world_uploaded_frame = prop_frame_id;
                 }
-                if (batch_near_shadow > 0 || batch_far_shadow > 0) && cam_slot.last_shadow_uploaded_frame != prop_frame_id {
+                if batch_near_shadow > 0 && cam_slot.last_shadow_uploaded_frame != prop_frame_id {
                     Self::write_camera_with_light(
                         queue,
                         &cam_slot.cam_near_buf,
@@ -5645,19 +5839,10 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         1.0,
                         &cam_slot.near_lpv_tile,
                     );
-                    Self::write_camera_with_light(
-                        queue,
-                        &cam_slot.cam_far_buf,
-                        &cam_slot.pv_tile_f32,
-                        cam_slot.eye_local,
-                        1.0,
-                        &cam_slot.far_lpv_tile,
-                    );
                     cam_slot.last_shadow_uploaded_frame = prop_frame_id;
                 }
                 total_drawn_props = total_drawn_props.saturating_add(batch_world);
-                total_drawn_tris = total_drawn_tris
-                    .saturating_add(u64::from(mesh_index_count / 3) * u64::from(batch_world));
+                total_drawn_tris = total_drawn_tris.saturating_add(batch_world_tris);
                 continue;
             }
 
@@ -5763,8 +5948,13 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 };
                 self.sorted_prop_world_draws.push(draw);
                 if context.shadow.is_active {
-                    self.sorted_prop_near_shadow_draws.push(draw);
-                    self.sorted_prop_far_shadow_draws.push(draw);
+                    let shadow_draw = SortedPropDraw {
+                        tex_sort_id: shadow_tex_sort_id,
+                        mesh_slot: shadow_mesh_slot as u32,
+                        ..draw
+                    };
+                    self.sorted_prop_near_shadow_draws.push(shadow_draw);
+                    self.sorted_prop_far_shadow_draws.push(shadow_draw);
                 }
             }
             total_drawn_props = total_drawn_props.saturating_add(active);
@@ -5772,13 +5962,31 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 .saturating_add(u64::from(mesh_index_count / 3) * u64::from(active));
         }
         self.sorted_prop_world_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.sorted_prop_near_shadow_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.sorted_prop_far_shadow_draws
-            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot));
+            .sort_unstable_by_key(|d| (d.tex_sort_id, d.mesh_slot, d.cam_slot, d.batch_slot, d.quarter_idx));
         self.drawn_instanced_prop_count_last_frame = total_drawn_props;
         self.drawn_instanced_triangle_count_last_frame = total_drawn_tris;
+        {
+            let mut sig = self.last_relief_shadow_signature;
+            let mut mix = |v: u64| {
+                sig ^= v;
+                sig = sig.wrapping_mul(0x100000001b3);
+            };
+            mix(self.sorted_prop_near_shadow_draws.len() as u64);
+            for d in &self.sorted_prop_near_shadow_draws {
+                mix(u64::from(d.mesh_slot) | (u64::from(d.cam_slot) << 32));
+                mix(u64::from(d.batch_slot) | (u64::from(d.quarter_idx) << 32) | (u64::from(d.instance_count) << 40));
+            }
+            mix(self.sorted_prop_far_shadow_draws.len() as u64);
+            for d in &self.sorted_prop_far_shadow_draws {
+                mix(u64::from(d.mesh_slot) | (u64::from(d.cam_slot) << 32));
+                mix(u64::from(d.batch_slot) | (u64::from(d.quarter_idx) << 32) | (u64::from(d.instance_count) << 40));
+            }
+            self.last_shadow_signature = sig;
+        }
 
         // 4b. Update dynamic-offset per-tile uniforms & thinned draw list for pack-building kit tiles.
         // Mirrors `trees.rs`: no draws below `KIT_MINIMUM_ZOOM` (14.5), linear density ramp 0.25..1.0
@@ -6376,6 +6584,7 @@ impl Drop for EndureWorldSubsystem {
         self.shared_instanced_textures.clear();
         self.instanced_batches.clear();
         self.instanced_batch_slots.clear();
+        self.rebuild_endure_tree_suppression();
         self.tile_prop_cameras.clear();
         self.tile_prop_camera_slots.clear();
         self.sorted_prop_world_draws.clear();

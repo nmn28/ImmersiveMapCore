@@ -27,12 +27,19 @@ pub use immkit::{
 pub use mvt_routes::route_activity_color;
 pub use raster_overlay::{MAX_RASTER_LRU_TILES, compute_raster_zoom_opacity};
 pub use subsystem::{
-    EndureWorldSubsystem, GpuAllocCounters, TILE_PROP_FULL_DENSITY_ZOOM,
-    TILE_PROP_GROUND_SCATTER_MIN_ZOOM, TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM,
-    TILE_PROP_NEAR_DETAIL_ZOOM, live_gpu_allocations, parse_tile_prop_key,
+    ENDURE_TREE_CHM_TILE_THRESHOLD, ENDURE_TREE_SUPPRESSION_MIN_ZOOM,
+    ENDURE_TREE_SUPPRESSION_RADIUS_M, EndureWorldSubsystem, GpuAllocCounters,
+    TILE_PROP_FULL_DENSITY_ZOOM, TILE_PROP_FULL_DETAIL_ZOOM, TILE_PROP_GROUND_SCATTER_MIN_ZOOM,
+    TILE_PROP_MAXIMUM_PER_TILE, TILE_PROP_MINIMUM_ZOOM, TILE_PROP_NEAR_DETAIL_ZOOM,
+    TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M, build_endure_tree_suppression,
+    is_endure_tree_asset_id, is_low_groundcover_asset_id, live_gpu_allocations,
+    parse_tile_prop_key,
     partition_and_sort_tile_quarters, prop_density_share, prop_thinned_count,
-    resolve_prop_max_distance_m, tile_prop_density_share, tile_prop_detail_level,
-    tile_prop_quarter, tile_prop_quarter_drawn_count, tree_instance_priority, tree_priority_hash,
+    resolve_prop_max_distance_m, tile_aabb_center_xy_distance, tile_aabb_within_xy_distance,
+    tile_aabb_xy_distance,
+    tile_prop_density_share, tile_prop_detail_level, tile_prop_quarter,
+    tile_prop_quarter_detail_level, tile_prop_quarter_drawn_count, tree_instance_priority,
+    tree_priority_hash,
 };
 pub use subsystem2d::Endure2DSubsystem;
 pub use types::{
@@ -2513,27 +2520,27 @@ mod tests {
     fn step2b_upstream_tree_quarter_runs_share_lod_dedup_and_zero_rebuilds() {
         // 1. Upstream constants & smooth zoom share
         assert_eq!(TILE_PROP_MINIMUM_ZOOM, 14.0);
-        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.2);
+        assert_eq!(TILE_PROP_FULL_DENSITY_ZOOM, 18.4);
         assert_eq!(TILE_PROP_NEAR_DETAIL_ZOOM, 16.5);
         assert_eq!(TILE_PROP_MAXIMUM_PER_TILE, 4000);
 
         assert_eq!(tile_prop_density_share(250.0, 13.99), 0.0);
         let share_159 = tile_prop_density_share(250.0, 15.9);
         let share_161 = tile_prop_density_share(250.0, 16.1);
-        let share_162 = tile_prop_density_share(250.0, 16.2);
-        let share_172 = tile_prop_density_share(250.0, 17.2);
-        let share_182 = tile_prop_density_share(250.0, 18.2);
-        assert!((share_159 - 2f32.powf(15.9 - 18.2)).abs() < 1e-5);
-        assert!((share_161 - 2f32.powf(16.1 - 18.2)).abs() < 1e-5);
-        assert!((share_162 - 0.25).abs() < 1e-5);
-        assert!((share_172 - 0.5).abs() < 1e-5);
-        assert_eq!(share_182, 1.0);
+        let share_164 = tile_prop_density_share(250.0, 16.4);
+        let share_174 = tile_prop_density_share(250.0, 17.4);
+        let share_184 = tile_prop_density_share(250.0, 18.4);
+        assert!((share_159 - 2f32.powf(15.9 - 18.4)).abs() < 1e-5);
+        assert!((share_161 - 2f32.powf(16.1 - 18.4)).abs() < 1e-5);
+        assert!((share_164 - 0.25).abs() < 1e-5);
+        assert!((share_174 - 0.5).abs() < 1e-5);
+        assert_eq!(share_184, 1.0);
         assert!(share_161 > share_159 && (share_161 - share_159) < 0.12, "smooth z15.9->z16.1 transition");
 
         assert_eq!(tile_prop_detail_level(16.49), 1);
         assert_eq!(tile_prop_detail_level(16.5), 0);
-        assert_eq!(tile_prop_quarter_drawn_count(100, share_162), 25);
-        assert_eq!(tile_prop_quarter_drawn_count(100, share_172), 50);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_164), 25);
+        assert_eq!(tile_prop_quarter_drawn_count(100, share_174), 50);
         assert_eq!(tile_prop_quarter_drawn_count(100, 0.001), 1);
         assert_eq!(tile_prop_quarter_drawn_count(0, 1.0), 0);
 
@@ -2675,5 +2682,161 @@ mod tests {
                 "ZERO per-frame GPU instance buffer rebuilds across pan/zoom (is_webgl2={is_webgl2})"
             );
         }
+    }
+
+    #[test]
+    fn g2_per_quarter_distance_lod_thresholds_and_aabb_distance() {
+        // Below nearDetailZoom (16.5) -> always d1 regardless of distance.
+        assert_eq!(tile_prop_quarter_detail_level(14.0, 0.0), 1);
+        assert_eq!(tile_prop_quarter_detail_level(16.49, 10.0), 1);
+        assert_eq!(tile_prop_quarter_detail_level(16.49, 500.0), 1);
+
+        // Mid band [16.5, 17.5): d0 for foreground/midground (<= 180 m center distance), d1 for outer quarters (> 180 m).
+        assert_eq!(TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M, 180.0);
+        assert_eq!(tile_prop_quarter_detail_level(16.5, 0.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 100.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 180.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, 180.01), 1);
+        assert_eq!(tile_prop_quarter_detail_level(17.49, 250.0), 1);
+
+        // Full detail zoom (>= 17.5): always d0 out to full draw distance.
+        assert_eq!(tile_prop_quarter_detail_level(17.5, 0.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(17.5, 500.0), 0);
+        assert_eq!(tile_prop_quarter_detail_level(18.5, 600.0), 0);
+
+        // Closest-point XY distance (for distance culling) vs quarter-center XY distance (for LOD selection).
+        assert_eq!(tile_aabb_xy_distance([0.0, 0.0, 50.0], [-10.0, -10.0, 0.0], [10.0, 10.0, 15.0]), 0.0);
+        assert!((tile_aabb_xy_distance([0.0, 0.0, 50.0], [180.0, 0.0, 0.0], [220.0, 40.0, 15.0]) - 180.0).abs() < 1e-6);
+        assert!((tile_aabb_xy_distance([0.0, 0.0, 50.0], [150.0, 0.0, 0.0], [220.0, 40.0, 15.0]) - 150.0).abs() < 1e-6);
+        // Quarter spanning [0..486, 0..486]: closest point is 0 m, center is (243, 243) -> ~343.65 m (> 180 m -> d1 at z17).
+        assert_eq!(tile_aabb_xy_distance([0.0, 0.0, 50.0], [0.0, 0.0, 0.0], [486.0, 486.0, 15.0]), 0.0);
+        let center_dist = tile_aabb_center_xy_distance([0.0, 0.0, 50.0], [0.0, 0.0, 0.0], [486.0, 486.0, 15.0]);
+        assert!((center_dist - 243.0_f64.hypot(243.0)).abs() < 1e-6);
+        assert_eq!(tile_prop_quarter_detail_level(17.0, center_dist), 1);
+
+        // Fix C1 low-groundcover shadow skip filter.
+        assert!(is_low_groundcover_asset_id("bush_01"));
+        assert!(is_low_groundcover_asset_id("h4bp_bush_m_flat"));
+        assert!(is_low_groundcover_asset_id("itc1_Bush_01"));
+        assert!(is_low_groundcover_asset_id("h4bp_grass_s_flat"));
+        assert!(is_low_groundcover_asset_id("h4bp_flowers_01"));
+        assert!(!is_low_groundcover_asset_id("tree_oak"));
+        assert!(!is_low_groundcover_asset_id("h4bp_tree_oak_m_flat"));
+        assert!(!is_low_groundcover_asset_id("tp_tree_pine_l"));
+        assert!(!is_low_groundcover_asset_id("bench_park"));
+        assert!(!is_low_groundcover_asset_id("lamp_street"));
+        assert!(!is_low_groundcover_asset_id("table_picnic"));
+    }
+
+    #[test]
+    fn g3_selective_upstream_tree_suppression_uncovered_sparse_and_chm_covered() {
+        // Asset ID filter: ONLY tree_, h4bp_tree_, tp_tree_ generate suppression.
+        assert!(is_endure_tree_asset_id("tree_oak"));
+        assert!(is_endure_tree_asset_id("h4bp_tree_oak_m_flat"));
+        assert!(is_endure_tree_asset_id("tp_tree_pine_l"));
+        assert!(!is_endure_tree_asset_id("h4bp_bush_boxwood"));
+        assert!(!is_endure_tree_asset_id("grass_tuft_a"));
+        assert!(!is_endure_tree_asset_id("flower_bed_01"));
+        assert!(!is_endure_tree_asset_id("bench_park"));
+        assert!(!is_endure_tree_asset_id("table_picnic"));
+        assert!(!is_endure_tree_asset_id("chair_cafe"));
+        assert!(!is_endure_tree_asset_id("umbrella_patio"));
+        assert!(!is_endure_tree_asset_id("playground_slide"));
+
+        let pack_tree = |tx: f32, ty: f32, tag: u32| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&tx.to_le_bytes());
+            out[4..8].copy_from_slice(&ty.to_le_bytes());
+            out[8..12].copy_from_slice(&15.0f32.to_le_bytes());
+            out[12..16].copy_from_slice(&tag.to_le_bytes());
+            out
+        };
+
+        // Helper: convert (z, x, y, tx, ty) to (lng, lat) degrees.
+        let tile_point_geo = |z: i32, x: i32, y: i32, tx: f64, ty: f64| -> (f64, f64) {
+            let n = f64::from(1u32 << (z as u32));
+            let nx = (f64::from(x) + tx / 4096.0) / n;
+            let ny = (f64::from(y) + 1.0 - ty / 4096.0) / n;
+            let lng = map_geo::projection::longitude_from_normalized_world_x(nx).to_degrees();
+            let lat = map_geo::projection::latitude_from_normalized_world_y(ny).to_degrees();
+            (lng, lat)
+        };
+
+        // 3 distinct z15 tiles in the Bay Area:
+        // - Uncovered (Rancho San Antonio): (15, 5267, 12710) -> 0 Endure trees
+        // - Sparse (OSM tile): (15, 5268, 12708) -> 2 Endure trees
+        // - CHM-covered (San Antonio Center): (15, 5269, 12708) -> 35 Endure trees (>= 30)
+        let (sparse_lng, sparse_lat) = tile_point_geo(15, 5268, 12708, 2048.0, 2048.0);
+        let (sparse2_lng, sparse2_lat) = tile_point_geo(15, 5268, 12708, 3000.0, 3000.0);
+        let sparse_batch = vec![
+            EndureInstanceInput { lng: sparse_lng, lat: sparse_lat, ..Default::default() },
+            EndureInstanceInput { lng: sparse2_lng, lat: sparse2_lat, ..Default::default() },
+        ];
+        let chm_batch: Vec<EndureInstanceInput> = (0..35)
+            .map(|i| {
+                let (lng, lat) = tile_point_geo(15, 5269, 12708, 500.0 + f64::from(i) * 80.0, 1500.0);
+                EndureInstanceInput { lng, lat, ..Default::default() }
+            })
+            .collect();
+
+        let (covered_z15, sparse_fps) = build_endure_tree_suppression([sparse_batch.as_slice(), chm_batch.as_slice()]);
+        assert!(covered_z15.contains(&(15, 5269, 12708)), "CHM tile with >= 30 trees must be covered");
+        assert!(!covered_z15.contains(&(15, 5268, 12708)), "sparse tile with 2 trees must NOT be whole-tile covered");
+        assert!(!covered_z15.contains(&(15, 5267, 12710)), "uncovered tile must NOT be covered");
+        assert_eq!(sparse_fps.len(), 2, "only the 2 sparse trees emit 8 m clearance boxes");
+
+        // Build 3 upstream trees: one at center (2048, 2048), one ~4 m away, one ~80 m away.
+        // At z15 lat ~37.4°, 1 tile ≈ 972 m => 1 m ≈ 4.21 tile units; 4 m ≈ 17 units, 80 m ≈ 340 units.
+        let mut upstream_bytes = Vec::new();
+        upstream_bytes.extend_from_slice(&pack_tree(2048.0, 2048.0, 1)); // collides (0 m)
+        upstream_bytes.extend_from_slice(&pack_tree(2064.0, 2048.0, 2)); // collides (~3.8 m < 8 m)
+        upstream_bytes.extend_from_slice(&pack_tree(2500.0, 2048.0, 3)); // far (~107 m > 8 m)
+        let qstarts = [0u32, 0, 1, 1, 3];
+
+        // Case 1: Uncovered tile (0 Endure trees, Rancho San Antonio) -> 0 upstream trees suppressed!
+        assert!(
+            crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+                15, 5267, 12710, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+            )
+            .is_none(),
+            "uncovered tile must suppress 0 upstream trees"
+        );
+
+        // Case 2: Sparse tile (2 Endure trees) at z15 -> only colliding upstream trees within 8 m suppressed!
+        let (filtered, kept, _) = crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+            15, 5268, 12708, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+        )
+        .expect("sparse tile must suppress colliding trees");
+        assert_eq!(kept, 1, "only the far tree outside 8 m must survive");
+        assert_eq!(u32::from_le_bytes(filtered[12..16].try_into().unwrap()), 3);
+
+        // Case 2 at z14: parent z14 tile (14, 2634, 6354) must be untouched!
+        assert!(
+            crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+                14, 2634, 6354, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+            )
+            .is_none(),
+            "z14 overview tile must NOT be suppressed by sparse Endure trees"
+        );
+
+        // Case 3: CHM-covered z15 tile (San Antonio Center) -> ALL upstream trees suppressed at z15 and z16,
+        // untouched at parent z14 (14, 2634, 6354)!
+        let (_, kept_z15, _) = crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+            15, 5269, 12708, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+        )
+        .expect("CHM-covered z15 tile must suppress all upstream trees");
+        assert_eq!(kept_z15, 0);
+        let (_, kept_z16, _) = crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+            16, 5269 * 2, 12708 * 2, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+        )
+        .expect("z16 child of CHM-covered z15 tile must also suppress all upstream trees");
+        assert_eq!(kept_z16, 0);
+        assert!(
+            crate::tiles::trees::filter_tree_instances_with_endure_suppression(
+                14, 2634, 6354, &upstream_bytes, 3, &qstarts, &[], &covered_z15, &sparse_fps
+            )
+            .is_none(),
+            "z14 overview tile stays untouched even when z15 child is CHM-covered"
+        );
     }
 }

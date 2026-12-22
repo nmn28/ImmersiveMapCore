@@ -224,6 +224,14 @@ pub struct ReplacedBuildings {
     pub model_footprints: Vec<ArchiveModelFootprint>,
     /// Monotonic revision bumped whenever `model_footprints` changes.
     pub footprints_version: u64,
+    /// `z15` tiles `(15, x, y)` covered by dense Endure CHM/OSM trees (`>= 30` trees in tile),
+    /// suppressing upstream basemap trees on `z >= 15` tiles while leaving `z14` intact.
+    pub endure_tree_covered_z15_tiles: HashSet<(i32, i32, i32)>,
+    /// `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile),
+    /// applied only on upstream tiles with `z >= 15`.
+    pub endure_tree_sparse_footprints: Vec<ArchiveModelFootprint>,
+    /// Monotonic revision bumped ONLY when Endure tree suppression state changes (never per-frame).
+    pub endure_tree_suppression_version: u64,
 }
 
 impl ReplacedBuildings {
@@ -232,6 +240,8 @@ impl ReplacedBuildings {
             && self.app_hidden_osm_ids.is_empty()
             && self.procedural_covered_tiles.is_empty()
             && self.model_footprints.is_empty()
+            && self.endure_tree_covered_z15_tiles.is_empty()
+            && self.endure_tree_sparse_footprints.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -241,6 +251,11 @@ impl ReplacedBuildings {
         if !self.model_footprints.is_empty() {
             self.model_footprints.clear();
             self.footprints_version = self.footprints_version.wrapping_add(1);
+        }
+        if !self.endure_tree_covered_z15_tiles.is_empty() || !self.endure_tree_sparse_footprints.is_empty() {
+            self.endure_tree_covered_z15_tiles.clear();
+            self.endure_tree_sparse_footprints.clear();
+            self.endure_tree_suppression_version = self.endure_tree_suppression_version.wrapping_add(1);
         }
     }
 
@@ -261,6 +276,37 @@ impl ReplacedBuildings {
             self.model_footprints = footprints;
             self.footprints_version = self.footprints_version.wrapping_add(1);
         }
+    }
+
+    /// Replaces the Endure tree suppression state (dense CHM-covered z15 tiles + sparse 8 m
+    /// tree footprints), bumping `endure_tree_suppression_version` only when changed.
+    pub fn set_endure_tree_suppression(
+        &mut self,
+        covered_z15_tiles: HashSet<(i32, i32, i32)>,
+        sparse_footprints: Vec<ArchiveModelFootprint>,
+    ) {
+        if self.endure_tree_covered_z15_tiles != covered_z15_tiles
+            || self.endure_tree_sparse_footprints != sparse_footprints
+        {
+            self.endure_tree_covered_z15_tiles = covered_z15_tiles;
+            self.endure_tree_sparse_footprints = sparse_footprints;
+            self.endure_tree_suppression_version = self.endure_tree_suppression_version.wrapping_add(1);
+        }
+    }
+
+    /// Returns `true` if upstream basemap trees for tile `(zoom, x, y)` are wholly suppressed
+    /// by a dense Endure CHM-covered z15 tile. Always returns `false` for `zoom < 15` so `z14`
+    /// overview forests stay intact.
+    #[inline]
+    pub fn is_endure_tree_tile_covered(&self, zoom: i32, x: i32, y: i32) -> bool {
+        if zoom < 15 || x < 0 || y < 0 || self.endure_tree_covered_z15_tiles.is_empty() {
+            return false;
+        }
+        let shift = (zoom - 15) as u32;
+        if shift >= 31 {
+            return false;
+        }
+        self.endure_tree_covered_z15_tiles.contains(&(15, x >> shift, y >> shift))
     }
 
     /// Returns `true` if normalized Web Mercator `(nx, ny)` falls inside any drawn archive model footprint.

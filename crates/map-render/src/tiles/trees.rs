@@ -196,13 +196,34 @@ pub fn filter_tree_instances_against_footprints(
         return None;
     }
 
+    // 16x16 tile-local spatial grid so checking sparse Endure tree footprints & archive models
+    // stays O(1) per upstream tree even on full 4000-tree tiles.
+    const GRID_DIM: usize = 16;
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); GRID_DIM * GRID_DIM];
+    let inv_tile_span = tiles_per_axis;
+    for (fp_idx, fp) in overlapping.iter().enumerate() {
+        let c_min_x = (((fp.min_x - tile_min_x) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        let c_max_x = (((fp.max_x - tile_min_x) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        let c_min_y = (((fp.min_y - tile_min_y) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        let c_max_y = (((fp.max_y - tile_min_y) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        for cy in c_min_y..=c_max_y {
+            let row = cy * GRID_DIM;
+            for cx in c_min_x..=c_max_x {
+                grid[row + cx].push(fp_idx as u32);
+            }
+        }
+    }
+
     let is_suppressed = |idx: usize| -> bool {
         let base = idx * stride;
         let tx = f32::from_le_bytes(instance_bytes[base..base + 4].try_into().expect("4 bytes"));
         let ty = f32::from_le_bytes(instance_bytes[base + 4..base + 8].try_into().expect("4 bytes"));
         let nx = (f64::from(tile_x) + f64::from(tx) / 4096.0) / tiles_per_axis;
         let ny = (f64::from(tile_y) + 1.0 - f64::from(ty) / 4096.0) / tiles_per_axis;
-        overlapping.iter().any(|fp| fp.contains_mercator_xy(nx, ny))
+        let cx = (((nx - tile_min_x) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        let cy = (((ny - tile_min_y) * inv_tile_span) * GRID_DIM as f64).floor().clamp(0.0, (GRID_DIM - 1) as f64) as usize;
+        let cell = &grid[cy * GRID_DIM + cx];
+        cell.iter().any(|&fp_idx| overlapping[fp_idx as usize].contains_mercator_xy(nx, ny))
     };
 
     // Fast check: if no tree in this tile is suppressed, avoid allocating a filtered buffer.
@@ -244,6 +265,75 @@ pub fn filter_tree_instances_against_footprints(
     }
 
     Some((out_bytes, kept_count, out_quarters))
+}
+
+/// Applies both archive-model footprint suppression (all zooms) and G3 selective Endure-tree
+/// suppression (`tile_z >= 15` only: O(1) whole-tile suppression for dense CHM-covered z15 tiles,
+/// plus `8.0 m` 16x16-grid spatial suppression for sparse Endure tree placements).
+///
+/// Returns `None` when zero trees are suppressed (fast path: draw directly from the tile arena).
+#[allow(clippy::too_many_arguments)]
+pub fn filter_tree_instances_with_endure_suppression(
+    tile_z: i32,
+    tile_x: i32,
+    tile_y: i32,
+    instance_bytes: &[u8],
+    count: u32,
+    quarter_starts: &[u32],
+    archive_footprints: &[crate::model_tiles::ArchiveModelFootprint],
+    endure_covered_z15_tiles: &std::collections::HashSet<(i32, i32, i32)>,
+    endure_sparse_footprints: &[crate::model_tiles::ArchiveModelFootprint],
+) -> Option<(Vec<u8>, u32, Vec<u32>)> {
+    if count == 0 || tile_z < 0 || tile_z > 24 || tile_x < 0 || tile_y < 0 {
+        return None;
+    }
+    // G3 Case 3: dense CHM-covered z15 tile suppresses all upstream trees for z >= 15 (z14 untouched).
+    if tile_z >= crate::endure::ENDURE_TREE_SUPPRESSION_MIN_ZOOM && !endure_covered_z15_tiles.is_empty() {
+        let shift = (tile_z - 15) as u32;
+        if shift < 31 && endure_covered_z15_tiles.contains(&(15, tile_x >> shift, tile_y >> shift)) {
+            let empty_quarters = if quarter_starts.len() == super::buildings::QUARTER_COUNT + 1 {
+                vec![0; super::buildings::QUARTER_COUNT + 1]
+            } else {
+                Vec::new()
+            };
+            return Some((Vec::new(), 0, empty_quarters));
+        }
+    }
+    let apply_sparse = tile_z >= crate::endure::ENDURE_TREE_SUPPRESSION_MIN_ZOOM && !endure_sparse_footprints.is_empty();
+    if !apply_sparse {
+        return filter_tree_instances_against_footprints(
+            tile_z,
+            tile_x,
+            tile_y,
+            instance_bytes,
+            count,
+            quarter_starts,
+            archive_footprints,
+        );
+    }
+    if archive_footprints.is_empty() {
+        return filter_tree_instances_against_footprints(
+            tile_z,
+            tile_x,
+            tile_y,
+            instance_bytes,
+            count,
+            quarter_starts,
+            endure_sparse_footprints,
+        );
+    }
+    let mut combined = Vec::with_capacity(archive_footprints.len() + endure_sparse_footprints.len());
+    combined.extend_from_slice(archive_footprints);
+    combined.extend_from_slice(endure_sparse_footprints);
+    filter_tree_instances_against_footprints(
+        tile_z,
+        tile_x,
+        tile_y,
+        instance_bytes,
+        count,
+        quarter_starts,
+        &combined,
+    )
 }
 
 /// The trees' frame uniform (standing-frame.wgsl `TreeFrame`, one `vec4f`):

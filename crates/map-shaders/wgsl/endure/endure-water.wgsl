@@ -19,6 +19,10 @@ struct EndureWaterCamera {
     projectionView: mat4x4f,
     // xyz = camera eye in render world units, w = metersPerWorldUnit.
     cameraPos: vec4f,
+    // Planar reflection (MIT License, Copyright (c) 2026 Tiltshift contributors):
+    // x = reflection strength [0..1] (0 = disabled), y = planeZ in render world units,
+    // z = 1.0 / viewportWidthPx, w = 1.0 / viewportHeightPx.
+    reflectionParams: vec4f,
 }
 
 struct EndureWaterTile {
@@ -37,6 +41,8 @@ struct EndureWaterReliefUniform {
 
 @group(0) @binding(0) var<uniform> camera: EndureWaterCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(0) @binding(2) var reflectionTex: texture_2d<f32>;
+@group(0) @binding(3) var reflectionSampler: sampler;
 @group(1) @binding(0) var<uniform> tile: EndureWaterTile;
 @group(2) @binding(0) var<uniform> waterRelief: EndureWaterReliefUniform;
 @group(2) @binding(1) var waterReliefHeights: texture_2d<f32>;
@@ -388,6 +394,22 @@ fn fs_main(in: WaterVertexOut) -> @location(0) vec4f {
     let sssColor = vec3f(0.04, 0.48, 0.42) * sssAmount * (0.25 + 0.75 * dayMask);
     var surfaceColor = mix(bodyColor * (ambient + direct * 0.55) + sssColor, skyRefl, fresnel)
                      + sunGlint + moonShimmer + poolEmissive + flash;
+
+    // Half-res planar water reflection (MIT License, Copyright (c) 2026 Tiltshift contributors,
+    // reference: waterColor() in src/gl/water.ts & river() in src/gl/reflection.ts).
+    let reflStrength = camera.reflectionParams.x;
+    if (reflStrength > 0.001) {
+        let isPool = select(0.0, 1.0, in.materialId == 17u);
+        let fine = 1.0 - smoothstep(24.0, 260.0, camDist);
+        let warp = waterNormal.xy * (0.012 + 0.010 * fine) * (1.0 - 0.46 * isPool);
+        let reflUv = clamp(in.clipPos.xy * camera.reflectionParams.zw + warp, vec2f(0.002), vec2f(0.998));
+        let refSample = textureSampleLevel(reflectionTex, reflectionSampler, reflUv, 0.0);
+        let grazing = 1.0 - nDotV;
+        let weight = reflStrength * (0.251 + 0.351 * grazing + 0.207 * uNight) * (1.0 - 0.28 * isPool);
+        let levelFade = 1.0 - smoothstep(1.0, 4.0, abs(in.worldPos.z - camera.reflectionParams.y) * metersPerUnit);
+        let refMix = clamp(levelFade * weight * refSample.a, 0.0, 0.92);
+        surfaceColor = mix(surfaceColor, refSample.rgb * vec3f(0.77, 0.942, 1.0), refMix);
+    }
 
     // Whitecap foam overlay.
     let foamShade = vec3f(0.90, 0.95, 0.98) * (ambient + direct * 0.8 + flash);

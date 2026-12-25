@@ -1,6 +1,6 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
-// requires: endure-common.wgsl
+// requires: endure-common.wgsl ../shadows/shaders/shadow.wgsl
 
 // Tree-pattern instanced pack-building kit shader (zero storage buffers, single
 // WGSL module across WebGPU, WebGL2, Vulkan, Metal, and GLES 3.1).
@@ -19,11 +19,12 @@ override kForceNightLit: bool = false;
 
 const kKitMaxDrawDistanceMetres: f32 = 600.0;
 
-struct EndureBuildingCamera {
+struct EndureKitCamera {
     projectionView: mat4x4f,
     // xyz = camera eye in render world units, w = metersPerWorldUnit.
     cameraPos: vec4f,
     lightProjectionView: mat4x4f,
+    shadowWorldOriginScale: vec4f,
 }
 
 struct EndureKitTile {
@@ -40,8 +41,11 @@ struct EndureKitReliefUniform {
     frame: vec4f,
 }
 
-@group(0) @binding(0) var<uniform> camera: EndureBuildingCamera;
+@group(0) @binding(0) var<uniform> camera: EndureKitCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(0) @binding(2) var<uniform> shadow: Shadow;
+@group(0) @binding(3) var shadowMap: texture_depth_2d_array;
+@group(0) @binding(4) var shadowSampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> tile: EndureKitTile;
 @group(2) @binding(0) var paletteTex: texture_2d<f32>;
 @group(2) @binding(1) var paletteSampler: sampler;
@@ -198,13 +202,16 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
     albedo *= (1.0 - 0.15 * wetness * (1.0 - snowFactor));
     let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.30 * (1.0 - snowFactor);
 
+    let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPos, normal);
+    let shadowMult = shadowColorMultiplier(shadow, shadowFactor);
+
     let ndotl = max(dot(normal, sunDir), 0.0);
     let directLight = env.sunColorAndDusk.rgb * ndotl;
     let hemi = 0.55 + 0.45 * normal.z;
     let ambientLight = env.ambientColorAndHour.rgb * hemi;
     let flashBoost = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(normal.z, 0.0));
     let dayLight = directLight + ambientLight + flashBoost;
-    let dayOut = albedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
+    let dayOut = (albedo * dayLight + env.sunColorAndDusk.rgb * wetSpec) * shadowMult;
 
     // Linear cool-blue moonlit night lighting matching endure-buildings.wgsl (no pure-black floor).
     let nightFill = mix(
@@ -214,7 +221,7 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
     );
     let nightLight = max(directLight + ambientLight, nightFill * 0.85) + flashBoost;
     let nightAlbedo = mix(max(albedo, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25);
-    let nightOut = nightAlbedo * nightLight;
+    let nightOut = nightAlbedo * nightLight * shadowMult;
 
     var litColor = mix(dayOut, nightOut, uNight);
 
@@ -230,7 +237,7 @@ fn fs_main(in: KitTileVertexOut, @builtin(front_facing) frontFacing: bool) -> @l
         let isWinLit = facadeHash21(windowCell + vec2f(in.instSeed * 100.0, 0.0)) < litShare;
         let litWinColor = srgb_to_linear(mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0), fract(in.instSeed * 3.7)) * 0.85);
         let unlitGlass = srgb_to_linear(vec3f(0.08, 0.10, 0.15));
-        let nightWindow = select(unlitGlass * nightLight, litWinColor, isWinLit);
+        let nightWindow = select(unlitGlass * nightLight * shadowMult, litWinColor, isWinLit);
         litColor = mix(dayOut, nightWindow, uNight);
     }
 

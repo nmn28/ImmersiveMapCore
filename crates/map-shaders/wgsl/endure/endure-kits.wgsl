@@ -1,6 +1,6 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
-// requires: endure-common.wgsl
+// requires: endure-common.wgsl ../shadows/shaders/shadow.wgsl
 
 // Instanced shader for T1 kit modules and T3 environment props (Koppen trees,
 // scatter props, landmarks). Supports vertex wind sway in Z-up space, mirrored
@@ -9,9 +9,12 @@
 
 struct EndureKitCamera {
     projectionView: mat4x4f,
-    // xyz = camera eye in render world units, w = metersPerWorldUnit.
+    // xyz = camera eye in render world (or tile-local) units, w = metersPerWorldUnit.
     cameraPos: vec4f,
     lightProjectionView: mat4x4f,
+    // Maps inst-space worldPos -> render world space for shadow receiving:
+    // shadowWorldPos = worldPos * shadowWorldOriginScale.w + shadowWorldOriginScale.xyz.
+    shadowWorldOriginScale: vec4f,
 }
 
 // 80 bytes per instance, 16-byte aligned.
@@ -29,6 +32,9 @@ struct EndureInstance {
 
 @group(0) @binding(0) var<uniform> camera: EndureKitCamera;
 @group(0) @binding(1) var<uniform> env: EndureEnvironmentUniform;
+@group(0) @binding(2) var<uniform> shadow: Shadow;
+@group(0) @binding(3) var shadowMap: texture_depth_2d_array;
+@group(0) @binding(4) var shadowSampler: sampler_comparison;
 @group(1) @binding(0) var<storage, read> instances: array<EndureInstance>;
 @group(2) @binding(0) var albedoTex: texture_2d<f32>;
 @group(2) @binding(1) var albedoSampler: sampler;
@@ -170,7 +176,11 @@ fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @locat
         emissive += albedo * vec3f(0.58, 0.50, 0.42) * uNight;
     }
 
-    let dayOut = albedo * (direct + ambient + flash);
+    let shadowWorldPos = in.worldPos * camera.shadowWorldOriginScale.w + camera.shadowWorldOriginScale.xyz;
+    let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, shadowWorldPos, normal);
+    let shadowMult = shadowColorMultiplier(shadow, shadowFactor);
+
+    let dayOut = albedo * (direct + ambient + flash) * shadowMult;
     // Linear cool-blue moonlit night lighting matching endure-buildings.wgsl so trees & props stay legible.
     let nightFill = mix(
         srgb_to_linear(vec3f(0.55, 0.62, 0.74)),
@@ -179,7 +189,7 @@ fn fs_main(in: KitVertexOut, @builtin(front_facing) frontFacing: bool) -> @locat
     );
     let nightLight = max(direct + ambient, nightFill * 0.85) + flash;
     let nightTint = mix(max(albedo, vec3f(0.015)) * vec3f(0.42, 0.48, 0.58), vec3f(0.0176, 0.0273, 0.0545), 0.22);
-    let nightOut = nightTint * nightLight;
+    let nightOut = nightTint * nightLight * shadowMult;
     var color = mix(dayOut, nightOut, uNight) + emissive;
 
     // Highlight multiply tint (bit 3).

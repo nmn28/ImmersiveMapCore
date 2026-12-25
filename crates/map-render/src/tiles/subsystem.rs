@@ -396,6 +396,11 @@ pub struct FlatTilesSubsystem {
     resident: HashMap<TileKey, Resident>,
     /// The tiles that could not be read, and when each is asked for again.
     retry: TileRetryController<TileKey>,
+    /// Predictive request-only camera lead, adaptive link pacing, and last pose
+    /// (MIT License, Copyright (c) 2026 Tiltshift contributors).
+    predictor: tile_loading::predictor::Predictor,
+    pace: tile_loading::pace::Pace,
+    last_camera_state: Option<map_camera::state::CameraState>,
     /// Where the retry windows' seconds are counted from.
     started: Instant,
     previous: Vec<Placement>,
@@ -928,7 +933,55 @@ impl FlatTilesSubsystem {
         let flat = view.presentation.surface_mode == SurfaceMode::Flat && self.lays_backdrop;
         // The plane's horizon backdrop wants the world tile too.
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
-        self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
+        let visible_targets: Vec<(Slot, Rules)> = if flat {
+            targets.iter().copied().chain([backdrop_slot]).collect()
+        } else {
+            targets.clone()
+        };
+
+        // Request-only predictive & around prefetching (never alters drawn camera or placements;
+        // visible tiles always go strictly first in the loader queue).
+        let cam_state = view.presentation.camera_state;
+        let moving = self.last_camera_state.is_some_and(|prev| {
+            (cam_state.center_world_mercator[0] - prev.center_world_mercator[0]).abs() > 1e-8
+                || (cam_state.center_world_mercator[1] - prev.center_world_mercator[1]).abs() > 1e-8
+                || (cam_state.zoom - prev.zoom).abs() > 1e-5
+                || (cam_state.bearing - prev.bearing).abs() > 1e-5
+                || (cam_state.pitch - prev.pitch).abs() > 1e-5
+        });
+        self.last_camera_state = Some(cam_state);
+        let pred_cam = tile_loading::predictor::PredictorCamera {
+            center_mercator: cam_state.center_world_mercator,
+            zoom: cam_state.zoom,
+            bearing: cam_state.bearing,
+            pitch: cam_state.pitch,
+            width: f64::from(context.draw_width) / context.pixels_per_point.max(0.5),
+            height: f64::from(context.draw_height) / context.pixels_per_point.max(0.5),
+        };
+        let now_ms = self.now() * 1000.0;
+        let lead_cam = self.predictor.lead(pred_cam, moving, now_ms, 1.0);
+        let mut prefetch_tiles: Vec<T> = Vec::new();
+        if view.presentation.surface_mode == SurfaceMode::Flat && !targets.is_empty() {
+            let visible_keys: Vec<(i32, i32, i32)> = targets.iter().map(|(s, _)| key(s.tile)).collect();
+            let max_z = self.loader.max_zoom().map(i32::from).unwrap_or(15);
+            let prefetch_zoom = targets
+                .iter()
+                .map(|(s, _)| s.tile.z)
+                .max()
+                .unwrap_or(0)
+                .min(max_z);
+            let all_visible_resident = visible_keys.iter().all(|k| self.resident.contains_key(k));
+            let extra = if let Some(lead) = lead_cam {
+                let cap = if self.pace.roomy() { 16 } else { 8 };
+                tile_loading::around::predicted_tiles(&visible_keys, lead, prefetch_zoom, cap)
+            } else if !moving && (self.pace.roomy() || all_visible_resident) {
+                tile_loading::around::around_tiles(&visible_keys, pred_cam, prefetch_zoom, 16)
+            } else {
+                Vec::new()
+            };
+            prefetch_tiles.extend(extra.into_iter().map(|(z, x, y)| T { z, x, y }));
+        }
+        self.want_with_prefetch(&visible_targets, &prefetch_tiles);
         let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
         let mut placements = if self.relief.is_enabled() {
             self.relief.advance_clock();
@@ -1225,6 +1278,9 @@ impl FlatTilesSubsystem {
             external_workers: false,
             resident: HashMap::new(),
             retry: TileRetryController::default(),
+            predictor: tile_loading::predictor::Predictor::new(),
+            pace: tile_loading::pace::Pace::new(),
+            last_camera_state: None,
             started: Instant::now(),
             previous: Vec::new(),
             use_clock: 0,
@@ -1443,6 +1499,11 @@ impl FlatTilesSubsystem {
         self.loader.is_busy() || self.relief.is_busy()
     }
 
+    /// Current adaptive concurrency window (`2..=24`) learned by `Pace`.
+    pub fn pace_window(&self) -> usize {
+        self.pace.window()
+    }
+
     /// Takes in the tiles that landed since the last frame.
     fn take_landed(&mut self) {
         self.stats.landed = 0;
@@ -1471,6 +1532,9 @@ impl FlatTilesSubsystem {
                             self.filtered_trees.remove(&tile_key);
                             self.building_lifts.remove(&tile_key);
                             self.retry.register_success(&tile_key, now);
+                            let transfer_bytes = landed.bytes.max(prepared.arena.len());
+                            self.pace.arrived(landed.seconds * 1000.0, transfer_bytes, now * 1000.0, false, landed.from_cache);
+                            self.loader.set_max_concurrent(self.pace.window());
                         }
                         Err(why) => {
                             log::warn!("tile {tile_key:?} is unreadable: {}", why.0);
@@ -1484,6 +1548,8 @@ impl FlatTilesSubsystem {
                 Outcome::Failed(error) => {
                     log::warn!("tile {tile_key:?}: {error}");
                     self.retry.register_failure(tile_key, error.failure_reason(), now);
+                    self.pace.stalled();
+                    self.loader.set_max_concurrent(self.pace.window());
                 }
             }
             self.stats.landed += 1;
@@ -1491,8 +1557,9 @@ impl FlatTilesSubsystem {
         }
     }
 
-    /// Asks the loader for the targets not in yet, or in only as stale stand-ins, in the coverage's order.
-    fn want(&mut self, targets: &[(Slot, Rules)]) {
+    /// Asks the loader for the targets not in yet, or in only as stale stand-ins, in the coverage's order,
+    /// followed strictly afterwards by speculative predictive/around prefetch tiles.
+    fn want_with_prefetch(&mut self, targets: &[(Slot, Rules)], prefetch: &[T]) {
         let now = self.now();
         let mut seen = std::collections::HashSet::new();
         let mut wanted: Vec<T> = targets
@@ -1506,6 +1573,16 @@ impl FlatTilesSubsystem {
             // A tile the camera has left keeps no window: it would wake a frame that does not want it.
             self.retry.retain_only(|tile| seen.contains(tile), now);
             wanted.retain(|tile| !self.retry.should_block(&key(*tile), now));
+        }
+        // Speculative prefetch tiles strictly follow visible tiles and never alter retry windows.
+        for &tile in prefetch {
+            let k = key(tile);
+            if seen.insert(k)
+                && !self.resident.contains_key(&k)
+                && !self.retry.should_block(&k, now)
+            {
+                wanted.push(tile);
+            }
         }
         self.loader.want(wanted);
     }

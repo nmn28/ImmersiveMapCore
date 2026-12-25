@@ -95,6 +95,16 @@ struct VertexOut {
     @location(5) @interpolate(flat) deferredEdgePx: f32,
     @location(6) widthAxis: vec2f,
     @location(7) reliefUV: vec2f,
+    @location(8) @interpolate(flat) roadEmissiveMeta: vec2f,
+}
+
+fn majorRoadBoulevardWeight(paletteIndex: u32) -> f32 {
+    if (paletteIndex == 72u) { return 1.0; }
+    if (paletteIndex == 75u) { return 0.95; }
+    if (paletteIndex == 78u) { return 0.80; }
+    if (paletteIndex == 81u) { return 0.55; }
+    if (paletteIndex == 84u) { return 0.30; }
+    return 0.0;
 }
 
 @vertex
@@ -167,11 +177,16 @@ fn tileVertex(in: VertexIn) -> VertexOut {
     out.deferredEdgePx = deferredEdgePx;
     out.widthAxis = widthAxis;
     out.color = vec4f(0.0);
+    out.roadEmissiveMeta = vec2f(0.0);
     if (kTileRoadRibbons) {
-        var color = loadPaletteColor(loadStylePaletteIndex(in.styleIndex));
+        let palIdx = loadStylePaletteIndex(in.styleIndex);
+        var color = loadPaletteColor(palIdx);
         color.a *= tileStyleFade(loadZoomFade(in.styleIndex), overviewFade.cameraZoom);
         color.a *= tilePointWidthRampAlpha(loadLineStyle(in.styleIndex), overviewFade.cameraZoom);
         out.color = color;
+        let boulevard = majorRoadBoulevardWeight(palIdx);
+        let mpp = 120000.0 * exp2(-overviewFade.cameraZoom) / max(overviewFade.pixelsPerPoint, 1.0);
+        out.roadEmissiveMeta = vec2f(boulevard, smoothstep(0.24, 3.3, mpp));
         if (color.a <= 0.0) {
             out.position = vec4f(0.0, 0.0, -2.0, 1.0);
         }
@@ -246,6 +261,19 @@ fn tileRoadFragment(in: VertexOut) -> @location(0) vec4f {
     } else {
         color.a = 1.0;
     }
-    let shaded = color.rgb * tileShadowMultiplier(in);
+    var shaded = color.rgb * tileShadowMultiplier(in);
+    // Major road night emissive (MIT License, Copyright (c) 2026 Tiltshift contributors,
+    // reference: `road` branch in src/gl/shaders.ts).
+    let roadNight = clamp(groundFog.startSoftness.w, 0.0, 1.0);
+    if (in.roadEmissiveMeta.x > 0.0 && roadNight > 0.23) {
+        let boulevard = in.roadEmissiveMeta.x;
+        let distant = in.roadEmissiveMeta.y;
+        let streetlights = 0.086 + 0.399 * distant;
+        let d = abs(in.lineDistance) * 0.5;
+        let pool = 0.5 + 0.5 * cos(in.lineParameterRaw * 0.04 + step(0.0, in.lineDistance) * 2.0);
+        let pools = mix(0.24 + (0.36 + 0.46 * pool) * smoothstep(0.0, 0.4, d), 1.0, distant);
+        let roadEmissive = vec3f(1.0, 0.557, 0.188) * streetlights * (0.527 + 0.637 * boulevard) * pools;
+        shaded += roadEmissive * smoothstep(0.23, 0.964, roadNight);
+    }
     return vec4f(applyGroundFog(shaded, in.worldPos, groundFog), color.a);
 }

@@ -8,4 +8,7 @@
 //! yet (`retry`), and when the next one may, so that a map drawn on demand
 //! draws the frame that asks.
 
+pub mod around;
+pub mod pace;
+pub mod predictor;
 pub mod retry;

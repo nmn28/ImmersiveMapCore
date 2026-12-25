@@ -23,11 +23,12 @@ use map_geo::projection::{
 };
 use wgpu::util::DeviceExt;
 
-use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem};
+use crate::frame::{FrameContext, FrameFormats, FrameRelief, RenderSubsystem, SceneDepth};
 use crate::model_tiles::{ArchiveModelFootprint, ModelTileSubsystem, SharedReplacedBuildings};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::shadows::ShadowResources;
 use crate::tiles::loader::TileKey;
-use crate::tiles::pipelines::stencil;
+use crate::tiles::pipelines::{SHADOW_BYTES, stencil};
 use crate::tiles::relief::ReliefTileView;
 use crate::tiles::subsystem::FlatTilesSubsystem;
 use crate::webgl2_data::DataTextureBuffer;
@@ -136,12 +137,147 @@ impl Drop for GpuAllocGuard {
     }
 }
 
-const BUILDING_CAMERA_BYTES: u64 = 144;
+const BUILDING_CAMERA_BYTES: u64 = 160;
 const TILE_UNIFORM_BYTES: u64 = 80;
-const KIT_CAMERA_BYTES: u64 = 144;
-const WATER_CAMERA_BYTES: u64 = 80;
+const KIT_CAMERA_BYTES: u64 = 160;
+const WATER_CAMERA_BYTES: u64 = 96;
 const WEATHER_CAMERA_BYTES: u64 = 128;
 const OVERLAY_CAMERA_BYTES: u64 = 96;
+const LIGHT_CAMERA_BYTES: u64 = 144;
+const LIGHT_INSTANCE_STRIDE: u64 = 32;
+const MAX_LAMP_LIGHTS: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LampLightKind {
+    Street,
+    Stadium,
+}
+
+fn classify_lamp_asset_id(asset_id: &str) -> Option<LampLightKind> {
+    let lower = asset_id.to_ascii_lowercase();
+    if lower.contains("clamp") {
+        return None;
+    }
+    if lower.contains("stadium_lamp") || lower.contains("stadiumlamp") || lower.contains("floodlight") {
+        return Some(LampLightKind::Stadium);
+    }
+    if lower.contains("streetlamp")
+        || lower.contains("street_lamp")
+        || lower.contains("lamp_post")
+        || lower.contains("lamppost")
+        || lower.contains("_lamp_")
+        || lower.ends_with("lamp")
+    {
+        return Some(LampLightKind::Street);
+    }
+    None
+}
+
+fn reflect_z_projection_view(pv: &[f32; 16], plane_z: f32) -> [f32; 16] {
+    // Column-major M * R(plane_z) where R mirrors Z -> 2*plane_z - Z:
+    // col0 = M0, col1 = M1, col2 = -M2, col3 = 2*plane_z*M2 + M3.
+    let mut out = *pv;
+    let two_z = 2.0 * plane_z;
+    for r in 0..4 {
+        let m2 = pv[8 + r];
+        out[8 + r] = -m2;
+        out[12 + r] = pv[12 + r] + two_z * m2;
+    }
+    out
+}
+
+fn compute_water_surface_stats(vertices: &[f32], indices: &[u32]) -> (f64, [f64; 3], f64) {
+    let vert_count = vertices.len() / ENDURE_WATER_VERTEX_FLOATS;
+    let mut area_sum = 0.0f64;
+    let mut cx_sum = 0.0f64;
+    let mut cy_sum = 0.0f64;
+    let mut cz_sum = 0.0f64;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue;
+        }
+        let b0 = i0 * ENDURE_WATER_VERTEX_FLOATS;
+        let mat_id = (vertices[b0 + 9].max(0.0) + 0.5) as u32;
+        if !matches!(mat_id, 16 | 17 | 39 | 40 | 41) {
+            continue;
+        }
+        let b1 = i1 * ENDURE_WATER_VERTEX_FLOATS;
+        let b2 = i2 * ENDURE_WATER_VERTEX_FLOATS;
+        let p0 = [f64::from(vertices[b0]), f64::from(vertices[b0 + 1]), f64::from(vertices[b0 + 2])];
+        let p1 = [f64::from(vertices[b1]), f64::from(vertices[b1 + 1]), f64::from(vertices[b1 + 2])];
+        let p2 = [f64::from(vertices[b2]), f64::from(vertices[b2 + 1]), f64::from(vertices[b2 + 2])];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        if tri_area <= 1e-6 || !tri_area.is_finite() {
+            continue;
+        }
+        area_sum += tri_area;
+        let mx = (p0[0] + p1[0] + p2[0]) / 3.0;
+        let my = (p0[1] + p1[1] + p2[1]) / 3.0;
+        let mz = (p0[2] + p1[2] + p2[2]) / 3.0;
+        cx_sum += mx * tri_area;
+        cy_sum += my * tri_area;
+        cz_sum += mz * tri_area;
+        for p in [p0, p1, p2] {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+    }
+    if area_sum <= 1e-3 {
+        return (0.0, [0.0; 3], 0.0);
+    }
+    let centroid = [cx_sum / area_sum, cy_sum / area_sum, cz_sum / area_sum];
+    let radius = 0.5 * ((max_x - min_x).hypot(max_y - min_y));
+    (area_sum, centroid, radius)
+}
+
+struct WaterReflectionTargets {
+    width: u32,
+    height: u32,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    water_camera_group: wgpu::BindGroup,
+    building_camera_refl_buffer: wgpu::Buffer,
+    building_camera_refl_group: wgpu::BindGroup,
+    kit_camera_refl_buffer: wgpu::Buffer,
+    kit_camera_refl_group: wgpu::BindGroup,
+}
+
+impl Drop for WaterReflectionTargets {
+    fn drop(&mut self) {
+        self.color_tex.destroy();
+        self.depth_tex.destroy();
+        self.building_camera_refl_buffer.destroy();
+        self.kit_camera_refl_buffer.destroy();
+    }
+}
+
+fn unproject_ndc_f64(inv_pv: &Mat4, ndc: [f64; 3]) -> [f64; 3] {
+    let x = inv_pv[0] * ndc[0] + inv_pv[4] * ndc[1] + inv_pv[8] * ndc[2] + inv_pv[12];
+    let y = inv_pv[1] * ndc[0] + inv_pv[5] * ndc[1] + inv_pv[9] * ndc[2] + inv_pv[13];
+    let z = inv_pv[2] * ndc[0] + inv_pv[6] * ndc[1] + inv_pv[10] * ndc[2] + inv_pv[14];
+    let w = inv_pv[3] * ndc[0] + inv_pv[7] * ndc[1] + inv_pv[11] * ndc[2] + inv_pv[15];
+    let inv_w = if w.abs() > 1e-12 { 1.0 / w } else { 1.0 };
+    [x * inv_w, y * inv_w, z * inv_w]
+}
+
+fn normalize3_f64(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-12 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 0.0, 1.0] }
+}
 
 const STANDARD_PROP_CULL_METRES: f64 = 600.0;
 const LANDMARK_PROP_CULL_METRES: f64 = 4500.0;
@@ -631,6 +767,9 @@ struct GroundWaterTile {
     cached_center_lift_world_z: f64,
     local_aabb: Option<([f32; 3], [f32; 3])>,
     has_animated_water: bool,
+    water_area_m2: f64,
+    water_centroid_local: [f64; 3],
+    water_radius_m: f64,
     byte_size: u64,
     _alloc_guard: GpuAllocGuard,
 }
@@ -1217,6 +1356,7 @@ struct TilePropCameraSlot {
     pv_tile_f32: [f32; 16],
     near_lpv_tile: Mat4,
     far_lpv_tile: Mat4,
+    shadow_world_origin_scale: [f32; 4],
     _alloc_guard: GpuAllocGuard,
 }
 
@@ -1683,6 +1823,13 @@ pub struct EndureWorldSubsystem {
     last_relief_shadow_signature: u64,
     last_shadow_signature: u64,
 
+    // Shared directional shadow map resources (read in world pass, 1x1 dummy bound in shadow caster pass).
+    shadow_buffer: wgpu::Buffer,
+    shadow_map_array_view: wgpu::TextureView,
+    _shadow_map_fallback_tex: wgpu::Texture,
+    shadow_map_fallback_view: wgpu::TextureView,
+    shadow_comparison_sampler: wgpu::Sampler,
+
     // Procedural buildings
     building_camera_layout: wgpu::BindGroupLayout,
     building_tile_layout: wgpu::BindGroupLayout,
@@ -1699,6 +1846,8 @@ pub struct EndureWorldSubsystem {
     building_textures_bytes: u64,
     building_textures_guard: Option<GpuAllocGuard>,
     building_opaque_pipeline: wgpu::RenderPipeline,
+    building_opaque_day_pipeline: wgpu::RenderPipeline,
+    building_opaque_night_pipeline: wgpu::RenderPipeline,
     building_contact_pipeline: wgpu::RenderPipeline,
     building_shadow_pipeline: wgpu::RenderPipeline,
     building_tiles: BTreeMap<String, ProceduralBuildingTile>,
@@ -1761,12 +1910,18 @@ pub struct EndureWorldSubsystem {
     kit_tile_draws: Vec<KitTileDraw>,
     kit_drawn_instances_last_frame: u32,
 
-    // Ground water tiles
+    // Ground water tiles & lazily-allocated half-res planar water reflection
+    formats: FrameFormats,
+    water_camera_layout: wgpu::BindGroupLayout,
     water_tile_layout: wgpu::BindGroupLayout,
     water_camera_buffer: wgpu::Buffer,
     water_camera_group: wgpu::BindGroup,
+    _water_refl_fallback_tex: wgpu::Texture,
+    water_refl_sampler: wgpu::Sampler,
     water_pipeline: wgpu::RenderPipeline,
     water_tiles: BTreeMap<String, GroundWaterTile>,
+    water_reflection_active: bool,
+    water_reflection_targets: Option<WaterReflectionTargets>,
 
     // Volumetric weather (precip + clouds + lightning)
     weather: EndureWeatherConfig,
@@ -1793,13 +1948,29 @@ pub struct EndureWorldSubsystem {
     volume_mesh: Option<DynamicMeshBuffer>,
     overlay_elev_provider: Option<Box<dyn Fn(f64, f64) -> Option<f32> + Send + Sync>>,
 
+    // Night lamp light pools (`endure-lights.wgsl`)
+    light_layout: wgpu::BindGroupLayout,
+    light_camera_buffer: wgpu::Buffer,
+    light_pipeline: wgpu::RenderPipeline,
+    light_instance_buffer: Option<wgpu::Buffer>,
+    light_instance_capacity: usize,
+    light_instance_count: u32,
+    light_depth_bind_group: Option<(u64, wgpu::BindGroup)>,
+    light_scratch: Vec<u8>,
+
     // Last frame camera state for raycast picking & dynamic overlay builds
     last_camera: Option<LastFrameCamera>,
     has_flat_frame: bool,
 }
 
 impl EndureWorldSubsystem {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, formats: FrameFormats, is_webgl2: bool) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        formats: FrameFormats,
+        is_webgl2: bool,
+        shadows: &ShadowResources,
+    ) -> Self {
         use wgpu::ShaderStages as S;
         let both = S::VERTEX | S::FRAGMENT;
 
@@ -1948,6 +2119,45 @@ impl EndureWorldSubsystem {
         let (facade_tex, facade_view, fac_bytes) =
             create_srgb_straight_alpha_mipmapped_texture(device, queue, "endure facade fallback", &[200, 200, 200, 0], 1, 1);
 
+        // 1x1 2-layer depth fallback texture bound in shadow caster bind groups so shadowMap is never
+        // bound for reading while being written as a depth render attachment.
+        let shadow_map_fallback_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("endure shadow map fallback"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let shadow_map_fallback_view = shadow_map_fallback_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
+        let shadow_buffer = shadows.shadow_buffer.clone();
+        let shadow_map_array_view = shadows.shadow_map_array_view.clone();
+        let shadow_comparison_sampler = shadows.comparison_sampler.clone();
+
+        let shadow_depth_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: S::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let shadow_cmp_sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: S::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            count: None,
+        };
+
         let building_camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("endure building camera"),
             entries: &[
@@ -1957,6 +2167,9 @@ impl EndureWorldSubsystem {
                 tex2d_entry(3, S::FRAGMENT),
                 sampler_entry(4, S::FRAGMENT),
                 sampler_entry(5, S::FRAGMENT),
+                uniform_entry(6, S::FRAGMENT, SHADOW_BYTES),
+                shadow_depth_array_entry(7),
+                shadow_cmp_sampler_entry(8),
             ],
         });
         let building_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1976,12 +2189,15 @@ impl EndureWorldSubsystem {
         let building_camera_far_buffer = make_bcam_buf("endure building cam far");
         let building_camera_world_group = Self::make_building_camera_group(
             device, &building_camera_layout, &building_camera_world_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
+            &shadow_buffer, &shadow_map_array_view, &shadow_comparison_sampler,
         );
         let building_camera_near_group = Self::make_building_camera_group(
             device, &building_camera_layout, &building_camera_near_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
+            &shadow_buffer, &shadow_map_fallback_view, &shadow_comparison_sampler,
         );
         let building_camera_far_group = Self::make_building_camera_group(
             device, &building_camera_layout, &building_camera_far_buffer, &env_buffer, &palette_view, &facade_view, &palette_sampler, &facade_sampler,
+            &shadow_buffer, &shadow_map_fallback_view, &shadow_comparison_sampler,
         );
 
         let building_src = if is_webgl2 {
@@ -2017,51 +2233,59 @@ impl EndureWorldSubsystem {
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Replace,
         };
-        let building_opaque_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("endure buildings opaque"),
-            layout: Some(&building_pl_layout),
-            vertex: wgpu::VertexState {
-                module: &building_mod,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &building_attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: formats.world_depth_stencil,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState {
-                    front: surface_stencil,
-                    back: surface_stencil,
-                    read_mask: stencil::PRIORITY_MASK,
-                    write_mask: stencil::SURFACE_MASK_BIT,
+        let make_building_opaque_pipeline = |label: &str, constants: &[(&str, f64)]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&building_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: &building_mod,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: ENDURE_BUILDING_VERTEX_STRIDE,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &building_attrs,
+                    })],
                 },
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &building_mod,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: formats.color,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: formats.world_depth_stencil,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState {
+                        front: surface_stencil,
+                        back: surface_stencil,
+                        read_mask: stencil::PRIORITY_MASK,
+                        write_mask: stencil::SURFACE_MASK_BIT,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &building_mod,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: formats.color,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let building_opaque_pipeline = make_building_opaque_pipeline("endure buildings opaque dusk", &[]);
+        let building_opaque_day_pipeline = make_building_opaque_pipeline("endure buildings opaque day", &[("kDayOnly", 1.0)]);
+        let building_opaque_night_pipeline = make_building_opaque_pipeline("endure buildings opaque night", &[("kNightOnly", 1.0)]);
         let building_contact_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("endure buildings contact"),
             layout: Some(&building_pl_layout),
@@ -2141,6 +2365,9 @@ impl EndureWorldSubsystem {
             entries: &[
                 uniform_entry(0, both, KIT_CAMERA_BYTES),
                 uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+                uniform_entry(2, S::FRAGMENT, SHADOW_BYTES),
+                shadow_depth_array_entry(3),
+                shadow_cmp_sampler_entry(4),
             ],
         });
         let kit_instances_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2155,7 +2382,7 @@ impl EndureWorldSubsystem {
             label: Some("endure kit texture"),
             entries: &[tex2d_entry(0, S::FRAGMENT), sampler_entry(1, S::FRAGMENT)],
         });
-        let make_kcam = |label: &str| {
+        let make_kcam = |label: &str, smap_view: &wgpu::TextureView| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: KIT_CAMERA_BYTES,
@@ -2168,13 +2395,16 @@ impl EndureWorldSubsystem {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: shadow_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(smap_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&shadow_comparison_sampler) },
                 ],
             });
             (buf, grp)
         };
-        let (kit_camera_world_buffer, kit_camera_world_group) = make_kcam("endure kit cam world");
-        let (kit_camera_near_buffer, kit_camera_near_group) = make_kcam("endure kit cam near");
-        let (kit_camera_far_buffer, kit_camera_far_group) = make_kcam("endure kit cam far");
+        let (kit_camera_world_buffer, kit_camera_world_group) = make_kcam("endure kit cam world", &shadow_map_array_view);
+        let (kit_camera_near_buffer, kit_camera_near_group) = make_kcam("endure kit cam near", &shadow_map_fallback_view);
+        let (kit_camera_far_buffer, kit_camera_far_group) = make_kcam("endure kit cam far", &shadow_map_fallback_view);
 
         let (white_tex, white_view, _) =
             create_srgb_texture_no_mips(device, queue, "endure white fallback", &[255, 255, 255, 255], 1, 1);
@@ -2445,6 +2675,8 @@ impl EndureWorldSubsystem {
             entries: &[
                 uniform_entry(0, both, WATER_CAMERA_BYTES),
                 uniform_entry(1, both, ENDURE_ENVIRONMENT_UNIFORM_BYTES),
+                tex2d_entry(2, S::FRAGMENT),
+                sampler_entry(3, S::FRAGMENT),
             ],
         });
         let water_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2457,12 +2689,39 @@ impl EndureWorldSubsystem {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let water_refl_fallback_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("endure water reflection fallback"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0u8, 0, 0, 0],
+        );
+        let water_refl_fallback_view = water_refl_fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let water_refl_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("endure water reflection sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let water_camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("endure water camera"),
             layout: &water_camera_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: water_camera_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: env_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&water_refl_fallback_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&water_refl_sampler) },
             ],
         });
         let water_src = map_shaders::module("endure/endure-water.wgsl")
@@ -2786,6 +3045,91 @@ impl EndureWorldSubsystem {
             cache: None,
         });
 
+        // ---- 6. Night Lamp Light Pools (`endure-lights.wgsl`) ----
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("endure lights"),
+            entries: &[
+                uniform_entry(0, both, LIGHT_CAMERA_BYTES),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: S::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let light_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("endure light camera"),
+            size: LIGHT_CAMERA_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let light_src = map_shaders::module("endure/endure-lights.wgsl")
+            .expect("map-shaders has endure/endure-lights.wgsl");
+        let light_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("endure lights"),
+            source: wgpu::ShaderSource::Wgsl(light_src.into()),
+        });
+        let light_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("endure lights"),
+            bind_group_layouts: &[Some(&light_layout)],
+            immediate_size: 0,
+        });
+        let light_attrs = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
+        ];
+        let light_additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let light_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("endure lights"),
+            layout: Some(&light_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &light_mod,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: LIGHT_INSTANCE_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &light_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &light_mod,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: Some(light_additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let alloc_counters = Arc::new(GpuAllocCounters::default());
         let building_textures_guard = Some(GpuAllocGuard::new(
             &alloc_counters,
@@ -2817,6 +3161,11 @@ impl EndureWorldSubsystem {
             content_version: 0,
             last_relief_shadow_signature: 0,
             last_shadow_signature: 0,
+            shadow_buffer,
+            shadow_map_array_view,
+            _shadow_map_fallback_tex: shadow_map_fallback_tex,
+            shadow_map_fallback_view,
+            shadow_comparison_sampler,
             building_camera_layout,
             building_tile_layout,
             building_camera_world_buffer,
@@ -2832,6 +3181,8 @@ impl EndureWorldSubsystem {
             building_textures_bytes: pal_bytes + fac_bytes,
             building_textures_guard,
             building_opaque_pipeline,
+            building_opaque_day_pipeline,
+            building_opaque_night_pipeline,
             building_contact_pipeline,
             building_shadow_pipeline,
             building_tiles: BTreeMap::new(),
@@ -2889,11 +3240,17 @@ impl EndureWorldSubsystem {
             kit_tiles: BTreeMap::new(),
             kit_tile_draws: Vec::new(),
             kit_drawn_instances_last_frame: 0,
+            formats,
+            water_camera_layout,
             water_tile_layout,
             water_camera_buffer,
             water_camera_group,
+            _water_refl_fallback_tex: water_refl_fallback_tex,
+            water_refl_sampler,
             water_pipeline,
             water_tiles: BTreeMap::new(),
+            water_reflection_active: false,
+            water_reflection_targets: None,
             weather: EndureWeatherConfig::default(),
             weather_camera_buffer,
             weather_camera_group,
@@ -2915,6 +3272,14 @@ impl EndureWorldSubsystem {
             volumes: Vec::new(),
             volume_mesh: None,
             overlay_elev_provider: None,
+            light_layout,
+            light_camera_buffer,
+            light_pipeline,
+            light_instance_buffer: None,
+            light_instance_capacity: 0,
+            light_instance_count: 0,
+            light_depth_bind_group: None,
+            light_scratch: Vec::new(),
             last_camera: None,
             has_flat_frame: false,
         }
@@ -2930,6 +3295,9 @@ impl EndureWorldSubsystem {
         facade_view: &wgpu::TextureView,
         palette_sampler: &wgpu::Sampler,
         facade_sampler: &wgpu::Sampler,
+        shadow_buf: &wgpu::Buffer,
+        shadow_map_view: &wgpu::TextureView,
+        shadow_cmp_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("endure building camera"),
@@ -2941,6 +3309,9 @@ impl EndureWorldSubsystem {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(facade_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(palette_sampler) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(facade_sampler) },
+                wgpu::BindGroupEntry { binding: 6, resource: shadow_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(shadow_map_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(shadow_cmp_sampler) },
             ],
         })
     }
@@ -2952,6 +3323,16 @@ impl EndureWorldSubsystem {
 
     pub fn environment(&self) -> &EndureEnvironmentConfig {
         &self.env
+    }
+
+    /// True when night lamp light pools need the resolved scene depth buffer after the world pass.
+    pub fn wants_scene_depth(&self) -> bool {
+        if self.env.night <= 0.12 {
+            return false;
+        }
+        self.instanced_batch_slots.values().any(|b| {
+            !b.inputs.is_empty() && classify_lamp_asset_id(&b.asset_id).is_some()
+        })
     }
 
     /// Updates only the highlighted procedural building seed (`0.0` clears highlight).
@@ -2990,15 +3371,19 @@ impl EndureWorldSubsystem {
         self.building_camera_world_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_array_view, &self.shadow_comparison_sampler,
         );
         self.building_camera_near_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_near_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_fallback_view, &self.shadow_comparison_sampler,
         );
         self.building_camera_far_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_far_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_fallback_view, &self.shadow_comparison_sampler,
         );
+        self.water_reflection_targets = None;
     }
 
     /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
@@ -3098,7 +3483,7 @@ impl EndureWorldSubsystem {
         if let Some(&slot_idx) = self.tile_prop_cameras.get(&key) {
             return slot_idx;
         }
-        let make_tile_cam = |label: &str| {
+        let make_tile_cam = |label: &str, smap_view: &wgpu::TextureView| {
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: KIT_CAMERA_BYTES,
@@ -3111,13 +3496,16 @@ impl EndureWorldSubsystem {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: self.env_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.shadow_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(smap_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_comparison_sampler) },
                 ],
             });
             (buf, grp)
         };
-        let (cam_world_buf, cam_world_group) = make_tile_cam("endure tile prop cam world");
-        let (cam_near_buf, cam_near_group) = make_tile_cam("endure tile prop cam near");
-        let (cam_far_buf, cam_far_group) = make_tile_cam("endure tile prop cam far");
+        let (cam_world_buf, cam_world_group) = make_tile_cam("endure tile prop cam world", &self.shadow_map_array_view);
+        let (cam_near_buf, cam_near_group) = make_tile_cam("endure tile prop cam near", &self.shadow_map_fallback_view);
+        let (cam_far_buf, cam_far_group) = make_tile_cam("endure tile prop cam far", &self.shadow_map_fallback_view);
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, KIT_CAMERA_BYTES * 3, 3, 0);
         let slot_idx = self.tile_prop_camera_slots.insert(TilePropCameraSlot {
             cam_world_buf,
@@ -3134,6 +3522,7 @@ impl EndureWorldSubsystem {
             pv_tile_f32: [0.0; 16],
             near_lpv_tile: matrix::IDENTITY,
             far_lpv_tile: matrix::IDENTITY,
+            shadow_world_origin_scale: [0.0, 0.0, 0.0, 1.0],
             _alloc_guard: alloc_guard,
         });
         self.tile_prop_cameras.insert(key, slot_idx);
@@ -3693,6 +4082,11 @@ impl EndureWorldSubsystem {
         let has_animated_water = vertices
             .chunks_exact(ENDURE_WATER_VERTEX_FLOATS)
             .any(|v| matches!((v[9].max(0.0) + 0.5) as u32, 16 | 17 | 39 | 40 | 41));
+        let (water_area_m2, water_centroid_local, water_radius_m) = if has_animated_water {
+            compute_water_surface_stats(vertices, indices)
+        } else {
+            (0.0, [0.0; 3], 0.0)
+        };
         let alloc_guard = GpuAllocGuard::new(&self.alloc_counters, byte_size, 4, 0);
         self.water_tiles.insert(
             key,
@@ -3710,6 +4104,9 @@ impl EndureWorldSubsystem {
                 cached_center_lift_world_z: 0.0,
                 local_aabb,
                 has_animated_water,
+                water_area_m2,
+                water_centroid_local,
+                water_radius_m,
                 byte_size,
                 _alloc_guard: alloc_guard,
             },
@@ -4579,15 +4976,19 @@ impl EndureWorldSubsystem {
         self.building_camera_world_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_world_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_array_view, &self.shadow_comparison_sampler,
         );
         self.building_camera_near_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_near_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_fallback_view, &self.shadow_comparison_sampler,
         );
         self.building_camera_far_group = Self::make_building_camera_group(
             &self.device, &self.building_camera_layout, &self.building_camera_far_buffer, &self.env_buffer,
             &self.palette_view, &self.facade_view, &self.palette_sampler, &self.facade_sampler,
+            &self.shadow_buffer, &self.shadow_map_fallback_view, &self.shadow_comparison_sampler,
         );
+        self.water_reflection_targets = None;
     }
 
     /// Sets terrain-draped 3D route ribbons.
@@ -5661,6 +6062,29 @@ impl EndureWorldSubsystem {
         None
     }
 
+    fn write_camera_with_light_and_clip(
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+        pv: &[f32; 16],
+        eye: [f64; 3],
+        meters_per_unit: f32,
+        light_pv: &[f64; 16],
+        clip_plane: [f32; 4],
+    ) {
+        let mut bytes = [0u8; BUILDING_CAMERA_BYTES as usize];
+        let mut floats = Vec::with_capacity(40);
+        floats.extend_from_slice(pv);
+        floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+        for &v in light_pv {
+            floats.push(v as f32);
+        }
+        floats.extend_from_slice(&clip_plane);
+        for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(buf, 0, &bytes);
+    }
+
     fn write_camera_with_light(
         queue: &wgpu::Queue,
         buf: &wgpu::Buffer,
@@ -5669,13 +6093,26 @@ impl EndureWorldSubsystem {
         meters_per_unit: f32,
         light_pv: &[f64; 16],
     ) {
-        let mut bytes = [0u8; BUILDING_CAMERA_BYTES as usize];
-        let mut floats = Vec::with_capacity(36);
+        Self::write_camera_with_light_and_clip(queue, buf, pv, eye, meters_per_unit, light_pv, [0.0; 4]);
+    }
+
+    fn write_kit_camera_with_light(
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+        pv: &[f32; 16],
+        eye: [f64; 3],
+        meters_per_unit: f32,
+        light_pv: &[f64; 16],
+        shadow_world_origin_scale: [f32; 4],
+    ) {
+        let mut bytes = [0u8; KIT_CAMERA_BYTES as usize];
+        let mut floats = Vec::with_capacity(40);
         floats.extend_from_slice(pv);
         floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
         for &v in light_pv {
             floats.push(v as f32);
         }
+        floats.extend_from_slice(&shadow_world_origin_scale);
         for (chunk, v) in bytes.chunks_exact_mut(4).zip(floats) {
             chunk.copy_from_slice(&v.to_le_bytes());
         }
@@ -5824,8 +6261,9 @@ impl RenderSubsystem for EndureWorldSubsystem {
         Self::write_camera_with_light(
             queue, &self.building_camera_world_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
         );
-        Self::write_camera_with_light(
+        Self::write_kit_camera_with_light(
             queue, &self.kit_camera_world_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+            [0.0, 0.0, 0.0, 1.0],
         );
         if context.shadow.is_active {
             Self::write_camera_with_light(
@@ -5834,11 +6272,13 @@ impl RenderSubsystem for EndureWorldSubsystem {
             Self::write_camera_with_light(
                 queue, &self.building_camera_far_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.far_light_proj_view,
             );
-            Self::write_camera_with_light(
+            Self::write_kit_camera_with_light(
                 queue, &self.kit_camera_near_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.near_light_proj_view,
+                [0.0, 0.0, 0.0, 1.0],
             );
-            Self::write_camera_with_light(
+            Self::write_kit_camera_with_light(
                 queue, &self.kit_camera_far_buffer, &context.projection_view, eye, meters_per_unit, &context.shadow.far_light_proj_view,
+                [0.0, 0.0, 0.0, 1.0],
             );
         }
 
@@ -6017,6 +6457,12 @@ impl RenderSubsystem for EndureWorldSubsystem {
                             * context.relief.world_units_per_meter;
                     }
                     let inv_u = 1.0 / tile_u.max(1e-12);
+                    cam_slot.shadow_world_origin_scale = [
+                        tile_origin[0] as f32,
+                        tile_origin[1] as f32,
+                        t_tile[14] as f32,
+                        tile_u as f32,
+                    ];
                     cam_slot.eye_local = [
                         (eye[0] - tile_origin[0]) * inv_u,
                         (eye[1] - tile_origin[1]) * inv_u,
@@ -6095,24 +6541,26 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 }
                 batch.active_count = batch_world;
                 if batch_world > 0 && cam_slot.last_world_uploaded_frame != prop_frame_id {
-                    Self::write_camera_with_light(
+                    Self::write_kit_camera_with_light(
                         queue,
                         &cam_slot.cam_world_buf,
                         &cam_slot.pv_tile_f32,
                         cam_slot.eye_local,
                         1.0,
                         &cam_slot.near_lpv_tile,
+                        cam_slot.shadow_world_origin_scale,
                     );
                     cam_slot.last_world_uploaded_frame = prop_frame_id;
                 }
                 if batch_near_shadow > 0 && cam_slot.last_shadow_uploaded_frame != prop_frame_id {
-                    Self::write_camera_with_light(
+                    Self::write_kit_camera_with_light(
                         queue,
                         &cam_slot.cam_near_buf,
                         &cam_slot.pv_tile_f32,
                         cam_slot.eye_local,
                         1.0,
                         &cam_slot.near_lpv_tile,
+                        cam_slot.shadow_world_origin_scale,
                     );
                     cam_slot.last_shadow_uploaded_frame = prop_frame_id;
                 }
@@ -6363,12 +6811,225 @@ impl RenderSubsystem for EndureWorldSubsystem {
             self.kit_tile_uniform_slot_count = slot_idx as usize;
         }
 
-        // 5. Update ground water tiles.
+        // 5. Update ground water tiles + gated planar water reflection
+        //    (MIT License, Copyright (c) 2026 Tiltshift contributors, reference: river() in src/gl/reflection.ts).
+        self.water_reflection_active = false;
         if !self.water_tiles.is_empty() {
+            let pitch_deg = context.view.presentation.camera_state.pitch.to_degrees();
+            let zoom = context.view.presentation.camera_state.zoom;
+            let mpp = (156_543.03392 * lat.to_radians().cos().max(0.01)) / 2f64.powf(zoom);
+            let limit = 3.15f64;
+            let mut refl_strength = 0.0f32;
+            let mut refl_plane_z_world = 0.0f32;
+
+            if pitch_deg >= 12.0 && mpp < limit {
+                if let Some(inv_pv) = matrix::inverted(&context.view.camera.projection_view) {
+                    let near_c = unproject_ndc_f64(&inv_pv, [0.0, 0.0, 0.0]);
+                    let far_c = unproject_ndc_f64(&inv_pv, [0.0, 0.0, 1.0]);
+                    let cam_fwd = normalize3_f64([far_c[0] - near_c[0], far_c[1] - near_c[1], far_c[2] - near_c[2]]);
+                    let mid_c = unproject_ndc_f64(&inv_pv, [0.0, 0.0, 0.5]);
+                    let mid_t = unproject_ndc_f64(&inv_pv, [0.0, 1.0, 0.5]);
+                    let mid_d = ((mid_c[0] - eye[0]).powi(2) + (mid_c[1] - eye[1]).powi(2) + (mid_c[2] - eye[2]).powi(2)).sqrt().max(1e-9);
+                    let u_len = ((mid_t[0] - mid_c[0]).powi(2) + (mid_t[1] - mid_c[1]).powi(2) + (mid_t[2] - mid_c[2]).powi(2)).sqrt();
+                    let tan_fov_y = (u_len / mid_d).clamp(0.05, 4.0);
+                    let dw = context.draw_width.max(1) as f64;
+                    let dh = context.draw_height.max(1) as f64;
+                    let focal_px = (dh * 0.5) / tan_fov_y;
+                    let screen_px2 = dw * dh;
+
+                    let mut total_area = 0.0f64;
+                    let mut best_score = 0.0f64;
+                    let mut best_level_m = 0.0f64;
+                    let mut level_votes: HashMap<i32, f64> = HashMap::new();
+                    let eye_z_m = eye[2] * f64::from(meters_per_unit);
+
+                    for tile in self.water_tiles.values() {
+                        if !tile.has_animated_water || tile.water_area_m2 <= 1.0 {
+                            continue;
+                        }
+                        let (model, origin, tile_u) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, context.relief);
+                        let z_scale = model[10];
+                        let wc = [
+                            origin[0] + tile.water_centroid_local[0] * tile_u,
+                            origin[1] + tile.water_centroid_local[1] * tile_u,
+                            origin[2] + tile.water_centroid_local[2] * z_scale + tile.cached_center_lift_world_z,
+                        ];
+                        let rel = [wc[0] - eye[0], wc[1] - eye[1], wc[2] - eye[2]];
+                        let dist_m = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt()
+                            * f64::from(meters_per_unit);
+                        // endure-water.wgsl feathers water to alpha=0 at 860m; ignore water tiles beyond draw range.
+                        if dist_m > 900.0 + tile.water_radius_m {
+                            continue;
+                        }
+                        let depth_w = rel[0] * cam_fwd[0] + rel[1] * cam_fwd[1] + rel[2] * cam_fwd[2];
+                        let depth_m = depth_w * f64::from(meters_per_unit);
+                        if depth_m + tile.water_radius_m <= 1.0 {
+                            continue;
+                        }
+                        // Loose NDC bounds check expanded by projected tile radius so shoreline water counts.
+                        let pv = &context.view.camera.projection_view;
+                        let cx = pv[0] * wc[0] + pv[4] * wc[1] + pv[8] * wc[2] + pv[12];
+                        let cy = pv[1] * wc[0] + pv[5] * wc[1] + pv[9] * wc[2] + pv[13];
+                        let cw = pv[3] * wc[0] + pv[7] * wc[1] + pv[11] * wc[2] + pv[15];
+                        if cw <= 1e-6 {
+                            continue;
+                        }
+                        let eff_depth_m = depth_m.max(10.0);
+                        let scale = focal_px / eff_depth_m;
+                        let ndc_pad = ((tile.water_radius_m * scale) / (dw.min(dh) * 0.5)).clamp(0.25, 2.0);
+                        let ndc_x = cx / cw;
+                        let ndc_y = cy / cw;
+                        if ndc_x.abs() > 1.0 + ndc_pad || ndc_y.abs() > 1.0 + ndc_pad {
+                            continue;
+                        }
+                        let z_m = wc[2] * f64::from(meters_per_unit);
+                        let obliquity = ((eye_z_m - z_m).abs() / eff_depth_m).min(1.0);
+                        let size_px2 = tile.water_area_m2 * scale * scale * obliquity;
+                        total_area += size_px2;
+                        let h_bucket = (z_m * 2.0).round() as i32;
+                        let entry = level_votes.entry(h_bucket).or_insert(0.0);
+                        *entry += size_px2;
+                        if *entry > best_score {
+                            best_score = *entry;
+                            best_level_m = f64::from(h_bucket) * 0.5;
+                        }
+                    }
+
+                    let strength = ((total_area / screen_px2 - 0.003) * 45.0).clamp(0.0, 1.0)
+                        * ((limit - mpp) * 1.4).clamp(0.0, 1.0)
+                        * ((pitch_deg - 12.0) / 18.0).clamp(0.0, 1.0);
+                    if strength >= 0.025 {
+                        refl_strength = strength as f32;
+                        refl_plane_z_world = (best_level_m * u) as f32;
+                        let mirror_pv = reflect_z_projection_view(&context.projection_view, refl_plane_z_world);
+                        let mirror_eye = [eye[0], eye[1], 2.0 * f64::from(refl_plane_z_world) - eye[2]];
+                        self.water_reflection_active = true;
+
+                        let rw = (context.draw_width / 2).max(1);
+                        let rh = (context.draw_height / 2).max(1);
+                        let needs_alloc = self
+                            .water_reflection_targets
+                            .as_ref()
+                            .is_none_or(|t| t.width != rw || t.height != rh);
+                        if needs_alloc {
+                            let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                                label: Some("endure water reflection color"),
+                                size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: self.formats.color,
+                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                                view_formats: &[],
+                            });
+                            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                            let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                                label: Some("endure water reflection depth"),
+                                size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: self.formats.world_depth_stencil,
+                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                                view_formats: &[],
+                            });
+                            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                            let water_camera_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("endure water camera reflection"),
+                                layout: &self.water_camera_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: self.water_camera_buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: self.env_buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&color_view) },
+                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.water_refl_sampler) },
+                                ],
+                            });
+                            let building_camera_refl_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("endure building cam reflection"),
+                                size: BUILDING_CAMERA_BYTES,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                            let building_camera_refl_group = Self::make_building_camera_group(
+                                &self.device,
+                                &self.building_camera_layout,
+                                &building_camera_refl_buffer,
+                                &self.env_buffer,
+                                &self.palette_view,
+                                &self.facade_view,
+                                &self.palette_sampler,
+                                &self.facade_sampler,
+                                &self.shadow_buffer,
+                                &self.shadow_map_fallback_view,
+                                &self.shadow_comparison_sampler,
+                            );
+                            let kit_camera_refl_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("endure kit cam reflection"),
+                                size: KIT_CAMERA_BYTES,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                            let kit_camera_refl_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("endure kit cam reflection"),
+                                layout: &self.kit_camera_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: kit_camera_refl_buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 1, resource: self.env_buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 2, resource: self.shadow_buffer.as_entire_binding() },
+                                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_map_fallback_view) },
+                                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_comparison_sampler) },
+                                ],
+                            });
+                            self.water_reflection_targets = Some(WaterReflectionTargets {
+                                width: rw,
+                                height: rh,
+                                color_tex,
+                                color_view,
+                                depth_tex,
+                                depth_view,
+                                water_camera_group,
+                                building_camera_refl_buffer,
+                                building_camera_refl_group,
+                                kit_camera_refl_buffer,
+                                kit_camera_refl_group,
+                            });
+                        }
+
+                        if let Some(targets) = &self.water_reflection_targets {
+                            let clip_z = refl_plane_z_world - (0.15 * u) as f32;
+                            Self::write_camera_with_light_and_clip(
+                                queue,
+                                &targets.building_camera_refl_buffer,
+                                &mirror_pv,
+                                mirror_eye,
+                                meters_per_unit,
+                                &context.shadow.near_light_proj_view,
+                                [clip_z, 1.0, 0.0, 0.0],
+                            );
+                            Self::write_kit_camera_with_light(
+                                queue,
+                                &targets.kit_camera_refl_buffer,
+                                &mirror_pv,
+                                mirror_eye,
+                                meters_per_unit,
+                                &context.shadow.near_light_proj_view,
+                                [0.0, 0.0, 0.0, 1.0],
+                            );
+                        }
+                    }
+                }
+            }
+
             let mut wcam = [0u8; WATER_CAMERA_BYTES as usize];
-            let mut floats = Vec::with_capacity(20);
+            let mut floats = Vec::with_capacity(24);
             floats.extend_from_slice(&context.projection_view);
             floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+            floats.extend_from_slice(&[
+                refl_strength,
+                refl_plane_z_world,
+                1.0 / context.draw_width.max(1) as f32,
+                1.0 / context.draw_height.max(1) as f32,
+            ]);
             for (chunk, v) in wcam.chunks_exact_mut(4).zip(floats) {
                 chunk.copy_from_slice(&v.to_le_bytes());
             }
@@ -6470,6 +7131,346 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 let _ = provider_ref;
             }
         }
+
+        // 8. Collect near-range night lamp light pools from placed streetlamp & stadium-lamp kits.
+        self.light_instance_count = 0;
+        let night_opacity = ((self.env.night - 0.12) / 0.63).clamp(0.0, 1.0);
+        if night_opacity > 0.001 {
+            let gpu_pv_f64: Mat4 = context.projection_view.map(f64::from);
+            if let Some(inv_pv) = matrix::inverted(&gpu_pv_f64) {
+                let p_near = unproject_ndc_f64(&inv_pv, [0.0, 0.0, 0.1]);
+                let p_mid = unproject_ndc_f64(&inv_pv, [0.0, 0.0, 0.5]);
+                let p_right = unproject_ndc_f64(&inv_pv, [1.0, 0.0, 0.5]);
+                let p_up = unproject_ndc_f64(&inv_pv, [0.0, 1.0, 0.5]);
+                let cam_fwd = normalize3_f64([p_mid[0] - p_near[0], p_mid[1] - p_near[1], p_mid[2] - p_near[2]]);
+                let rvec = [p_right[0] - p_mid[0], p_right[1] - p_mid[1], p_right[2] - p_mid[2]];
+                let uvec = [p_up[0] - p_mid[0], p_up[1] - p_mid[1], p_up[2] - p_mid[2]];
+                let cam_right = normalize3_f64(rvec);
+                let cam_up = normalize3_f64(uvec);
+                let mid_z = ((p_mid[0] - eye[0]) * cam_fwd[0]
+                    + (p_mid[1] - eye[1]) * cam_fwd[1]
+                    + (p_mid[2] - eye[2]) * cam_fwd[2])
+                    .abs()
+                    .max(1e-6);
+                let rlen = (rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2]).sqrt();
+                let ulen = (uvec[0] * uvec[0] + uvec[1] * uvec[1] + uvec[2] * uvec[2]).sqrt();
+                let tan_fov_x = (rlen / mid_z).clamp(0.05, 4.0) as f32;
+                let tan_fov_y = (ulen / mid_z).clamp(0.05, 4.0) as f32;
+
+                self.light_scratch.clear();
+                let mut count = 0usize;
+                for batch in self.instanced_batch_slots.values() {
+                    let Some(kind) = classify_lamp_asset_id(&batch.asset_id) else {
+                        continue;
+                    };
+                    let mesh_top_z = self
+                        .instanced_meshes
+                        .get(&batch.asset_id)
+                        .and_then(|&slot| self.instanced_mesh_slots.get(slot))
+                        .and_then(|m| m.local_aabb)
+                        .map(|(_, max)| max[2])
+                        .unwrap_or(match kind {
+                            LampLightKind::Street => 6.0,
+                            LampLightKind::Stadium => 18.0,
+                        });
+                    let (radius_m, color, intensity, max_range_m, height_frac) = match kind {
+                        LampLightKind::Street => (16.0f32, [1.0f32, 0.669, 0.306], 1.0f32, 320.0f64, 0.90f32),
+                        LampLightKind::Stadium => (42.0f32, [0.95f32, 0.97, 1.0], 1.15f32, 650.0f64, 0.94f32),
+                    };
+                    let inv_u = 1.0 / u.max(1e-12);
+                    for (inst_idx, inst) in batch.inputs.iter().enumerate() {
+                        if count >= MAX_LAMP_LIGHTS {
+                            break;
+                        }
+                        if batch.suppressed_mask.get(inst_idx).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let ground_m = batch.cached_ground_m.get(inst_idx).copied();
+                        let (_, pos, inst_u) = instance_world_matrix_with_ground(inst, ground_m, &flat, context.relief);
+                        let scale_z = inst.scale_xyz[2].abs().max(0.1);
+                        let bulb_z_m = (mesh_top_z * height_frac * scale_z).clamp(1.5, 60.0);
+                        let bx = pos[0];
+                        let by = pos[1];
+                        let bz = pos[2] + f64::from(bulb_z_m) * inst_u;
+                        let dx = bx - eye[0];
+                        let dy = by - eye[1];
+                        let dz = bz - eye[2];
+                        let fwd_m = (dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2]) * inv_u;
+                        if fwd_m < -(f64::from(radius_m)) || fwd_m > max_range_m {
+                            continue;
+                        }
+                        let dist_m = (dx * dx + dy * dy + dz * dz).sqrt() * inv_u;
+                        if dist_m > max_range_m {
+                            continue;
+                        }
+                        let range_fade = (1.0 - ((dist_m - max_range_m * 0.72) / (max_range_m * 0.28)).clamp(0.0, 1.0)) as f32;
+                        if range_fade <= 0.001 {
+                            continue;
+                        }
+                        for v in [bx as f32, by as f32, bz as f32, radius_m, color[0], color[1], color[2], intensity * range_fade] {
+                            self.light_scratch.extend_from_slice(&v.to_le_bytes());
+                        }
+                        count += 1;
+                    }
+                    if count >= MAX_LAMP_LIGHTS {
+                        break;
+                    }
+                }
+                if count > 0 {
+                    let mut cbytes = [0u8; LIGHT_CAMERA_BYTES as usize];
+                    let mut floats = Vec::with_capacity(36);
+                    for &v in &inv_pv {
+                        floats.push(v as f32);
+                    }
+                    floats.extend_from_slice(&[eye[0] as f32, eye[1] as f32, eye[2] as f32, meters_per_unit]);
+                    floats.extend_from_slice(&[cam_right[0] as f32, cam_right[1] as f32, cam_right[2] as f32, tan_fov_x]);
+                    floats.extend_from_slice(&[cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32, tan_fov_y]);
+                    floats.extend_from_slice(&[cam_fwd[0] as f32, cam_fwd[1] as f32, cam_fwd[2] as f32, night_opacity]);
+                    floats.extend_from_slice(&[1.0 / context.draw_width.max(1) as f32, 1.0 / context.draw_height.max(1) as f32, 0.0, 0.0]);
+                    for (chunk, v) in cbytes.chunks_exact_mut(4).zip(floats) {
+                        chunk.copy_from_slice(&v.to_le_bytes());
+                    }
+                    queue.write_buffer(&self.light_camera_buffer, 0, &cbytes);
+
+                    if count > self.light_instance_capacity {
+                        let new_cap = count.next_power_of_two().max(64);
+                        if let Some(old) = self.light_instance_buffer.take() {
+                            old.destroy();
+                        }
+                        self.light_instance_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("endure light instances"),
+                            size: new_cap as u64 * LIGHT_INSTANCE_STRIDE,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        self.light_instance_capacity = new_cap;
+                    }
+                    if let Some(buf) = &self.light_instance_buffer {
+                        queue.write_buffer(buf, 0, &self.light_scratch);
+                        self.light_instance_count = count as u32;
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_gpu(&mut self, _context: &FrameContext, encoder: &mut wgpu::CommandEncoder) {
+        if !self.has_flat_frame || !self.water_reflection_active {
+            return;
+        }
+        let Some(targets) = &self.water_reflection_targets else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("endure water planar reflection"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
+            ..Default::default()
+        });
+        // 1. Procedural buildings (mirrored, clipped below water plane, distance-culled to local metro)
+        if !self.building_tiles.is_empty() {
+            let bldg_pipeline = if self.env.highlight_seed < -1.5 {
+                &self.building_opaque_pipeline
+            } else if self.env.night <= 0.001 {
+                &self.building_opaque_day_pipeline
+            } else if self.env.night >= 0.999 {
+                &self.building_opaque_night_pipeline
+            } else {
+                &self.building_opaque_pipeline
+            };
+            let cam_eye = self.last_camera.as_ref().map(|c| (c.eye, c.flat, c.relief, c.world_units_per_meter));
+            pass.set_pipeline(bldg_pipeline);
+            pass.set_bind_group(0, &targets.building_camera_refl_group, &[]);
+            for tile in self.building_tiles.values() {
+                let Some(ib) = &tile.opaque_index_buffer else { continue };
+                if tile.opaque_index_count == 0 {
+                    continue;
+                }
+                if let Some((eye, flat, relief, u)) = cam_eye {
+                    let (_, origin, _) = tile_local_model_matrix(tile.tile_lat, tile.tile_lng, &flat, relief);
+                    let dist_m = ((origin[0] - eye[0]).hypot(origin[1] - eye[1])) / u.max(1e-12);
+                    if dist_m > 3200.0 {
+                        continue;
+                    }
+                }
+                pass.set_bind_group(1, &tile.tile_bind_group, &[]);
+                pass.set_bind_group(
+                    2,
+                    tile.relief_bind_group.as_ref().unwrap_or(&self.empty_building_relief_group),
+                    &[],
+                );
+                pass.set_vertex_buffer(0, tile.vertex_buffer.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..tile.opaque_index_count, 0, 0..1);
+            }
+        }
+        // 2. World-space instanced kits & landmarks (mirrored)
+        if !self.sorted_prop_world_draws.is_empty() {
+            pass.set_pipeline(&self.kit_pipeline);
+            pass.set_bind_group(0, &targets.kit_camera_refl_group, &[]);
+            for draw in &self.sorted_prop_world_draws {
+                if draw.cam_slot != GLOBAL_PROP_CAM_SLOT || draw.quarter_idx < 4 {
+                    continue;
+                }
+                let Some(batch) = self.instanced_batch_slots.get(draw.batch_slot as usize) else { continue };
+                let Some(ig) = batch.instance_group.as_ref() else { continue };
+                let Some(mesh) = self.instanced_mesh_slots.get(draw.mesh_slot as usize) else { continue };
+                pass.set_bind_group(1, ig, &[]);
+                pass.set_bind_group(2, &mesh.texture_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..draw.instance_count);
+            }
+        }
+        // 3. Kit-tile buildings (mirrored)
+        if !self.kit_tile_draws.is_empty() {
+            pass.set_pipeline(&self.kit_tile_pipeline);
+            pass.set_bind_group(0, &targets.kit_camera_refl_group, &[]);
+            let mut any_night = false;
+            for draw in &self.kit_tile_draws {
+                let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
+                let mut tile_bound = false;
+                for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                    let Some(range) = tile.ranges.get(range_idx) else { continue };
+                    if drawn_count == 0 { continue; }
+                    let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                    if module.night_index_count > 0 { any_night = true; }
+                    if module.std_index_count == 0 { continue; }
+                    if !tile_bound {
+                        pass.set_bind_group(
+                            1,
+                            &self.kit_tile_uniforms_group,
+                            &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                        );
+                        pass.set_bind_group(
+                            3,
+                            tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                            &[],
+                        );
+                        tile_bound = true;
+                    }
+                    let pal_group = self
+                        .kit_palettes
+                        .get(&module.palette_id)
+                        .or_else(|| self.kit_palettes.get("default"))
+                        .map(|p| &p.bind_group)
+                        .unwrap_or(&self.white_texture_group);
+                    pass.set_bind_group(2, pal_group, &[]);
+                    pass.set_vertex_buffer(0, module.vertex_slice());
+                    let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                    let to = u64::from(range.first_instance + drawn_count) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                    pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
+                    pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        module.std_index_start..module.std_index_start + module.std_index_count,
+                        0,
+                        0..drawn_count,
+                    );
+                }
+            }
+            if any_night {
+                pass.set_pipeline(&self.kit_tile_night_pipeline);
+                pass.set_bind_group(0, &targets.kit_camera_refl_group, &[]);
+                for draw in &self.kit_tile_draws {
+                    let Some(tile) = self.kit_tiles.get(&draw.tile_key) else { continue };
+                    let mut tile_bound = false;
+                    for &(range_idx, drawn_count) in &draw.thinned_ranges {
+                        let Some(range) = tile.ranges.get(range_idx) else { continue };
+                        if drawn_count == 0 { continue; }
+                        let Some(module) = self.kit_modules.get(&range.module_key) else { continue };
+                        if module.night_index_count == 0 { continue; }
+                        if !tile_bound {
+                            pass.set_bind_group(
+                                1,
+                                &self.kit_tile_uniforms_group,
+                                &[draw.slot_idx * ENDURE_KIT_TILE_SLOT_BYTES as u32],
+                            );
+                            pass.set_bind_group(
+                                3,
+                                tile.relief_bind_group.as_ref().unwrap_or(&self.empty_surface_relief_group),
+                                &[],
+                            );
+                            tile_bound = true;
+                        }
+                        let pal_group = self
+                            .kit_palettes
+                            .get(&module.palette_id)
+                            .or_else(|| self.kit_palettes.get("default"))
+                            .map(|p| &p.bind_group)
+                            .unwrap_or(&self.white_texture_group);
+                        pass.set_bind_group(2, pal_group, &[]);
+                        pass.set_vertex_buffer(0, module.vertex_slice());
+                        let from = u64::from(range.first_instance) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                        let to = u64::from(range.first_instance + drawn_count) * ENDURE_KIT_TILE_INSTANCE_STRIDE;
+                        pass.set_vertex_buffer(1, tile.instance_buffer.slice(from..to));
+                        pass.set_index_buffer(module.index_slice(), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(
+                            module.night_index_start..module.night_index_start + module.night_index_count,
+                            0,
+                            0..drawn_count,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn post_world_gpu(
+        &mut self,
+        _context: &FrameContext,
+        target: &wgpu::TextureView,
+        scene_depth: Option<&SceneDepth>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !self.has_flat_frame || self.light_instance_count == 0 {
+            return;
+        }
+        let Some(depth) = scene_depth else { return };
+        let Some(inst_buf) = &self.light_instance_buffer else { return };
+        let needs_bind = self.light_depth_bind_group.as_ref().is_none_or(|(g, _)| *g != depth.generation);
+        if needs_bind {
+            let grp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("endure lights depth"),
+                layout: &self.light_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.light_camera_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth.view) },
+                ],
+            });
+            self.light_depth_bind_group = Some((depth.generation, grp));
+        }
+        let Some((_, grp)) = &self.light_depth_bind_group else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("endure night lamp lights"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.light_pipeline);
+        pass.set_bind_group(0, grp, &[]);
+        pass.set_vertex_buffer(0, inst_buf.slice(..));
+        pass.draw(0..4, 0..self.light_instance_count);
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
@@ -6611,7 +7612,16 @@ impl RenderSubsystem for EndureWorldSubsystem {
             RenderLayer::BuildingExtrusion => {
                 if !self.building_tiles.is_empty() {
                     pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-                    pass.set_pipeline(&self.building_opaque_pipeline);
+                    let bldg_pipeline = if self.env.highlight_seed < -1.5 {
+                        &self.building_opaque_pipeline
+                    } else if self.env.night <= 0.001 {
+                        &self.building_opaque_day_pipeline
+                    } else if self.env.night >= 0.999 {
+                        &self.building_opaque_night_pipeline
+                    } else {
+                        &self.building_opaque_pipeline
+                    };
+                    pass.set_pipeline(bldg_pipeline);
                     pass.set_bind_group(0, &self.building_camera_world_group, &[]);
                     for tile in self.building_tiles.values() {
                         let Some(ib) = &tile.opaque_index_buffer else { continue };
@@ -6804,7 +7814,15 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 // 1. Ground water tiles
                 if !self.water_tiles.is_empty() {
                     pass.set_pipeline(&self.water_pipeline);
-                    pass.set_bind_group(0, &self.water_camera_group, &[]);
+                    let wcam_group = if self.water_reflection_active {
+                        self.water_reflection_targets
+                            .as_ref()
+                            .map(|t| &t.water_camera_group)
+                            .unwrap_or(&self.water_camera_group)
+                    } else {
+                        &self.water_camera_group
+                    };
+                    pass.set_bind_group(0, wcam_group, &[]);
                     for tile in self.water_tiles.values() {
                         pass.set_bind_group(1, &tile.tile_bind_group, &[]);
                         pass.set_bind_group(
@@ -6914,6 +7932,9 @@ impl Drop for EndureWorldSubsystem {
         self.kit_camera_near_buffer.destroy();
         self.kit_camera_far_buffer.destroy();
         self.kit_tile_uniforms_buf.destroy();
+        self.water_reflection_active = false;
+        self.water_reflection_targets = None;
+        self._water_refl_fallback_tex.destroy();
         self.water_camera_buffer.destroy();
         self.weather_camera_buffer.destroy();
         self.cloud_dome_vb.destroy();
@@ -6925,6 +7946,44 @@ impl Drop for EndureWorldSubsystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_lamp_asset_ids() {
+        for id in [
+            "itc1_Lamppost_01",
+            "itcon_lamp_post_002.001",
+            "streetlamp_01",
+            "itind_Lamppost_001",
+            "wisl_04_lamp_1",
+        ] {
+            assert!(matches!(classify_lamp_asset_id(id), Some(LampLightKind::Street)), "{id}");
+        }
+        for id in ["stadium_lamp_01", "kit_stadium_lamp_tall", "floodlight_tower"] {
+            assert!(matches!(classify_lamp_asset_id(id), Some(LampLightKind::Stadium)), "{id}");
+        }
+        for id in ["clamp_01", "itc1_Building_Business_02", "tree_oak_01"] {
+            assert!(classify_lamp_asset_id(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn reflect_z_matrix_mirrors_z_around_plane() {
+        let id = [
+            1.0f32, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let r = reflect_z_projection_view(&id, 5.0);
+        // Apply to (2, 3, 8, 1) -> should mirror z=8 across z=5 -> (2, 3, 2, 1)
+        let p = [2.0f32, 3.0, 8.0, 1.0];
+        let rx = r[0] * p[0] + r[4] * p[1] + r[8] * p[2] + r[12] * p[3];
+        let ry = r[1] * p[0] + r[5] * p[1] + r[9] * p[2] + r[13] * p[3];
+        let rz = r[2] * p[0] + r[6] * p[1] + r[10] * p[2] + r[14] * p[3];
+        assert!((rx - 2.0).abs() < 1e-6);
+        assert!((ry - 3.0).abs() < 1e-6);
+        assert!((rz - 2.0).abs() < 1e-6);
+    }
 
     #[test]
     fn straight_alpha_srgb_mips_preserve_zero_alpha_wall_rgb() {

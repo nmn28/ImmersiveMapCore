@@ -27,6 +27,8 @@ const ENDURE_SHADERS: &[&str] = &[
     "endure/endure-weather.wgsl",
     "endure/endure-overlays.wgsl",
     "endure/endure-raster-overlay.wgsl",
+    "endure/endure-post.wgsl",
+    "endure/endure-lights.wgsl",
 ];
 
 fn shader_prefix(path: &str) -> String {
@@ -121,11 +123,21 @@ fn inline_samplers() -> Vec<msl::sampler::InlineSampler> {
             mip_filter: Some(Filter::Linear),
             ..Default::default()
         },
+        // 4: Linear + ClampToEdge + Compare LessEqual (shadowSampler)
+        InlineSampler {
+            address: [Address::ClampToEdge; 3],
+            mag_filter: Filter::Linear,
+            min_filter: Filter::Linear,
+            mip_filter: None,
+            compare_func: msl::sampler::CompareFunc::LessEqual,
+            ..Default::default()
+        },
     ]
 }
 
 fn sampler_index_for(shader_path: &str, name: Option<&str>) -> u8 {
     match (shader_path, name.unwrap_or("")) {
+        (_, "shadowSampler") => 4,
         ("endure/endure-buildings.wgsl", "paletteSampler") => 0,
         ("endure/endure-buildings.wgsl", "facadeSampler") => 1,
         ("endure/endure-buildings.wgsl", "reliefSampler") => 2,
@@ -133,7 +145,9 @@ fn sampler_index_for(shader_path: &str, name: Option<&str>) -> u8 {
         ("endure/endure-kit-tiles.wgsl", "kitReliefSampler") => 2,
         ("endure/endure-kits.wgsl", "albedoSampler") => 3,
         ("endure/endure-water.wgsl", "waterReliefSampler") => 2,
+        ("endure/endure-water.wgsl", "reflectionSampler") => 2,
         ("endure/endure-raster-overlay.wgsl", "tileSampler") => 2,
+        ("endure/endure-post.wgsl", "postSampler") => 2,
         _ => 2,
     }
 }
@@ -277,6 +291,35 @@ fn generate_all(source_commit: &str) -> Vec<(String, String)> {
 
         let msl_src = compile_module(path, &parsed, &info, &prefix, &Default::default(), None, source_commit);
         outputs.push((format!("{prefix}.metal"), msl_src));
+
+        // Emit kDayOnly and kNightOnly fragment specializations for endure-buildings.wgsl.
+        if path == "endure/endure-buildings.wgsl" {
+            let mut day_consts = naga::back::PipelineConstants::default();
+            day_consts.insert("kDayOnly".to_owned(), 1.0);
+            let day_msl = compile_module(
+                path,
+                &parsed,
+                &info,
+                "endure_buildings_day",
+                &day_consts,
+                Some((naga::ShaderStage::Fragment, "fs_main")),
+                source_commit,
+            );
+            outputs.push(("endure_buildings_day.metal".to_owned(), day_msl));
+
+            let mut night_consts = naga::back::PipelineConstants::default();
+            night_consts.insert("kNightOnly".to_owned(), 1.0);
+            let night_msl = compile_module(
+                path,
+                &parsed,
+                &info,
+                "endure_buildings_night",
+                &night_consts,
+                Some((naga::ShaderStage::Fragment, "fs_main")),
+                source_commit,
+            );
+            outputs.push(("endure_buildings_night.metal".to_owned(), night_msl));
+        }
 
         // Emit kForceNightLit = true fragment specialization for endure-kit-tiles.wgsl.
         if path == "endure/endure-kit-tiles.wgsl" {
@@ -439,13 +482,15 @@ mod tests {
     #[test]
     fn generates_all_seven_endure_modules_plus_night_variant() {
         let outputs = generate_all("testsha");
-        assert_eq!(outputs.len(), 8);
+        assert_eq!(outputs.len(), 12);
 
         let names: Vec<&str> = outputs.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "endure_buildings.metal",
+                "endure_buildings_day.metal",
+                "endure_buildings_night.metal",
                 "endure_kit_tiles.metal",
                 "endure_kit_tiles_night.metal",
                 "endure_kits.metal",
@@ -453,6 +498,8 @@ mod tests {
                 "endure_weather.metal",
                 "endure_overlays.metal",
                 "endure_raster_overlay.metal",
+                "endure_post.metal",
+                "endure_lights.metal",
             ]
         );
 
@@ -489,7 +536,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let outputs = generate_all("checksha");
-        assert_eq!(check_outputs(&dir, &outputs).len(), 8);
+        assert_eq!(check_outputs(&dir, &outputs).len(), 12);
 
         for (name, content) in &outputs {
             fs::write(dir.join(name), content).unwrap();

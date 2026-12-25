@@ -148,6 +148,10 @@ pub struct Landed {
     pub style_revision: u64,
     /// How long the worker spent on it, read and parse, in seconds.
     pub seconds: f64,
+    /// Compressed/raw bytes transferred for adaptive download pacing (`tile_loading::pace::Pace`).
+    pub bytes: usize,
+    /// Whether the bytes were served from local cache rather than the network.
+    pub from_cache: bool,
 }
 
 struct Queue {
@@ -187,6 +191,8 @@ struct Shared {
     /// When true, `want()` queues tiles for an external JS Web Worker pool
     /// instead of running `pump_wasm` on the browser main thread.
     external_workers: AtomicBool,
+    /// Adaptive concurrency window (`2..=24`, driven by `tile_loading::pace::Pace`).
+    max_concurrent: AtomicUsize,
     /// Cached `TileMvtParser` for the single-thread `wasm32` fallback path (`workers: 0`),
     /// keyed by `(style_revision, deepest_zoom)` so `MapStyleRuntime` is NEVER rebuilt per tile.
     #[cfg(target_arch = "wasm32")]
@@ -257,12 +263,12 @@ pub fn tree_palette(style: &ProtomapsBasemapMapStyle) -> map_style::style::TreeP
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
+fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> (Outcome, usize, bool) {
     let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
-        return Outcome::Missing;
+        return (Outcome::Missing, 0, false);
     };
-    let mvt = match shared.cache.as_ref().and_then(|cache| cache.get(tile)) {
-        Some(bytes) => bytes,
+    let (mvt, from_cache) = match shared.cache.as_ref().and_then(|cache| cache.get(tile)) {
+        Some(bytes) => (bytes, true),
         None => match shared.source.tile(z, x, y) {
             Ok(Some(bytes)) => {
                 if let Some(cache) = &shared.cache {
@@ -272,12 +278,13 @@ fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
                 if let Some(cache) = &shared.cache {
                     cache.put(tile, &bytes);
                 }
-                bytes
+                (bytes, false)
             }
-            Ok(None) => return Outcome::Missing,
-            Err(error) => return Outcome::Failed(error),
+            Ok(None) => return (Outcome::Missing, 0, false),
+            Err(error) => return (Outcome::Failed(error), 0, false),
         },
     };
+    let bytes_len = mvt.len();
     let mvt = lay_overview(shared, z, x, y, mvt);
     match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt) {
         Ok(prepared) => {
@@ -291,17 +298,17 @@ fn load(shared: &Shared, parser: &TileMvtParser, tile: T) -> Outcome {
                 prepared.glyphs_drawn = drawn;
                 prepared.glyph_seconds = started.elapsed().as_secs_f64();
             }
-            Outcome::Ready(Box::new(prepared))
+            (Outcome::Ready(Box::new(prepared)), bytes_len, from_cache)
         }
-        Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
+        Err(error) => (Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))), bytes_len, from_cache),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
+async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome, usize) {
     let (revision, settings) = shared.settings.lock().expect("not poisoned").clone();
     let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
-        return (revision, Outcome::Missing);
+        return (revision, Outcome::Missing, 0);
     };
     let fetched: Result<Option<Vec<u8>>, ArchiveError> = match &shared.source {
         TileSource::Addresses(addresses) => {
@@ -343,9 +350,10 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
     };
     let mvt = match fetched {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return (revision, Outcome::Missing),
-        Err(err) => return (revision, Outcome::Failed(err)),
+        Ok(None) => return (revision, Outcome::Missing, 0),
+        Err(err) => return (revision, Outcome::Failed(err), 0),
     };
+    let bytes_len = mvt.len();
     let mvt = lay_overview(shared, z, x, y, mvt);
     let deepest = deepest_zoom(shared);
     // Reuse the cached parser across tiles for the same (style_revision, deepest_zoom),
@@ -378,18 +386,19 @@ async fn load_wasm(shared: &Shared, tile: T) -> (u64, Outcome) {
         }
         Err(error) => Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))),
     };
-    (revision, outcome)
+    (revision, outcome, bytes_len)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn pump_wasm(shared: &Arc<Shared>, sender: &Sender<Landed>, max_concurrent: usize) {
+fn pump_wasm(shared: &Arc<Shared>, sender: &Sender<Landed>, _fallback_concurrent: usize) {
     if shared.external_workers.load(Ordering::Acquire) {
         return;
     }
+    let limit = shared.max_concurrent.load(Ordering::Acquire).clamp(2, 24);
     loop {
         let tile = {
             let mut queue = shared.queue.lock().expect("not poisoned");
-            if queue.stop || queue.taken.len() >= max_concurrent {
+            if queue.stop || queue.taken.len() >= limit {
                 return;
             }
             let Some(tile) = queue.wanted.pop_front() else {
@@ -402,16 +411,18 @@ fn pump_wasm(shared: &Arc<Shared>, sender: &Sender<Landed>, max_concurrent: usiz
         let sender_task = sender.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let started = web_time::Instant::now();
-            let (style_revision, outcome) = load_wasm(&shared_task, tile).await;
+            let (style_revision, outcome, bytes) = load_wasm(&shared_task, tile).await;
             shared_task.unclaimed.fetch_add(1, Ordering::SeqCst);
             let _ = sender_task.send(Landed {
                 tile,
                 outcome,
                 style_revision,
                 seconds: started.elapsed().as_secs_f64(),
+                bytes,
+                from_cache: false,
             });
             shared_task.queue.lock().expect("not poisoned").taken.remove(&key(tile));
-            pump_wasm(&shared_task, &sender_task, max_concurrent);
+            pump_wasm(&shared_task, &sender_task, limit);
         });
     }
 }
@@ -456,7 +467,10 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
                 if queue.stop {
                     return;
                 }
-                if let Some(tile) = queue.wanted.pop_front() {
+                let limit = shared.max_concurrent.load(Ordering::Acquire).clamp(2, 24);
+                if queue.taken.len() < limit
+                    && let Some(tile) = queue.wanted.pop_front()
+                {
                     queue.taken.insert(key(tile));
                     break tile;
                 }
@@ -473,10 +487,18 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
             parser = self::parser(&settings, labels_layout.as_ref(), deepest);
         }
         let started = web_time::Instant::now();
-        let outcome = load(&shared, &parser, tile);
+        let (outcome, bytes, from_cache) = load(&shared, &parser, tile);
         shared.unclaimed.fetch_add(1, Ordering::SeqCst);
-        let sent = landed.send(Landed { tile, outcome, style_revision: revision, seconds: started.elapsed().as_secs_f64() });
+        let sent = landed.send(Landed {
+            tile,
+            outcome,
+            style_revision: revision,
+            seconds: started.elapsed().as_secs_f64(),
+            bytes,
+            from_cache,
+        });
         shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
+        shared.wake.notify_one();
         if sent.is_err() {
             return;
         }
@@ -503,6 +525,7 @@ impl TileLoader {
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
             external_workers: AtomicBool::new(false),
+            max_concurrent: AtomicUsize::new(tile_loading::pace::Pace::INITIAL_WINDOW),
         });
         let (sender, landed) = channel();
         let workers = (0..threads.max(1))
@@ -517,6 +540,7 @@ impl TileLoader {
     /// Browser async tile loader (zero threads, zero disk cache).
     #[cfg(target_arch = "wasm32")]
     pub fn new_wasm(source: TileSource, overview: Option<Archive>, max_concurrent: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>) -> TileLoader {
+        let clamped = max_concurrent.clamp(tile_loading::pace::Pace::MIN_WINDOW, tile_loading::pace::Pace::MAX_WINDOW);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
             source,
@@ -527,10 +551,22 @@ impl TileLoader {
             glyphs: std::sync::OnceLock::new(),
             unclaimed: AtomicUsize::new(0),
             external_workers: AtomicBool::new(false),
+            max_concurrent: AtomicUsize::new(clamped),
             cached_wasm_parser: Mutex::new(None),
         });
         let (sender, landed) = channel();
-        TileLoader { shared, landed, sender, max_concurrent: max_concurrent.clamp(1, 6) }
+        TileLoader { shared, landed, sender, max_concurrent: clamped }
+    }
+
+    /// Updates the adaptive concurrency limit (`2..=24`, driven by `tile_loading::pace::Pace`).
+    pub fn set_max_concurrent(&self, window: usize) {
+        let clamped = window.clamp(
+            tile_loading::pace::Pace::MIN_WINDOW,
+            tile_loading::pace::Pace::MAX_WINDOW,
+        );
+        self.shared.max_concurrent.store(clamped, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shared.wake.notify_all();
     }
 
     /// Enables or disables external-worker mode (used on `wasm32` when the JS
@@ -614,6 +650,8 @@ impl TileLoader {
                 outcome: Outcome::Missing,
                 style_revision,
                 seconds: 0.0,
+                bytes: 0,
+                from_cache: false,
             });
         }
         jobs
@@ -621,12 +659,15 @@ impl TileLoader {
 
     /// Submits a prepared vector tile produced off-thread by a Web Worker.
     pub fn submit_external_prepared(&self, tile: T, style_revision: u64, prepared: Prepared, seconds: f64) {
+        let bytes = prepared.arena.len();
         self.shared.unclaimed.fetch_add(1, Ordering::SeqCst);
         let _ = self.sender.send(Landed {
             tile,
             outcome: Outcome::Ready(Box::new(prepared)),
             style_revision,
             seconds,
+            bytes,
+            from_cache: false,
         });
         self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
     }
@@ -639,6 +680,8 @@ impl TileLoader {
             outcome: Outcome::Missing,
             style_revision,
             seconds: 0.0,
+            bytes: 0,
+            from_cache: false,
         });
         self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
     }
@@ -651,6 +694,8 @@ impl TileLoader {
             outcome: Outcome::Failed(error),
             style_revision,
             seconds: 0.0,
+            bytes: 0,
+            from_cache: false,
         });
         self.shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
     }

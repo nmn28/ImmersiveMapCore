@@ -109,6 +109,16 @@ pub trait RenderSubsystem {
     fn contribute_availability(&self, _availability: &mut RenderPassAvailability) {}
     /// The GPU work the passes read, compute passes among it, encoded before them.
     fn prepare_gpu(&mut self, _context: &FrameContext, _encoder: &mut wgpu::CommandEncoder) {}
+    /// Optional GPU passes encoded after the world pass (with `scene_depth` readable)
+    /// and before the overlay pass (e.g., depth-based night lamp light pools).
+    fn post_world_gpu(
+        &mut self,
+        _context: &FrameContext,
+        _target: &wgpu::TextureView,
+        _scene_depth: Option<&SceneDepth>,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) {
+    }
     /// Draws one of its layers into the pass that hosts it.
     fn encode(&self, layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>, context: &FrameContext);
     /// After the frame's submit.
@@ -239,50 +249,59 @@ impl FrameEngine {
             subsystem.prepare_gpu(context, &mut encoder);
         }
         let attachments = self.ensure_attachments(device, context.draw_width, context.draw_height);
-        let encode_layer = |layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>| {
-            for subsystem in subsystems.iter().filter(|subsystem| subsystem.layers().contains(&layer)) {
-                subsystem.encode(layer, pass, context);
-            }
-        };
-        if let Some(shadow_res) = shadows
-            && context.shadow.is_active
         {
-            for (cascade_idx, (layer, label)) in [
-                (RenderLayer::ShadowCasters, "shadow casters near"),
-                (RenderLayer::FarShadowCasters, "shadow casters far"),
-            ]
-            .into_iter()
-            .enumerate()
+            let encode_layer = |layer: RenderLayer, pass: &mut wgpu::RenderPass<'_>| {
+                for subsystem in subsystems.iter().filter(|subsystem| subsystem.layers().contains(&layer)) {
+                    subsystem.encode(layer, pass, context);
+                }
+            };
+            if let Some(shadow_res) = shadows
+                && context.shadow.is_active
+            {
+                for (cascade_idx, (layer, label)) in [
+                    (RenderLayer::ShadowCasters, "shadow casters near"),
+                    (RenderLayer::FarShadowCasters, "shadow casters far"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(label),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &shadow_res.cascade_views[cascade_idx],
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    encode_layer(layer, &mut pass);
+                }
+                shadow_res.encode_ground_mask(&mut encoder);
+            }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[],
+                    label: Some("world"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(setup.clear_color), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &shadow_res.cascade_views[cascade_idx],
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
+                        view: &attachments.world_depth_stencil,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if setup.keeps_scene_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
+                        // The stencil carries the tile-priority marks and the surface bits: cleared to 0, never kept.
+                        stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
                     }),
                     ..Default::default()
                 });
-                encode_layer(layer, &mut pass);
+                for &layer in &world {
+                    encode_layer(layer, &mut pass);
+                }
             }
-            shadow_res.encode_ground_mask(&mut encoder);
         }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(setup.clear_color), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &attachments.world_depth_stencil,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if setup.keeps_scene_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
-                    // The stencil carries the tile-priority marks and the surface bits: cleared to 0, never kept.
-                    stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
-                }),
-                ..Default::default()
-            });
-            for &layer in &world {
-                encode_layer(layer, &mut pass);
-            }
+        let post_depth = setup.keeps_scene_depth.then(|| SceneDepth {
+            view: attachments.scene_depth.clone(),
+            generation: attachments.generation,
+        });
+        for subsystem in subsystems.iter_mut() {
+            subsystem.post_world_gpu(context, target, post_depth.as_ref(), &mut encoder);
         }
         let has_overlay = overlay.iter().any(|layer| subsystems.iter().any(|subsystem| subsystem.layers().contains(layer)));
         if has_overlay {
@@ -293,7 +312,9 @@ impl FrameEngine {
                 ..Default::default()
             });
             for &layer in &overlay {
-                encode_layer(layer, &mut pass);
+                for subsystem in subsystems.iter().filter(|subsystem| subsystem.layers().contains(&layer)) {
+                    subsystem.encode(layer, &mut pass, context);
+                }
             }
         }
         queue.submit([encoder.finish()]);

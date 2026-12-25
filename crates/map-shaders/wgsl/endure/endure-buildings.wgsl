@@ -1,6 +1,6 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapCore.
 // SPDX-License-Identifier: MIT
-// requires: endure-common.wgsl
+// requires: endure-common.wgsl ../shadows/shaders/shadow.wgsl
 
 // Procedural Endure buildings shader: facade atlas v2 with 0.18m recessed window
 // parallax, basement band stone shading, roof snow & wetness, deterministic
@@ -12,6 +12,8 @@ struct EndureBuildingCamera {
     // xyz = camera eye in render world units, w = metersPerWorldUnit.
     cameraPos: vec4f,
     lightProjectionView: mat4x4f,
+    // x = planar reflection clip plane Z (render world units), y = 1.0 when clipping enabled, zw = pad.
+    clipPlane: vec4f,
 }
 
 struct EndureBuildingTile {
@@ -34,6 +36,9 @@ struct EndureReliefLiftUniform {
 @group(0) @binding(3) var facadeAtlasTex: texture_2d<f32>;
 @group(0) @binding(4) var paletteSampler: sampler;
 @group(0) @binding(5) var facadeSampler: sampler;
+@group(0) @binding(6) var<uniform> shadow: Shadow;
+@group(0) @binding(7) var shadowMap: texture_depth_2d_array;
+@group(0) @binding(8) var shadowSampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> tile: EndureBuildingTile;
 @group(2) @binding(0) var<storage, read> buildingLifts: array<vec2f>;
 @group(2) @binding(1) var<uniform> reliefLift: EndureReliefLiftUniform;
@@ -71,6 +76,9 @@ struct ContactVertexOut {
 }
 
 // Facade atlas v2 constants (1024px atlas, 128px tiles, 130px cells, 7 columns).
+override kDayOnly: bool = false;
+override kNightOnly: bool = false;
+
 const kAtlasSize: f32 = 1024.0;
 const kTilePx: f32 = 128.0;
 const kCellPx: f32 = 130.0;
@@ -79,6 +87,23 @@ const kAtlasCols: u32 = 7u;
 fn facadeBayWidth(ft: u32) -> f32 {
     var widths = array<f32, 12>(3.0, 2.5, 1.5, 3.5, 6.0, 3.0, 4.0, 5.0, 3.0, 8.0, 1.5, 2.0);
     return widths[min(ft, 11u)];
+}
+
+// Measured glass area fraction per facade type from facade_atlas.png (ground, upper),
+// accounting for curtain-wall spandrel/mullion framing on upper storeys (ft=2, ft=10).
+fn facadeWindowCoverage(ft: u32, isGroundFloor: bool) -> f32 {
+    if (isGroundFloor) {
+        var groundCov = array<f32, 12>(
+            0.052, 0.265, 0.671, 0.716, 0.000, 0.335,
+            0.349, 0.009, 0.000, 0.126, 0.702, 0.779,
+        );
+        return groundCov[min(ft, 11u)];
+    }
+    var upperCov = array<f32, 12>(
+        0.140, 0.265, 0.416, 0.181, 0.019, 0.181,
+        0.349, 0.009, 0.000, 0.126, 0.435, 0.779,
+    );
+    return upperCov[min(ft, 11u)];
 }
 
 fn facadeSpan(ft: u32) -> vec2f {
@@ -163,8 +188,9 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     let detailFade = 1.0 - smoothstep(0.16, 0.52, texelMeters);
     let nightGlowFade = 1.0 - smoothstep(0.20, 0.65, texelMeters);
 
-    let uNight = clamp(env.sunDirAndNight.w, 0.0, 1.0);
-    let uDusk = clamp(env.sunColorAndDusk.w, 0.0, 1.0);
+    let isDayOnly = kDayOnly && !kNightOnly;
+    let uNight = select(select(clamp(env.sunDirAndNight.w, 0.0, 1.0), 0.0, isDayOnly), 1.0, kNightOnly);
+    let uDusk = select(clamp(env.sunColorAndDusk.w, 0.0, 1.0), 0.0, kNightOnly);
     let uHour = env.ambientColorAndHour.w;
     let snowDepth = clamp(env.fogParams.y, 0.0, 1.0);
     let wetness = clamp(env.fogParams.z, 0.0, 1.0);
@@ -214,8 +240,18 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     let ddyAtlas = ddyWall * uvScale;
     let facadeSample = textureSampleGrad(facadeAtlasTex, facadeSampler, atlasUv, ddxAtlas, ddyAtlas);
 
+    if (camera.clipPlane.y > 0.5 && in.worldPos.z < camera.clipPlane.x) {
+        discard;
+    }
+
     if (checkAvatarCutout(in.clipPos.xy, in.clipPos.z, env.avatarCutout)) {
         discard;
+    }
+
+    var shadowMult = vec3f(1.0);
+    if (!kNightOnly) {
+        let shadowFactor = sampleShadowFactor(shadow, shadowMap, shadowSampler, in.worldPos, normal);
+        shadowMult = shadowColorMultiplier(shadow, shadowFactor);
     }
 
     let ndotl = max(dot(normal, sunDir), 0.0);
@@ -224,36 +260,45 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
     let ambientLight = env.ambientColorAndHour.rgb * hemi;
     let flashBoost = vec3f(0.82, 0.88, 1.0) * lightningFlash * (0.35 + 0.65 * max(normal.z, 0.0));
     let dayLight = directLight + ambientLight + flashBoost;
-    let nightFill = mix(
-        srgb_to_linear(vec3f(0.55, 0.62, 0.74)),
-        srgb_to_linear(vec3f(0.88, 0.92, 1.0)),
-        hemi * 0.6 + ndotl * 0.4,
-    );
-    let nightLight = max(directLight + ambientLight, nightFill * 0.85) + flashBoost;
+    var nightLight = vec3f(0.0);
+    if (!isDayOnly) {
+        let nightFill = mix(
+            srgb_to_linear(vec3f(0.55, 0.62, 0.74)),
+            srgb_to_linear(vec3f(0.88, 0.92, 1.0)),
+            hemi * 0.6 + ndotl * 0.4,
+        );
+        nightLight = max(directLight + ambientLight, nightFill * 0.85) + flashBoost;
+    }
 
     let isNonHabitableOrRoof = (in.wall_uv.x < -0.5) || (ft == 7u) || (ft == 12u) || (ft == 13u);
     let isBasement = (!isNonHabitableOrRoof) && (in.wall_uv.y < 0.0);
 
     var litColor = vec3f(0.0);
     if (isBasement) {
-        if (highlightSeed < -1.5) {
+        if (!isDayOnly && !kNightOnly && highlightSeed < -1.5) {
             return vec4f(0.22, 0.24, 0.28, 1.0);
         }
         // Basement band: lit stone with zero windows.
         let stone = paletteColor * 0.72;
-        // Real colours keep their hue at night (row 8 is already darkened): no blue-grey wash.
-        // Clamp very dark/black albedos to a subtle moonlit floor so tagged black walls stay legible (luma >= 6).
-        let nightStone = select(
-            mix(max(stone, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(max(stone, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
-            isTagColour,
-        );
         let wetScale = 1.0 - 0.18 * wetness;
-        let dayBasement = stone * wetScale * dayLight;
-        let nightBasement = nightStone * wetScale * nightLight;
-        litColor = mix(dayBasement, nightBasement, uNight);
+        if (isDayOnly) {
+            litColor = stone * wetScale * dayLight * shadowMult;
+        } else {
+            let nightStone = select(
+                mix(max(stone, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+                mix(max(stone, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
+                isTagColour,
+            );
+            let nightBasement = nightStone * wetScale * nightLight * shadowMult;
+            if (kNightOnly) {
+                litColor = nightBasement;
+            } else {
+                let dayBasement = stone * wetScale * dayLight * shadowMult;
+                litColor = mix(dayBasement, nightBasement, uNight);
+            }
+        }
     } else if (isNonHabitableOrRoof) {
-        if (highlightSeed < -1.5) {
+        if (!isDayOnly && !kNightOnly && highlightSeed < -1.5) {
             return vec4f(0.22, 0.24, 0.28, 1.0);
         }
         // Roof or non-habitable structure: plain paletteColor + roof snow & wetness, legible moonlit slate at night.
@@ -262,15 +307,24 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         let snowFactor = clamp(snowDepth * roofMask * 1.15, 0.0, 1.0);
         roofAlbedo = mix(roofAlbedo, vec3f(0.92, 0.95, 0.98), snowFactor);
         roofAlbedo *= (1.0 - 0.16 * wetness * (1.0 - snowFactor));
-        let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
-        let dayRoof = roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec;
-        let nightRoofTint = select(
-            mix(max(roofAlbedo, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(max(roofAlbedo, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
-            isTagColour,
-        );
-        let nightRoof = nightRoofTint * nightLight;
-        litColor = mix(dayRoof, nightRoof, uNight);
+        if (isDayOnly) {
+            let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
+            litColor = (roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec) * shadowMult;
+        } else {
+            let nightRoofTint = select(
+                mix(max(roofAlbedo, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+                mix(max(roofAlbedo, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
+                isTagColour,
+            );
+            let nightRoof = nightRoofTint * nightLight * shadowMult;
+            if (kNightOnly) {
+                litColor = nightRoof;
+            } else {
+                let wetSpec = pow(max(dot(reflect(-sunDir, normal), viewDir), 0.0), 24.0) * wetness * 0.35 * (1.0 - snowFactor);
+                let dayRoof = (roofAlbedo * dayLight + env.sunColorAndDusk.rgb * wetSpec) * shadowMult;
+                litColor = mix(dayRoof, nightRoof, uNight);
+            }
+        }
     } else {
         // Curtain-wall opaque floor-slab spandrels & procedural vertical mullions for office (2) & tower (10).
         let isCurtainWall = (ft == 2u || ft == 10u);
@@ -320,85 +374,6 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
             recess = mix(1.0, recess, detailFade);
         }
 
-        // Exact per-pane windowCell aligned to facade_atlas.png (zero split windows).
-        let tileIdx = floor(vec2f(gridU, gridV));
-        let vUp = 1.0 - localCellUv.y;
-        var windowCell = vec2f(floor(in.wall_uv.x / bayW), floorIdx);
-        var cellFrac = vec2f(fract(in.wall_uv.x / bayW), storeyV);
-        if (ft == 2u) {
-            let colCoord = clamp((localCellUv.x * 128.0 - 3.0) / 26.0, 0.0, 4.999);
-            let paneCol = floor(colCoord);
-            let rowCoord = clamp(vUp * 4.0, 0.0, 3.999);
-            let paneRow = select(floor(rowCoord), 0.0, isGroundFloor);
-            windowCell = vec2f(tileIdx.x * 5.0 + paneCol, select(tileIdx.y * 4.0 + paneRow, 0.0, isGroundFloor));
-            cellFrac = vec2f(fract(colCoord), select(fract(rowCoord), storeyV, isGroundFloor));
-        } else if (ft == 1u) {
-            let xPx = localCellUv.x * 128.0;
-            let paneCol = select(select(2.0, 1.0, xPx < 83.0), 0.0, xPx < 43.0);
-            let fracX = select(
-                select((xPx - 83.0) / 45.0, (xPx - 43.0) / 40.0, xPx < 83.0),
-                xPx / 43.0,
-                xPx < 43.0,
-            );
-            let yPx = vUp * 128.0;
-            let paneRow = select(select(2.0, 1.0, yPx < 82.0), 0.0, yPx < 42.0);
-            let fracY = select(
-                select((yPx - 82.0) / 46.0, (yPx - 42.0) / 40.0, yPx < 82.0),
-                yPx / 42.0,
-                yPx < 42.0,
-            );
-            windowCell = vec2f(tileIdx.x * 3.0 + paneCol, select(tileIdx.y * 3.0 + paneRow, 0.0, isGroundFloor));
-            cellFrac = vec2f(fracX, select(fracY, storeyV, isGroundFloor));
-        } else if (ft == 10u) {
-            let colCoord = clamp(localCellUv.x * 4.0, 0.0, 3.999);
-            let paneCol = floor(colCoord);
-            let rowCoord = clamp(vUp * 4.0, 0.0, 3.999);
-            let paneRow = select(floor(rowCoord), 0.0, isGroundFloor);
-            windowCell = vec2f(tileIdx.x * 4.0 + paneCol, select(tileIdx.y * 4.0 + paneRow, 0.0, isGroundFloor));
-            cellFrac = vec2f(fract(colCoord), select(fract(rowCoord), storeyV, isGroundFloor));
-        } else if (ft == 0u || ft == 3u || ft == 5u) {
-            if (isGroundFloor) {
-                windowCell = vec2f(tileIdx.x, 0.0);
-                cellFrac = vec2f(localCellUv.x, storeyV);
-            } else {
-                windowCell = vec2f(tileIdx.x * 2.0 + step(0.5, localCellUv.x), floorIdx);
-                cellFrac = vec2f(fract(localCellUv.x * 2.0), storeyV);
-            }
-        } else if (ft == 6u) {
-            let xPx = localCellUv.x * 128.0;
-            let paneCol = select(select(2.0, 1.0, xPx < 85.0), 0.0, xPx < 43.0);
-            let fracX = select(
-                select((xPx - 85.0) / 43.0, (xPx - 43.0) / 42.0, xPx < 85.0),
-                xPx / 43.0,
-                xPx < 43.0,
-            );
-            windowCell = vec2f(tileIdx.x * 3.0 + paneCol, floorIdx);
-            cellFrac = vec2f(fracX, storeyV);
-        }
-
-        // Deterministic per-window night lit occupancy & late-night thinning (10PM-2AM).
-        let h = select(uHour, uHour + 24.0, uHour < 12.0);
-        let isStorefront = isGroundFloor && (ft == 3u);
-        var litShare = (0.10 + 0.40 * fract(seed * 7.13)) * mix(1.0, 0.3, smoothstep(22.0, 26.0, h));
-        if (isStorefront) {
-            litShare = (0.38 + 0.34 * fract(seed * 7.13)) * mix(1.0, 0.25, smoothstep(23.0, 25.5, h));
-        }
-        let winKey = windowCell + vec2f(seed * 100.0, 0.0);
-        let isLit = isGlass && (facadeHash21(winKey) < litShare);
-
-        // Opt-in windowCell / isLit debug overlay when env.fxParams.w < -1.5.
-        if (highlightSeed < -1.5) {
-            let isBorder = cellFrac.x < 0.04 || cellFrac.y < 0.04;
-            var dbg = vec3f(0.32, 0.34, 0.38);
-            if (isGlass) {
-                dbg = select(vec3f(0.05, 0.12, 0.45), vec3f(1.0, 0.0, 1.0), isLit);
-            }
-            if (isBorder) {
-                dbg = vec3f(0.0, 1.0, 1.0);
-            }
-            return vec4f(dbg, 1.0);
-        }
-
         // Day color uses facadeSample.rgb directly (with cool sky glass tint + recess shadow).
         // Real wall colour (tag rows): recolour the masonry with the building's colour while keeping the
         // facade's light/dark detail (frames, sills); glass is untouched. Untagged buildings unchanged.
@@ -414,50 +389,150 @@ fn fs_main(in: BuildingVertexOut) -> @location(0) vec4f {
         }
 
         let glassMask = select(0.0, 1.0, isGlass) * detailFade;
-        let litMask = select(0.0, 1.0, isLit) * nightGlowFade;
-
-        let dayGlassColor = mix(masonry, srgb_to_linear(vec3f(0.7, 0.8, 0.95)), 0.15);
-        let dayColor = mix(masonry, dayGlassColor, glassMask) * recess;
-
-        // Street-level ambient occlusion ramp over first 3 metres.
         let baseAO = mix(0.75, 1.0, clamp(in.wall_uv.y / 3.0, 0.0, 1.0));
         let wetScale = 1.0 - 0.14 * wetness;
-
-        // Per-window realistic warm/cool interior glow (sRGB -> linear) & vertical interior gradient.
-        let winTempHash = facadeHash21(winKey + vec2f(37.17, 19.43));
-        let winToneHash = facadeHash21(winKey + vec2f(73.91, 51.27));
-        let winBriHash = facadeHash21(winKey + vec2f(113.5, 89.1));
-        let paneV = 1.0 - storeyV;
-        let vertGrad = 0.82 + 0.18 * (1.0 - paneV);
-        let warmThresh = select(0.78, 0.90, isStorefront);
-        let warmSrgb = mix(vec3f(0.95, 0.72, 0.38), vec3f(0.98, 0.80, 0.50), winToneHash);
-        let coolSrgb = vec3f(0.76, 0.84, 0.94);
-        let winBri = mix(0.62, 0.90, winBriHash);
-        let litWinColor = srgb_to_linear(select(coolSrgb, warmSrgb, winTempHash < warmThresh) * winBri * vertGrad);
-        let unlitGlass = srgb_to_linear(vec3f(0.08, 0.10, 0.15));
-        let nightWall = select(
-            mix(max(masonry, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
-            mix(max(masonry, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
-            isTagColour,
-        );
-
-        // Glass Fresnel sky & sun reflection (daytime sky never leaks into night!).
         let nDotV = max(dot(normal, viewDir), 0.0);
         let fresnel = 0.04 + 0.96 * pow(1.0 - nDotV, 5.0);
         let reflDir = reflect(-viewDir, normal);
-        let daySkyRefl = srgb_to_linear(evalPhysicalSky(reflDir, sunDir, 0.0, uDusk));
-        let nightSkyRefl = srgb_to_linear(evalPhysicalSky(reflDir, sunDir, 1.0, 0.0));
-        let sunSpec = pow(max(dot(reflDir, sunDir), 0.0), 48.0) * env.sunColorAndDusk.rgb * (1.0 - uNight);
-        let dayGlassRefl = (daySkyRefl * 0.45 + sunSpec * 0.55) * fresnel * glassMask;
-        let nightGlassRefl = nightSkyRefl * 0.45 * fresnel * glassMask * 0.12;
 
-        let dayLit = dayColor * wetScale * dayLight * baseAO;
-        let dayOut = mix(dayLit, dayLit * 0.45 + dayGlassRefl, 0.55 * glassMask);
+        if (isDayOnly) {
+            // Specialized day-only shader path: zero night window hashing or night lighting math.
+            let dayGlassColor = mix(masonry, srgb_to_linear(vec3f(0.7, 0.8, 0.95)), 0.15);
+            let dayColor = mix(masonry, dayGlassColor, glassMask) * recess;
+            let daySkyRefl = srgb_to_linear(evalPhysicalSky(reflDir, sunDir, 0.0, uDusk));
+            let sunSpec = pow(max(dot(reflDir, sunDir), 0.0), 48.0) * env.sunColorAndDusk.rgb;
+            let dayGlassRefl = (daySkyRefl * 0.45 + sunSpec * 0.55) * fresnel * glassMask;
+            let dayLit = dayColor * wetScale * dayLight * baseAO * shadowMult;
+            litColor = mix(dayLit, dayLit * 0.45 + dayGlassRefl, 0.55 * glassMask);
+        } else {
+            // Exact per-pane windowCell aligned to facade_atlas.png (zero split windows).
+            let tileIdx = floor(vec2f(gridU, gridV));
+            let vUp = 1.0 - localCellUv.y;
+            var windowCell = vec2f(floor(in.wall_uv.x / bayW), floorIdx);
+            var cellFrac = vec2f(fract(in.wall_uv.x / bayW), storeyV);
+            if (ft == 2u) {
+                let colCoord = clamp((localCellUv.x * 128.0 - 3.0) / 26.0, 0.0, 4.999);
+                let paneCol = floor(colCoord);
+                let rowCoord = clamp(vUp * 4.0, 0.0, 3.999);
+                let paneRow = select(floor(rowCoord), 0.0, isGroundFloor);
+                windowCell = vec2f(tileIdx.x * 5.0 + paneCol, select(tileIdx.y * 4.0 + paneRow, 0.0, isGroundFloor));
+                cellFrac = vec2f(fract(colCoord), select(fract(rowCoord), storeyV, isGroundFloor));
+            } else if (ft == 1u) {
+                let xPx = localCellUv.x * 128.0;
+                let paneCol = select(select(2.0, 1.0, xPx < 83.0), 0.0, xPx < 43.0);
+                let fracX = select(
+                    select((xPx - 83.0) / 45.0, (xPx - 43.0) / 40.0, xPx < 83.0),
+                    xPx / 43.0,
+                    xPx < 43.0,
+                );
+                let yPx = vUp * 128.0;
+                let paneRow = select(select(2.0, 1.0, yPx < 82.0), 0.0, yPx < 42.0);
+                let fracY = select(
+                    select((yPx - 82.0) / 46.0, (yPx - 42.0) / 40.0, yPx < 82.0),
+                    yPx / 42.0,
+                    yPx < 42.0,
+                );
+                windowCell = vec2f(tileIdx.x * 3.0 + paneCol, select(tileIdx.y * 3.0 + paneRow, 0.0, isGroundFloor));
+                cellFrac = vec2f(fracX, select(fracY, storeyV, isGroundFloor));
+            } else if (ft == 10u) {
+                let colCoord = clamp(localCellUv.x * 4.0, 0.0, 3.999);
+                let paneCol = floor(colCoord);
+                let rowCoord = clamp(vUp * 4.0, 0.0, 3.999);
+                let paneRow = select(floor(rowCoord), 0.0, isGroundFloor);
+                windowCell = vec2f(tileIdx.x * 4.0 + paneCol, select(tileIdx.y * 4.0 + paneRow, 0.0, isGroundFloor));
+                cellFrac = vec2f(fract(colCoord), select(fract(rowCoord), storeyV, isGroundFloor));
+            } else if (ft == 0u || ft == 3u || ft == 5u) {
+                if (isGroundFloor) {
+                    windowCell = vec2f(tileIdx.x, 0.0);
+                    cellFrac = vec2f(localCellUv.x, storeyV);
+                } else {
+                    windowCell = vec2f(tileIdx.x * 2.0 + step(0.5, localCellUv.x), floorIdx);
+                    cellFrac = vec2f(fract(localCellUv.x * 2.0), storeyV);
+                }
+            } else if (ft == 6u) {
+                let xPx = localCellUv.x * 128.0;
+                let paneCol = select(select(2.0, 1.0, xPx < 85.0), 0.0, xPx < 43.0);
+                let fracX = select(
+                    select((xPx - 85.0) / 43.0, (xPx - 43.0) / 42.0, xPx < 85.0),
+                    xPx / 43.0,
+                    xPx < 43.0,
+                );
+                windowCell = vec2f(tileIdx.x * 3.0 + paneCol, floorIdx);
+                cellFrac = vec2f(fracX, storeyV);
+            }
 
-        let nightUnlit = mix(nightWall, unlitGlass, glassMask) * wetScale * nightLight * baseAO + nightGlassRefl;
-        let nightOut = mix(nightUnlit, litWinColor * baseAO + nightGlassRefl * 0.5, litMask);
+            // Deterministic per-window night lit occupancy & late-night thinning (10PM-2AM).
+            let h = select(uHour, uHour + 24.0, uHour < 12.0);
+            let isStorefront = isGroundFloor && (ft == 3u);
+            var litShare = (0.10 + 0.40 * fract(seed * 7.13)) * mix(1.0, 0.3, smoothstep(22.0, 26.0, h));
+            if (isStorefront) {
+                litShare = (0.38 + 0.34 * fract(seed * 7.13)) * mix(1.0, 0.25, smoothstep(23.0, 25.5, h));
+            }
+            let winKey = windowCell + vec2f(seed * 100.0, 0.0);
+            let isLit = isGlass && (facadeHash21(winKey) < litShare);
 
-        litColor = mix(dayOut, nightOut, uNight);
+            // Opt-in windowCell / isLit debug overlay when env.fxParams.w < -1.5.
+            if (!kNightOnly && highlightSeed < -1.5) {
+                let isBorder = cellFrac.x < 0.04 || cellFrac.y < 0.04;
+                var dbg = vec3f(0.32, 0.34, 0.38);
+                if (isGlass) {
+                    dbg = select(vec3f(0.05, 0.12, 0.45), vec3f(1.0, 0.0, 1.0), isLit);
+                }
+                if (isBorder) {
+                    dbg = vec3f(0.0, 1.0, 1.0);
+                }
+                return vec4f(dbg, 1.0);
+            }
+
+            // Per-window realistic warm/cool interior glow (sRGB -> linear) & vertical interior gradient.
+            let winTempHash = facadeHash21(winKey + vec2f(37.17, 19.43));
+            let winToneHash = facadeHash21(winKey + vec2f(73.91, 51.27));
+            let winBriHash = facadeHash21(winKey + vec2f(113.5, 89.1));
+            let paneV = 1.0 - storeyV;
+            let vertGrad = 0.82 + 0.18 * (1.0 - paneV);
+            let warmThresh = select(0.78, 0.90, isStorefront);
+            let warmSrgb = mix(vec3f(0.95, 0.72, 0.38), vec3f(0.98, 0.80, 0.50), winToneHash);
+            let coolSrgb = vec3f(0.76, 0.84, 0.94);
+            let winBri = mix(0.62, 0.90, winBriHash);
+            let litWinColor = srgb_to_linear(select(coolSrgb, warmSrgb, winTempHash < warmThresh) * winBri * vertGrad);
+            let unlitGlass = srgb_to_linear(vec3f(0.08, 0.10, 0.15));
+            let nightWall = select(
+                mix(max(masonry, vec3f(0.015)) * vec3f(0.36, 0.42, 0.54), vec3f(0.0176, 0.0273, 0.0545), 0.25),
+                mix(max(masonry, vec3f(0.015)) * 0.6, vec3f(0.0176, 0.0273, 0.0545), 0.14),
+                isTagColour,
+            );
+
+            let nightSkyRefl = srgb_to_linear(evalPhysicalSky(reflDir, sunDir, 1.0, 0.0));
+            let nightGlassRefl = nightSkyRefl * 0.45 * fresnel * glassMask * 0.12;
+
+            // Far-window energy conservation (MIT License, Copyright (c) 2026 Tiltshift contributors,
+            // reference: rooms() in src/gl/facades.ts): fade past individual panes to average lit
+            // energy (litShare * window coverage * mean lit color) instead of fading to zero.
+            let warmMeanSrgb = vec3f(0.965, 0.76, 0.44);
+            let meanLitLinear = mix(
+                srgb_to_linear(coolSrgb * 0.6916),
+                srgb_to_linear(warmMeanSrgb * 0.6916),
+                warmThresh,
+            );
+            let farLitFrac = clamp(litShare * facadeWindowCoverage(ft, isGroundFloor), 0.0, 1.0);
+            let nightUnlit = mix(nightWall, unlitGlass, glassMask) * wetScale * nightLight * baseAO * shadowMult + nightGlassRefl;
+            let closeNight = mix(nightUnlit, litWinColor * baseAO + nightGlassRefl * 0.5, select(0.0, 1.0, isLit));
+            let farNight = mix(nightUnlit, meanLitLinear * baseAO + nightGlassRefl * 0.5, farLitFrac);
+            let nightOut = mix(farNight, closeNight, nightGlowFade);
+
+            if (kNightOnly) {
+                litColor = nightOut;
+            } else {
+                let dayGlassColor = mix(masonry, srgb_to_linear(vec3f(0.7, 0.8, 0.95)), 0.15);
+                let dayColor = mix(masonry, dayGlassColor, glassMask) * recess;
+                let daySkyRefl = srgb_to_linear(evalPhysicalSky(reflDir, sunDir, 0.0, uDusk));
+                let sunSpec = pow(max(dot(reflDir, sunDir), 0.0), 48.0) * env.sunColorAndDusk.rgb * (1.0 - uNight);
+                let dayGlassRefl = (daySkyRefl * 0.45 + sunSpec * 0.55) * fresnel * glassMask;
+                let dayLit = dayColor * wetScale * dayLight * baseAO * shadowMult;
+                let dayOut = mix(dayLit, dayLit * 0.45 + dayGlassRefl, 0.55 * glassMask);
+                litColor = mix(dayOut, nightOut, uNight);
+            }
+        }
     }
 
     // Blue tap highlight when seed matches highlightSeed.

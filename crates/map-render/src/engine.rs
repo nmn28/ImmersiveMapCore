@@ -629,7 +629,7 @@ impl MapEngine {
         );
         flat_tiles.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let scene_models = SceneModelSubsystem::new(&gpu.device, &gpu.queue, formats, flat_tiles.standing_frame_bindings(), gpu.capabilities.clip_distances, is_webgl2);
-        let mut endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
+        let mut endure = EndureWorldSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2, &shadows);
         endure.set_replaced_buildings_source(model_tiles.replaced_buildings());
         let endure_2d = Endure2DSubsystem::new(&gpu.device, &gpu.queue, formats, is_webgl2);
         let sources = SharedLabelSources::default();
@@ -2459,7 +2459,7 @@ impl MapEngine {
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
         let wupm = map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size);
-        let ground_fog = ground_fog::resolve(&GroundFogInput {
+        let mut ground_fog = ground_fog::resolve(&GroundFogInput {
             fog: &self.scene.ground_fog,
             sky: &self.scene.fog,
             presentation: &self.settings.presentation,
@@ -2468,6 +2468,8 @@ impl MapEngine {
             world_units_per_meter: wupm,
             zoom: planning_zoom,
         });
+        // Carry Endure night factor in GroundFog.startSoftness.w for major-road night emissive.
+        ground_fog.start_softness[3] = f64::from(self.endure.environment().night.clamp(0.0, 1.0));
         let building_fog = if self.scene.ground_fog.veils_buildings { ground_fog } else { ground_fog::GroundFogUniform::DISABLED };
         let relief = self.flat_tiles.settle_relief(&view, planning_zoom);
         if self.shadows.ensure_mask_size(&self.gpu.device, self.width, self.height) {
@@ -2491,10 +2493,12 @@ impl MapEngine {
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
         let labels_enabled = self.flat_tiles.label_settings().is_enabled;
         // The road names hide behind the buildings from their zoom on, on the
-        // flat map: the overlay tests them against the world's depth.
-        let keeps_scene_depth = labels_enabled
-            && view.presentation.surface_mode == map_camera::SurfaceMode::Flat
-            && self.screen_labels.as_ref().and_then(ScreenLabelSubsystem::hides_road_names_from_zoom).is_some_and(|zoom| planning_zoom >= zoom);
+        // flat map: the overlay tests them against the world's depth. Night
+        // streetlamp/stadium-lamp light pools also read scene depth after world pass.
+        let keeps_scene_depth = view.presentation.surface_mode == map_camera::SurfaceMode::Flat
+            && ((labels_enabled
+                && self.screen_labels.as_ref().and_then(ScreenLabelSubsystem::hides_road_names_from_zoom).is_some_and(|zoom| planning_zoom >= zoom))
+                || self.endure.wants_scene_depth());
         let scene_depth = keeps_scene_depth.then(|| self.frame_engine.scene_depth(&self.gpu.device, self.width, self.height));
         let context = FrameContext {
             frame_number: self.frame_number,

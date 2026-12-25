@@ -105,6 +105,19 @@ struct VertexOut {
     @location(7) @interpolate(flat) drawIndex: u32,
     // Where the point lies in the terrain its slopes are shaded by (the relief's fills).
     @location(8) reliefUV: vec2f,
+    // x = major-road boulevard weight [0..1] (0 for minor/non-road), y = distant mpp blend [0..1].
+    @location(9) @interpolate(flat) roadEmissiveMeta: vec2f,
+}
+
+// Palette indices for BasemapColor::Road(Motorway/Trunk/Primary/Secondary/Tertiary)
+// (pinned in map-style/src/style/default/palette.rs).
+fn majorRoadBoulevardWeight(paletteIndex: u32) -> f32 {
+    if (paletteIndex == 72u) { return 1.0; }  // Motorway
+    if (paletteIndex == 75u) { return 0.95; } // Trunk
+    if (paletteIndex == 78u) { return 0.80; } // Primary
+    if (paletteIndex == 81u) { return 0.55; } // Secondary
+    if (paletteIndex == 84u) { return 0.30; } // Tertiary
+    return 0.0;
 }
 
 @vertex
@@ -186,12 +199,17 @@ fn tileVertex(in: VertexIn, @builtin(instance_index) drawIndex: u32) -> VertexOu
     out.widthAxis = widthAxis;
     out.drawIndex = drawIndex;
     out.color = vec4f(0.0);
+    out.roadEmissiveMeta = vec2f(0.0);
     if (kTileRoadRibbons) {
         // The road's colour is final here: the palette's, with its fade and ramp alpha.
-        var color = palette[styles[in.styleIndex].paletteIndex];
+        let palIdx = styles[in.styleIndex].paletteIndex;
+        var color = palette[palIdx];
         color.a *= tileStyleFade(styleZoomFades[in.styleIndex], overviewFade.cameraZoom);
         color.a *= tilePointWidthRampAlpha(lineStyles[in.styleIndex], overviewFade.cameraZoom);
         out.color = color;
+        let boulevard = majorRoadBoulevardWeight(palIdx);
+        let mpp = 120000.0 * exp2(-overviewFade.cameraZoom) / max(overviewFade.pixelsPerPoint, 1.0);
+        out.roadEmissiveMeta = vec2f(boulevard, smoothstep(0.24, 3.3, mpp));
         // A road invisible this frame is cut whole: every vertex of its
         // polygons shares its style, so pushing them out of the clip volume
         // drops its triangles (the Swift clip distance).
@@ -274,6 +292,19 @@ fn tileRoadFragment(in: VertexOut) -> @location(0) vec4f {
     } else {
         color.a = 1.0;
     }
-    let shaded = color.rgb * tileShadowMultiplier(in);
+    var shaded = color.rgb * tileShadowMultiplier(in);
+    // Major road night emissive (MIT License, Copyright (c) 2026 Tiltshift contributors,
+    // reference: `road` branch in src/gl/shaders.ts).
+    let roadNight = clamp(groundFog.startSoftness.w, 0.0, 1.0);
+    if (in.roadEmissiveMeta.x > 0.0 && roadNight > 0.23) {
+        let boulevard = in.roadEmissiveMeta.x;
+        let distant = in.roadEmissiveMeta.y;
+        let streetlights = 0.086 + 0.399 * distant;
+        let d = abs(in.lineDistance) * 0.5;
+        let pool = 0.5 + 0.5 * cos(in.lineParameterRaw * 0.04 + step(0.0, in.lineDistance) * 2.0);
+        let pools = mix(0.24 + (0.36 + 0.46 * pool) * smoothstep(0.0, 0.4, d), 1.0, distant);
+        let roadEmissive = vec3f(1.0, 0.557, 0.188) * streetlights * (0.527 + 0.637 * boulevard) * pools;
+        shaded += roadEmissive * smoothstep(0.23, 0.964, roadNight);
+    }
     return vec4f(applyGroundFog(shaded, in.worldPos, groundFog), color.a);
 }

@@ -114,9 +114,13 @@ impl UpstreamArchive {
 
         for tile in self.tiles.values() {
             for model in &tile.contents.models {
-                // Never drop previously baked Endure landmarks or photo-agent models when
-                // layering a new manifest onto an existing Endure archive.
-                if model.id.starts_with("lmk_") || model.id.starts_with("photo_") {
+                // Never drop previously baked Endure landmarks, Barrelman, Tiltshift, or photo-agent
+                // models when layering a new manifest onto an existing Endure archive.
+                if model.id.starts_with("lmk_")
+                    || model.id.starts_with("photo_")
+                    || model.id.starts_with("bm_")
+                    || model.id.starts_with("ts_")
+                {
                     continue;
                 }
                 for rb in &model.replaced_buildings {

@@ -19,6 +19,8 @@ pub struct Origin {
 pub struct ManifestModel {
     pub id: String,
     pub glb_path_or_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_glb_path_or_url: Option<String>,
     pub origin: Origin,
     #[serde(default)]
     pub altitude_m: f32,
@@ -214,6 +216,7 @@ pub fn generate_endure_manifest(
         let model = ManifestModel {
             id: entry.kit_id.clone(),
             glb_path_or_url: glb_path.to_string_lossy().into_owned(),
+            far_glb_path_or_url: None,
             origin: Origin { lat: entry.lat, lng: entry.lon },
             altitude_m: 0.0,
             heading_deg: entry.yaw_deg,

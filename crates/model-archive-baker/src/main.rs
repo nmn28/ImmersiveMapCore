@@ -79,6 +79,16 @@ enum Commands {
         /// Blank lines and `#` comment lines are ignored.
         #[arg(long)]
         exclude_upstream_ids_file: Option<PathBuf>,
+        /// Keep all upstream models even if a manifest model shares an OSM replaced_building element.
+        #[arg(long, default_value_t = false)]
+        keep_upstream: bool,
+    },
+    /// Dump every unique model (id, lat, lng, replaced_buildings) from a PMTiles model archive.
+    ListModels {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -176,6 +186,44 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::ListModels { archive, output } => {
+            let arc = UpstreamArchive::load(&archive)?;
+            #[derive(Serialize)]
+            struct ModelInfo {
+                id: String,
+                lat: f64,
+                lng: f64,
+                replaced_buildings: Vec<String>,
+            }
+            let mut by_id: BTreeMap<String, ModelInfo> = BTreeMap::new();
+            for tile in arc.tiles.values() {
+                for m in &tile.contents.models {
+                    by_id.entry(m.id.clone()).or_insert_with(|| ModelInfo {
+                        id: m.id.clone(),
+                        lat: m.latitude,
+                        lng: m.longitude,
+                        replaced_buildings: m
+                            .replaced_buildings
+                            .iter()
+                            .map(|rb| format_element(rb.element))
+                            .collect(),
+                    });
+                }
+            }
+            let list: Vec<ModelInfo> = by_id.into_values().collect();
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+                }
+            }
+            let json = serde_json::to_string(&list)
+                .map_err(|e| format!("serializing model list: {e}"))?;
+            std::fs::write(&output, json)
+                .map_err(|e| format!("writing {}: {e}", output.display()))?;
+            println!("Wrote {} unique models -> {}", list.len(), output.display());
+            Ok(())
+        }
         Commands::Bake {
             manifest: manifest_path,
             upstream_archive,
@@ -186,6 +234,7 @@ fn run() -> Result<(), String> {
             astc_preset,
             zooms,
             exclude_upstream_ids_file,
+            keep_upstream,
         } => {
             let started = Instant::now();
             let zoom_set: BTreeSet<u32> = zooms.into_iter().collect();
@@ -243,14 +292,42 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("model '{}': {e}", m.id))?;
 
                     let z16_tris = base.triangle_count();
+                    let far_loaded = match &m.far_glb_path_or_url {
+                        Some(far_path) => Some(
+                            load_glb_from_path_or_url(
+                                far_path,
+                                m.scale,
+                                m.heading_deg,
+                                m.altitude_m,
+                            )
+                            .map_err(|e| format!("model '{}' far GLB: {e}", m.id))?,
+                        ),
+                        None => None,
+                    };
                     let lod15 = if zoom_set.contains(&15) {
-                        Some(base.simplify_for_zoom(15).0)
+                        if let Some(ref far_m) = far_loaded {
+                            if far_m.triangle_count() <= 4000 {
+                                Some(far_m.clone())
+                            } else {
+                                Some(far_m.simplify_for_zoom(15).0)
+                            }
+                        } else {
+                            Some(base.simplify_for_zoom(15).0)
+                        }
                     } else {
                         None
                     };
                     let z15_tris = lod15.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
                     let lod14 = if zoom_set.contains(&14) {
-                        Some(base.simplify_for_zoom(14).0)
+                        if let Some(ref far_m) = far_loaded {
+                            if far_m.triangle_count() <= 600 {
+                                Some(far_m.clone())
+                            } else {
+                                Some(far_m.simplify_for_zoom(14).0)
+                            }
+                        } else {
+                            Some(base.simplify_for_zoom(14).0)
+                        }
                     } else {
                         None
                     };
@@ -365,8 +442,8 @@ fn run() -> Result<(), String> {
                 }
             }
             let (mut dropped_upstream_ids, conflicts) = match &upstream {
-                Some(arc) => arc.find_conflicts(&endure_elements),
-                None => (HashSet::new(), Vec::new()),
+                Some(arc) if !keep_upstream => arc.find_conflicts(&endure_elements),
+                _ => (HashSet::new(), Vec::new()),
             };
             if let Some(exclude_path) = &exclude_upstream_ids_file {
                 let raw_excludes = std::fs::read_to_string(exclude_path).map_err(|e| {

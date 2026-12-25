@@ -51,7 +51,7 @@ pub fn classify_night_emissive_material(name: Option<&str>) -> u8 {
         ModelTileVertex::EMISSIVE_CLASS_NEON
     } else if lower.starts_with("entrance") {
         ModelTileVertex::EMISSIVE_CLASS_ENTRANCE
-    } else if lower.starts_with("lamp") {
+    } else if lower.starts_with("lamp") || lower.starts_with("emissive") {
         ModelTileVertex::EMISSIVE_CLASS_LAMP
     } else if lower.starts_with("window") {
         ModelTileVertex::EMISSIVE_CLASS_WINDOW
@@ -1338,11 +1338,11 @@ mod tests {
                 "expected class 3 (entrance) for {e}"
             );
         }
-        for l in ["lamp", "lamp_post_warm", "LAMP_01"] {
+        for l in ["lamp", "lamp_post_warm", "LAMP_01", "emissive", "emissive_ffb968", "EMISSIVE_SIGN"] {
             assert_eq!(
                 classify_night_emissive_material(Some(l)),
                 ModelTileVertex::EMISSIVE_CLASS_LAMP,
-                "expected class 4 (lamp) for {l}"
+                "expected class 4 (lamp/emissive) for {l}"
             );
         }
         for unlit in ["glass", "glass_curtain", "GLASS_DARK", "stone", "brick_red", "roof_metal", ""] {

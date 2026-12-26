@@ -202,97 +202,112 @@ fn run() -> Result<(), String> {
                 /// Outer polygon rings in `[lat, lng]` of the model's unioned ground-projected footprint.
                 footprint_latlon: Vec<Vec<[f64; 2]>>,
             }
-            // Prefer highest-zoom tile (z16 > z15 > z14) per model for crispest footprint geometry.
-            let mut best_zoom: HashMap<String, u32> = HashMap::new();
-            let mut by_id: BTreeMap<String, ModelInfo> = BTreeMap::new();
-            for tile in arc.tiles.values() {
-                let raw = decompress_if_needed(&tile.raw_compressed, tile.tile_compression)?;
-                let v_bytes = &raw[tile.contents.vertex_range.clone()];
-                let i_bytes = &raw[tile.contents.index_range.clone()];
-                let bmin = tile.contents.bounds_minimum;
-                let bmax = tile.contents.bounds_maximum;
-                let bsize = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
-
+            // First pass (instant, metadata only): pick the highest-zoom tile per model ID and union replaced_buildings across all zooms.
+            let mut best_tile_for_model: HashMap<String, (u32, u32, u32)> = HashMap::new();
+            let mut replaced_all: HashMap<String, BTreeSet<String>> = HashMap::new();
+            let mut latlng_all: HashMap<String, (f64, f64)> = HashMap::new();
+            for (&(z, x, y), tile) in &arc.tiles {
                 for m in &tile.contents.models {
-                    let prev_z = best_zoom.get(&m.id).copied().unwrap_or(0);
-                    if prev_z >= tile.z && by_id.contains_key(&m.id) {
-                        // Still union replaced_buildings across zooms so replaced_count reflects all zooms.
-                        if let Some(info) = by_id.get_mut(&m.id) {
-                            let mut seen: BTreeSet<String> = info.replaced_buildings.iter().cloned().collect();
-                            for rb in &m.replaced_buildings {
-                                seen.insert(format!("{}@z{}", format_element(rb.element), rb.map_tile_zoom));
-                            }
-                            info.replaced_buildings = seen.into_iter().collect();
-                            info.replaced_count = info.replaced_buildings.len();
-                        }
-                        continue;
-                    }
-                    best_zoom.insert(m.id.clone(), tile.z);
-
-                    // Extract 2D projected triangles in tile space and union them.
-                    let mut tris: Vec<[[f64; 2]; 3]> = Vec::with_capacity(m.index_count / 3);
-                    let end_idx = (m.first_index + m.index_count).min(i_bytes.len() / 4);
-                    let mut slot = m.first_index;
-                    while slot + 2 < end_idx {
-                        let mut tri = [[0.0f64; 2]; 3];
-                        let mut ok = true;
-                        for k in 0..3 {
-                            let ioff = (slot + k) * 4;
-                            let vi = u32::from_le_bytes(i_bytes[ioff..ioff + 4].try_into().unwrap()) as usize;
-                            let voff = vi * model_tile::ModelTileContents::VERTEX_STRIDE;
-                            if voff + 6 > v_bytes.len() {
-                                ok = false;
-                                break;
-                            }
-                            let px = u16::from_le_bytes([v_bytes[voff], v_bytes[voff + 1]]) as f64 / 65_535.0;
-                            let py = u16::from_le_bytes([v_bytes[voff + 2], v_bytes[voff + 3]]) as f64 / 65_535.0;
-                            tri[k] = [
-                                bmin[0] as f64 + px * bsize[0] as f64,
-                                bmin[1] as f64 + py * bsize[1] as f64,
-                            ];
-                        }
-                        if ok {
-                            tris.push(tri);
-                        }
-                        slot += 3;
-                    }
-                    let fp = Footprint2D::from_projected_triangles(&tris);
-                    let footprint_latlon: Vec<Vec<[f64; 2]>> = fp
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| shape.first())
-                        .map(|ext| {
-                            ext.iter()
-                                .map(|&[tx_u, ty_u]| {
-                                    let (lat, lng) = tile_local_to_lat_lon(tile.x, tile.y, tx_u, ty_u, tile.z);
-                                    [(lat * 1e7).round() / 1e7, (lng * 1e7).round() / 1e7]
-                                })
-                                .collect()
-                        })
-                        .collect();
-
-                    let mut seen: BTreeSet<String> = by_id
-                        .get(&m.id)
-                        .map(|info| info.replaced_buildings.iter().cloned().collect())
-                        .unwrap_or_default();
+                    let entry = replaced_all.entry(m.id.clone()).or_default();
                     for rb in &m.replaced_buildings {
-                        seen.insert(format!("{}@z{}", format_element(rb.element), rb.map_tile_zoom));
+                        entry.insert(format!("{}@z{}", format_element(rb.element), rb.map_tile_zoom));
                     }
-                    let replaced_buildings: Vec<String> = seen.into_iter().collect();
-                    let replaced_count = replaced_buildings.len();
-
-                    by_id.insert(
-                        m.id.clone(),
-                        ModelInfo {
-                            id: m.id.clone(),
-                            lat: m.latitude,
-                            lng: m.longitude,
-                            replaced_count,
-                            replaced_buildings,
-                            footprint_latlon,
-                        },
-                    );
+                    let prev_z = best_tile_for_model.get(&m.id).map(|t| t.0).unwrap_or(u32::MAX);
+                    if z < prev_z {
+                        best_tile_for_model.insert(m.id.clone(), (z, x, y));
+                        latlng_all.insert(m.id.clone(), (m.latitude, m.longitude));
+                    }
                 }
+            }
+            // Group chosen models by their single highest-zoom tile, then extract 2D footprints in parallel across all CPU cores!
+            let mut models_by_tile: HashMap<(u32, u32, u32), HashSet<String>> = HashMap::new();
+            for (id, tkey) in &best_tile_for_model {
+                models_by_tile.entry(*tkey).or_default().insert(id.clone());
+            }
+            let tile_jobs: Vec<((u32, u32, u32), HashSet<String>)> = models_by_tile.into_iter().collect();
+            let footprints_vec: Vec<(String, Vec<Vec<[f64; 2]>>)> = tile_jobs
+                .par_iter()
+                .flat_map(|(tkey, want_ids)| {
+                    let Some(tile) = arc.tiles.get(tkey) else {
+                        return Vec::new();
+                    };
+                    let Ok(raw) = decompress_if_needed(&tile.raw_compressed, tile.tile_compression) else {
+                        return Vec::new();
+                    };
+                    let v_bytes = &raw[tile.contents.vertex_range.clone()];
+                    let i_bytes = &raw[tile.contents.index_range.clone()];
+                    let bmin = tile.contents.bounds_minimum;
+                    let bmax = tile.contents.bounds_maximum;
+                    let bsize = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+                    let mut out = Vec::with_capacity(want_ids.len());
+                    for m in &tile.contents.models {
+                        if !want_ids.contains(&m.id) {
+                            continue;
+                        }
+                        // Use coarse z14/z15/z16 triangles; cap degenerate/huge scans cleanly.
+                        let mut tris: Vec<[[f64; 2]; 3]> = Vec::with_capacity(m.index_count / 3);
+                        let end_idx = (m.first_index + m.index_count).min(i_bytes.len() / 4);
+                        let mut slot = m.first_index;
+                        while slot + 2 < end_idx {
+                            let mut tri = [[0.0f64; 2]; 3];
+                            let mut ok = true;
+                            for k in 0..3 {
+                                let ioff = (slot + k) * 4;
+                                let vi = u32::from_le_bytes(i_bytes[ioff..ioff + 4].try_into().unwrap()) as usize;
+                                let voff = vi * model_tile::ModelTileContents::VERTEX_STRIDE;
+                                if voff + 6 > v_bytes.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                let px = u16::from_le_bytes([v_bytes[voff], v_bytes[voff + 1]]) as f64 / 65_535.0;
+                                let py = u16::from_le_bytes([v_bytes[voff + 2], v_bytes[voff + 3]]) as f64 / 65_535.0;
+                                tri[k] = [
+                                    bmin[0] as f64 + px * bsize[0] as f64,
+                                    bmin[1] as f64 + py * bsize[1] as f64,
+                                ];
+                            }
+                            if ok {
+                                tris.push(tri);
+                            }
+                            slot += 3;
+                        }
+                        let fp = Footprint2D::from_projected_triangles(&tris);
+                        let footprint_latlon: Vec<Vec<[f64; 2]>> = fp
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| shape.first())
+                            .map(|ext| {
+                                ext.iter()
+                                    .map(|&[tx_u, ty_u]| {
+                                        let (lat, lng) = tile_local_to_lat_lon(tile.x, tile.y, tx_u, ty_u, tile.z);
+                                        [(lat * 1e7).round() / 1e7, (lng * 1e7).round() / 1e7]
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        out.push((m.id.clone(), footprint_latlon));
+                    }
+                    out
+                })
+                .collect();
+            let mut fp_map: HashMap<String, Vec<Vec<[f64; 2]>>> = footprints_vec.into_iter().collect();
+            let mut by_id: BTreeMap<String, ModelInfo> = BTreeMap::new();
+            for (id, rset) in replaced_all {
+                let (lat, lng) = latlng_all.get(&id).copied().unwrap_or((0.0, 0.0));
+                let replaced_buildings: Vec<String> = rset.into_iter().collect();
+                let replaced_count = replaced_buildings.len();
+                let footprint_latlon = fp_map.remove(&id).unwrap_or_default();
+                by_id.insert(
+                    id.clone(),
+                    ModelInfo {
+                        id,
+                        lat,
+                        lng,
+                        replaced_count,
+                        replaced_buildings,
+                        footprint_latlon,
+                    },
+                );
             }
             let list: Vec<ModelInfo> = by_id.into_values().collect();
             if let Some(parent) = output.parent() {

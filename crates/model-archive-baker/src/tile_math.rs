@@ -197,19 +197,28 @@ impl Footprint2D {
         Self::from_ccw_contours(contours)
     }
 
-    /// Unions ground-projected 2D triangles (skipping degenerate vertical/sliver triangles).
+    /// Unions ground-projected 2D triangles (skipping degenerate vertical/sliver triangles
+    /// and deduplicating identical projected triangles before chunked pairwise union).
     pub fn from_projected_triangles(tris: &[[[f64; 2]; 3]]) -> Self {
-        let mut contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(tris.len() / 2);
+        let mut seen: std::collections::HashSet<[(i64, i64); 3]> = std::collections::HashSet::with_capacity(tris.len().min(4096));
+        let mut contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(tris.len().min(4096));
         for tri in tris {
             let a = signed_area_2d(tri);
-            if a.abs() <= 1e-5 {
+            if a.abs() <= 1e-4 {
                 continue;
             }
-            if a > 0.0 {
-                contours.push(vec![tri[0], tri[1], tri[2]]);
-            } else {
-                contours.push(vec![tri[0], tri[2], tri[1]]);
+            let ordered = if a > 0.0 { [tri[0], tri[1], tri[2]] } else { [tri[0], tri[2], tri[1]] };
+            // Deduplicate identical stacked floor/roof/beam projections at 0.01 unit (~1 mm) precision.
+            let mut q = [
+                ((ordered[0][0] * 100.0).round() as i64, (ordered[0][1] * 100.0).round() as i64),
+                ((ordered[1][0] * 100.0).round() as i64, (ordered[1][1] * 100.0).round() as i64),
+                ((ordered[2][0] * 100.0).round() as i64, (ordered[2][1] * 100.0).round() as i64),
+            ];
+            q.sort_unstable();
+            if !seen.insert(q) {
+                continue;
             }
+            contours.push(vec![ordered[0], ordered[1], ordered[2]]);
         }
         Self::from_ccw_contours(contours)
     }
@@ -218,7 +227,31 @@ impl Footprint2D {
         if contours.is_empty() {
             return Self::empty();
         }
-        let shapes = FloatOverlay::with_subj(&contours).overlay(OverlayRule::Union, FillRule::NonZero);
+        // Divide-and-conquer chunked union keeps sweep-line complexity linear even on 20k+ overlapping triangles.
+        let shapes = if contours.len() <= 256 {
+            FloatOverlay::with_subj(&contours).overlay(OverlayRule::Union, FillRule::NonZero)
+        } else {
+            let mut layer: Vec<Vec<Vec<Vec<[f64; 2]>>>> = contours
+                .chunks(128)
+                .map(|chunk| FloatOverlay::with_subj(chunk).overlay(OverlayRule::Union, FillRule::NonZero))
+                .collect();
+            while layer.len() > 1 {
+                let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+                let mut it = layer.into_iter();
+                while let Some(a) = it.next() {
+                    if let Some(b) = it.next() {
+                        next.push(
+                            FloatOverlay::with_subj_and_clip(&a, &b)
+                                .overlay(OverlayRule::Union, FillRule::NonZero),
+                        );
+                    } else {
+                        next.push(a);
+                    }
+                }
+                layer = next;
+            }
+            layer.pop().unwrap_or_default()
+        };
         let area = shapes_area(&shapes);
         let (mut min_x, mut min_y, mut max_x, mut max_y) =
             (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);

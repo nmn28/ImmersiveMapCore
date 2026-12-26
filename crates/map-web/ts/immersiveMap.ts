@@ -512,6 +512,21 @@ export class ImmersiveMap {
     this.applySettingsToEngine(settings, null);
     this.initWorkerPool(options.workers, wasmUrl, settings.data.tiles.network.headers);
 
+    const conn =
+      typeof navigator !== 'undefined'
+        ? (navigator as { connection?: { saveData?: boolean; addEventListener?: (e: string, cb: () => void) => void; removeEventListener?: (e: string, cb: () => void) => void } }).connection
+        : undefined;
+    if (conn) {
+      const syncSaveData = () => {
+        this.engine?.set_save_data?.(Boolean(conn.saveData));
+      };
+      syncSaveData();
+      if (typeof conn.addEventListener === 'function') {
+        conn.addEventListener('change', syncSaveData);
+        this.cleanupDomListeners.push(() => conn.removeEventListener?.('change', syncSaveData));
+      }
+    }
+
     if (options.camera) {
       const pos = cameraPositionFromOption(options.camera);
       this.engine.set_camera_position(

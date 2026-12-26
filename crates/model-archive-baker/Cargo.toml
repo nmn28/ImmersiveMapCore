@@ -14,6 +14,7 @@ model-tile = { path = "../model-tile" }
 pmtiles = { path = "../pmtiles" }
 mvt = { path = "../mvt" }
 earcut = { workspace = true }
+i_overlay = "4"
 gltf = { version = "1.4", features = ["KHR_texture_transform", "extras", "names"] }
 meshopt = "0.7"
 ctt-astcenc = "0.6"

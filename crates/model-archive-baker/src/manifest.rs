@@ -30,6 +30,11 @@ pub struct ManifestModel {
     pub scale: f64,
     #[serde(default)]
     pub replaced_buildings: ReplacedBuildingsSpec,
+    /// Optional explicit replacement polygons in `[lat, lng]` degrees (e.g. Tiltshift
+    /// `replace` + `buildingCut`). When non-empty, auto-replacement uses the union of these
+    /// polygons instead of the model's ground-projected triangles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace_polygons: Vec<Vec<[f64; 2]>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub osm_id_hint: Vec<u64>,
     #[serde(default = "default_source")]
@@ -222,6 +227,7 @@ pub fn generate_endure_manifest(
             heading_deg: entry.yaw_deg,
             scale: endure_scale_override(&entry.kit_id),
             replaced_buildings: ReplacedBuildingsSpec::Mode("auto".to_string()),
+            replace_polygons: Vec::new(),
             osm_id_hint,
             source: "endure-landmark".to_string(),
             pack: Some(pack.clone()),

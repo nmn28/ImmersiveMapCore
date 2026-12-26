@@ -871,6 +871,12 @@ impl MapWebEngine {
             .is_some_and(|e| e.remove_procedural_building_tile(key))
     }
 
+    pub fn set_save_data(&mut self, enabled: bool) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_save_data(enabled);
+        }
+    }
+
     pub fn upsert_ground_water_tile(
         &mut self,
         key: String,

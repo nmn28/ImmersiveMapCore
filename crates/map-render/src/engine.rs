@@ -1150,6 +1150,11 @@ impl MapEngine {
         self.endure.shared_instanced_texture_count()
     }
 
+    /// Enables or disables Data Saver mode (skips speculative around-tile prefetching; visible tiles unaffected).
+    pub fn set_save_data(&mut self, enabled: bool) {
+        self.flat_tiles.set_save_data(enabled);
+    }
+
     /// Total instanced prop/tree instances currently suppressed by procedural, kit, or archive
     /// building clearance across all resident batches (static tile-prop + non-tile).
     pub fn endure_rejected_by_building_clearance_count(&self) -> u32 {
@@ -2536,6 +2541,15 @@ impl MapEngine {
         }
         self.endure.update_relief_lifts(&context, &self.flat_tiles, &self.gpu.queue);
         self.model_tiles.update_relief_lifts(&context, &self.flat_tiles, &self.gpu.queue);
+        if let Some(refl) = self.endure.water_reflection_pass_info() {
+            let flat_tiles = &self.flat_tiles;
+            let shadows = &self.shadows;
+            self.model_tiles.prepare_reflection(&refl, &self.gpu.queue, |dev, cam| {
+                flat_tiles.make_standing_group_with_camera(dev, cam, shadows)
+            });
+        } else {
+            self.model_tiles.clear_reflection();
+        }
         let setup = FrameSetup {
             availability: availability(view.presentation.surface_mode),
             clear_color: frame_clear_color(globe_handover, &self.scene.space, planning_zoom, self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))),
@@ -2543,11 +2557,11 @@ impl MapEngine {
         };
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![
             &mut self.starfield,
-            &mut self.model_tiles,
             &mut self.flat_tiles,
             &mut self.scene_models,
             &mut self.endure_2d,
             &mut self.endure,
+            &mut self.model_tiles,
             &mut self.horizon,
         ];
         // After the tiles, which hand it the frame's label sources as they plan.

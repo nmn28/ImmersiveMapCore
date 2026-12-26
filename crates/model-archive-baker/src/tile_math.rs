@@ -1,3 +1,6 @@
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::overlay::FloatOverlay;
 use model_tile::ModelTileContents;
 
 /// Earth equatorial circumference in meters (WGS84 / Web Mercator).
@@ -110,6 +113,11 @@ pub fn convex_hull_2d(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
 
 /// Unsigned area of a simple 2D polygon.
 pub fn polygon_area_2d(poly: &[[f64; 2]]) -> f64 {
+    signed_area_2d(poly).abs()
+}
+
+/// Signed area of a 2D polygon ring (`> 0` for CCW in Y-up coordinates).
+pub fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
     if poly.len() < 3 {
         return 0.0;
     }
@@ -119,7 +127,182 @@ pub fn polygon_area_2d(poly: &[[f64; 2]]) -> f64 {
         let b = poly[(i + 1) % poly.len()];
         sum += a[0] * b[1] - b[0] * a[1];
     }
-    0.5 * sum.abs()
+    0.5 * sum
+}
+
+fn orient_ccw(mut ring: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if signed_area_2d(&ring) < 0.0 {
+        ring.reverse();
+    }
+    ring
+}
+
+fn orient_cw(mut ring: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if signed_area_2d(&ring) > 0.0 {
+        ring.reverse();
+    }
+    ring
+}
+
+fn shapes_area(shapes: &[Vec<Vec<[f64; 2]>>]) -> f64 {
+    let mut total = 0.0;
+    for shape in shapes {
+        if let Some(ext) = shape.first() {
+            let mut a = polygon_area_2d(ext);
+            for hole in &shape[1..] {
+                a -= polygon_area_2d(hole);
+            }
+            total += a.max(0.0);
+        }
+    }
+    total
+}
+
+/// Unioned 2D multi-polygon footprint (outer rings + holes) computed via `i_overlay`,
+/// supporting arbitrary concave, curved, L-shaped, U-shaped, and multi-part footprints.
+#[derive(Debug, Clone)]
+pub struct Footprint2D {
+    pub shapes: Vec<Vec<Vec<[f64; 2]>>>,
+    pub area: f64,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+impl Footprint2D {
+    pub fn empty() -> Self {
+        Self {
+            shapes: Vec::new(),
+            area: 0.0,
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty() || self.area <= 1e-6
+    }
+
+    /// Unions arbitrary 2D polygon rings (each ring oriented CCW automatically).
+    pub fn from_polygons(polygons: &[Vec<[f64; 2]>]) -> Self {
+        let mut contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(polygons.len());
+        for poly in polygons {
+            if poly.len() >= 3 && polygon_area_2d(poly) > 1e-6 {
+                contours.push(orient_ccw(poly.clone()));
+            }
+        }
+        Self::from_ccw_contours(contours)
+    }
+
+    /// Unions ground-projected 2D triangles (skipping degenerate vertical/sliver triangles).
+    pub fn from_projected_triangles(tris: &[[[f64; 2]; 3]]) -> Self {
+        let mut contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(tris.len() / 2);
+        for tri in tris {
+            let a = signed_area_2d(tri);
+            if a.abs() <= 1e-5 {
+                continue;
+            }
+            if a > 0.0 {
+                contours.push(vec![tri[0], tri[1], tri[2]]);
+            } else {
+                contours.push(vec![tri[0], tri[2], tri[1]]);
+            }
+        }
+        Self::from_ccw_contours(contours)
+    }
+
+    fn from_ccw_contours(contours: Vec<Vec<[f64; 2]>>) -> Self {
+        if contours.is_empty() {
+            return Self::empty();
+        }
+        let shapes = FloatOverlay::with_subj(&contours).overlay(OverlayRule::Union, FillRule::NonZero);
+        let area = shapes_area(&shapes);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for shape in &shapes {
+            if let Some(ext) = shape.first() {
+                for &[x, y] in ext {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        Self { shapes, area, min_x, min_y, max_x, max_y }
+    }
+
+    /// Computes exact `(overlap_area, building_area)` between a building polygon
+    /// `(exterior, holes)` and this unioned footprint.
+    pub fn intersection_area(
+        &self,
+        exterior: &[[f64; 2]],
+        holes: &[Vec<[f64; 2]>],
+    ) -> (f64, f64) {
+        if exterior.len() < 3 || self.is_empty() {
+            return (0.0, 0.0);
+        }
+        let (mut pmin_x, mut pmin_y, mut pmax_x, mut pmax_y) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &[x, y] in exterior {
+            pmin_x = pmin_x.min(x);
+            pmin_y = pmin_y.min(y);
+            pmax_x = pmax_x.max(x);
+            pmax_y = pmax_y.max(y);
+        }
+        let ext_area = polygon_area_2d(exterior);
+        let holes_area: f64 = holes.iter().map(|h| polygon_area_2d(h)).sum();
+        let building_area = (ext_area - holes_area).max(0.0);
+        if building_area <= 1e-9
+            || pmax_x < self.min_x
+            || pmin_x > self.max_x
+            || pmax_y < self.min_y
+            || pmin_y > self.max_y
+        {
+            return (0.0, building_area);
+        }
+
+        let mut bldg_contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(1 + holes.len());
+        bldg_contours.push(orient_ccw(exterior.to_vec()));
+        for h in holes {
+            if h.len() >= 3 && polygon_area_2d(h) > 1e-9 {
+                bldg_contours.push(orient_cw(h.clone()));
+            }
+        }
+
+        // Normalize self.shapes orientation (outer CCW, holes CW) for NonZero intersection.
+        let mut fp_contours: Vec<Vec<[f64; 2]>> = Vec::with_capacity(self.shapes.len());
+        for shape in &self.shapes {
+            if let Some(ext) = shape.first() {
+                fp_contours.push(orient_ccw(ext.clone()));
+                for h in &shape[1..] {
+                    fp_contours.push(orient_cw(h.clone()));
+                }
+            }
+        }
+
+        let inter = FloatOverlay::with_subj_and_clip(&bldg_contours, &fp_contours)
+            .overlay(OverlayRule::Intersect, FillRule::NonZero);
+        let overlap = shapes_area(&inter).min(building_area);
+        (overlap, building_area)
+    }
+}
+
+/// Converts a point in tile `(z, tx, ty)` tile-space (`tile_x` east, `tile_y` north from SW
+/// corner, extent 4096) back to `(lat_deg, lon_deg)`.
+pub fn tile_local_to_lat_lon(tx: u32, ty: u32, tile_x: f64, tile_y: f64, z: u32) -> (f64, f64) {
+    let n = (1u64 << z) as f64;
+    let fx = tx as f64 + tile_x / TILE_EXTENT;
+    let fy_top = ty as f64 + (1.0 - tile_y / TILE_EXTENT);
+    let lon = fx / n * 360.0 - 180.0;
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * fy_top / n))
+        .sinh()
+        .atan()
+        .to_degrees();
+    (lat, lon)
 }
 
 /// Clips `subject` polygon against a CCW convex `clip` polygon using Sutherland-Hodgman.

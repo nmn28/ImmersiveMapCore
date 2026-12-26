@@ -242,6 +242,18 @@ fn compute_water_surface_stats(vertices: &[f32], indices: &[u32]) -> (f64, [f64;
     (area_sum, centroid, radius)
 }
 
+/// Active half-res planar water reflection pass parameters shared with `ModelTileSubsystem`.
+#[derive(Clone)]
+pub struct WaterReflectionPassInfo {
+    pub color_view: wgpu::TextureView,
+    pub depth_view: wgpu::TextureView,
+    pub mirror_pv: [f32; 16],
+    pub mirror_eye: [f32; 3],
+    pub camera_eye: [f64; 3],
+    pub meters_per_unit: f32,
+    pub water_clip_z: f32,
+}
+
 struct WaterReflectionTargets {
     width: u32,
     height: u32,
@@ -1922,6 +1934,7 @@ pub struct EndureWorldSubsystem {
     water_tiles: BTreeMap<String, GroundWaterTile>,
     water_reflection_active: bool,
     water_reflection_targets: Option<WaterReflectionTargets>,
+    water_reflection_info: Option<WaterReflectionPassInfo>,
 
     // Volumetric weather (precip + clouds + lightning)
     weather: EndureWeatherConfig,
@@ -3251,6 +3264,7 @@ impl EndureWorldSubsystem {
             water_tiles: BTreeMap::new(),
             water_reflection_active: false,
             water_reflection_targets: None,
+            water_reflection_info: None,
             weather: EndureWeatherConfig::default(),
             weather_camera_buffer,
             weather_camera_group,
@@ -3388,6 +3402,15 @@ impl EndureWorldSubsystem {
 
     /// Uploads or replaces a procedural building tile and enforces `byte_budget_bytes` via LRU eviction.
     #[allow(clippy::too_many_arguments)]
+    /// Active water reflection pass info for the current frame, or `None` when no water qualifies.
+    pub fn water_reflection_pass_info(&self) -> Option<WaterReflectionPassInfo> {
+        if self.has_flat_frame && self.water_reflection_active {
+            self.water_reflection_info.clone()
+        } else {
+            None
+        }
+    }
+
     /// Connects the shared replaced-buildings / archive-model footprint store from
     /// `ModelTileSubsystem` so instanced props/trees falling inside loaded archive models
     /// are dynamically suppressed, and syncs Endure tree suppression state to `FlatTilesSubsystem`.
@@ -6814,6 +6837,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
         // 5. Update ground water tiles + gated planar water reflection
         //    (MIT License, Copyright (c) 2026 Tiltshift contributors, reference: river() in src/gl/reflection.ts).
         self.water_reflection_active = false;
+        self.water_reflection_info = None;
         if !self.water_tiles.is_empty() {
             let pitch_deg = context.view.presentation.camera_state.pitch.to_degrees();
             let zoom = context.view.presentation.camera_state.zoom;
@@ -7015,6 +7039,15 @@ impl RenderSubsystem for EndureWorldSubsystem {
                                 &context.shadow.near_light_proj_view,
                                 [0.0, 0.0, 0.0, 1.0],
                             );
+                            self.water_reflection_info = Some(WaterReflectionPassInfo {
+                                color_view: targets.color_view.clone(),
+                                depth_view: targets.depth_view.clone(),
+                                mirror_pv,
+                                mirror_eye: [mirror_eye[0] as f32, mirror_eye[1] as f32, mirror_eye[2] as f32],
+                                camera_eye: eye,
+                                meters_per_unit,
+                                water_clip_z: clip_z,
+                            });
                         }
                     }
                 }
@@ -7185,6 +7218,11 @@ impl RenderSubsystem for EndureWorldSubsystem {
                         if batch.suppressed_mask.get(inst_idx).copied().unwrap_or(false) {
                             continue;
                         }
+                        let (wpos, _) = geo_to_flat_world(inst.lng, inst.lat, 0.0, &flat, FrameRelief::default());
+                        let hdist_m = (wpos[0] - eye[0]).hypot(wpos[1] - eye[1]) * inv_u;
+                        if hdist_m > max_range_m {
+                            continue;
+                        }
                         let ground_m = batch.cached_ground_m.get(inst_idx).copied();
                         let (_, pos, inst_u) = instance_world_matrix_with_ground(inst, ground_m, &flat, context.relief);
                         let scale_z = inst.scale_xyz[2].abs().max(0.1);
@@ -7274,7 +7312,7 @@ impl RenderSubsystem for EndureWorldSubsystem {
                 view: &targets.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0),
@@ -7933,6 +7971,7 @@ impl Drop for EndureWorldSubsystem {
         self.kit_camera_far_buffer.destroy();
         self.kit_tile_uniforms_buf.destroy();
         self.water_reflection_active = false;
+        self.water_reflection_info = None;
         self.water_reflection_targets = None;
         self._water_refl_fallback_tex.destroy();
         self.water_camera_buffer.destroy();

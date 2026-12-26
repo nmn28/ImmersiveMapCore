@@ -103,6 +103,24 @@ impl LoadedModel {
         pts
     }
 
+    /// All ground-projected 2D triangles `[[east_m, north_m]; 3]` across every submesh.
+    pub fn footprint_triangles_m(&self) -> Vec<[[f64; 2]; 3]> {
+        let mut tris = Vec::with_capacity(self.triangle_count());
+        for sm in &self.submeshes {
+            for tri in sm.indices.chunks_exact(3) {
+                let Some(a) = sm.vertices.get(tri[0] as usize) else { continue };
+                let Some(b) = sm.vertices.get(tri[1] as usize) else { continue };
+                let Some(c) = sm.vertices.get(tri[2] as usize) else { continue };
+                tris.push([
+                    [a.pos[0] as f64, a.pos[1] as f64],
+                    [b.pos[0] as f64, b.pos[1] as f64],
+                    [c.pos[0] as f64, c.pos[1] as f64],
+                ]);
+            }
+        }
+        tris
+    }
+
     /// Produces a simplified LOD copy of this model for a given zoom level:
     /// - z16: 1.0 (full detail)
     /// - z15: target ratio 0.35 (if total tris < 300, keep as-is)

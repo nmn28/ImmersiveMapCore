@@ -57,6 +57,7 @@ export interface WasmMapEngine {
   ): void;
   set_labels_enabled(enabled: boolean): void;
   set_buildings_minimum_zoom(min_zoom: number): void;
+  set_save_data?(enabled: boolean): void;
   elevation(lng: number, lat: number): number | undefined;
   relief_revision(): number;
 

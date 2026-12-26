@@ -9,9 +9,8 @@ use mvt::{GeometryType, Tile as MvtTile, ring_area2};
 
 use crate::glb::LoadedModel;
 use crate::tile_math::{
-    TILE_EXTENT, convex_hull_2d, covered_tiles_from_mvt_bbox, lat_lon_to_tile_and_local,
-    meters_offset_to_tile_units, polygon_area_2d, polygon_convex_intersection_area,
-    tile_space_to_mvt_coords,
+    Footprint2D, TILE_EXTENT, covered_tiles_from_mvt_bbox, lat_lon_to_frac_tile,
+    lat_lon_to_tile_and_local, meters_offset_to_tile_units, tile_space_to_mvt_coords,
 };
 
 /// Protomaps basemap feature id encoding (`crates/map-style/src/schema/default/mod.rs`):
@@ -120,15 +119,24 @@ impl PlanetTileFetcher {
 
     /// Resolves `replaced_buildings` automatically from planet MVT tiles at z15 (and z14
     /// where the model covers >= 50% of a z14 building polygon), plus any explicit `osm_id_hint`.
+    ///
+    /// Uses `replace_polygons` (`[lat, lng]` rings) when supplied (e.g. Tiltshift `replace` +
+    /// `buildingCut`), otherwise computes the exact 2D union of the model's ground-projected
+    /// triangles (never a convex hull, so curved/long models don't hide buildings inside their bend).
     pub fn resolve_replaced_buildings(
         &self,
         model: &LoadedModel,
         origin_lat: f64,
         origin_lng: f64,
+        replace_polygons: &[Vec<[f64; 2]>],
         osm_id_hints: &[u64],
     ) -> Result<Vec<ReplacedBuilding>, String> {
-        let footprint_m = model.footprint_points_m();
-        if footprint_m.is_empty() {
+        let tris_m = if replace_polygons.is_empty() {
+            model.footprint_triangles_m()
+        } else {
+            Vec::new()
+        };
+        if replace_polygons.is_empty() && tris_m.is_empty() && osm_id_hints.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -141,33 +149,57 @@ impl PlanetTileFetcher {
                 lat_lon_to_tile_and_local(origin_lat, origin_lng, zoom);
             let scale = meters_offset_to_tile_units(origin_lat, zoom);
 
-            // Convert model 2D footprint points into origin tile MVT coordinates (y down).
-            let mvt_pts: Vec<[f64; 2]> = footprint_m
-                .iter()
-                .map(|&[east_m, north_m]| {
-                    let tx = local_x + east_m * scale;
-                    let ty = local_y + north_m * scale;
-                    tile_space_to_mvt_coords(tx, ty)
-                })
-                .collect();
+            let footprint = if !replace_polygons.is_empty() {
+                let mvt_polys: Vec<Vec<[f64; 2]>> = replace_polygons
+                    .iter()
+                    .map(|ring| {
+                        ring.iter()
+                            .map(|&[lat, lng]| {
+                                let (fx, fy_top) = lat_lon_to_frac_tile(lat, lng, zoom);
+                                [
+                                    (fx - origin_tx as f64) * TILE_EXTENT,
+                                    (fy_top - origin_ty as f64) * TILE_EXTENT,
+                                ]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Footprint2D::from_polygons(&mvt_polys)
+            } else {
+                let mvt_tris: Vec<[[f64; 2]; 3]> = tris_m
+                    .iter()
+                    .map(|tri| {
+                        [
+                            tile_space_to_mvt_coords(
+                                local_x + tri[0][0] * scale,
+                                local_y + tri[0][1] * scale,
+                            ),
+                            tile_space_to_mvt_coords(
+                                local_x + tri[1][0] * scale,
+                                local_y + tri[1][1] * scale,
+                            ),
+                            tile_space_to_mvt_coords(
+                                local_x + tri[2][0] * scale,
+                                local_y + tri[2][1] * scale,
+                            ),
+                        ]
+                    })
+                    .collect();
+                Footprint2D::from_projected_triangles(&mvt_tris)
+            };
 
-            let hull_ccw = convex_hull_2d(&mvt_pts);
-            let hull_area = polygon_area_2d(&hull_ccw);
-            if hull_ccw.len() < 3 || hull_area <= 1e-6 {
+            if footprint.is_empty() {
                 continue;
             }
 
-            let (mut min_mx, mut min_my, mut max_mx, mut max_my) =
-                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for &[x, y] in &hull_ccw {
-                min_mx = min_mx.min(x);
-                min_my = min_my.min(y);
-                max_mx = max_mx.max(x);
-                max_my = max_my.max(y);
-            }
-
             let tiles = covered_tiles_from_mvt_bbox(
-                zoom, origin_tx, origin_ty, min_mx, min_my, max_mx, max_my,
+                zoom,
+                origin_tx,
+                origin_ty,
+                footprint.min_x,
+                footprint.min_y,
+                footprint.max_x,
+                footprint.max_y,
             );
 
             for (tx, ty) in tiles {
@@ -203,7 +235,7 @@ impl PlanetTileFetcher {
                         continue;
                     }
 
-                    // Explicit hint match from landmarks.json
+                    // Explicit hint match from landmarks.json / Tiltshift replaceWays
                     if osm_id_hints.contains(&elem.id()) {
                         found.insert((zoom, elem.kind(), elem.id()));
                         matched_hint_ids.insert(elem.id());
@@ -216,22 +248,7 @@ impl PlanetTileFetcher {
 
                     // Split into exterior rings + their holes (MVT winding: area2 > 0 is exterior, < 0 is hole).
                     let polygons = extract_mvt_polygons(&points, &part_ends, extent_scale, dx_tile, dy_tile);
-                    let mut total_overlap = 0.0;
-                    let mut total_bldg_area = 0.0;
-                    for (ext, holes) in &polygons {
-                        let (ov, ba) = polygon_convex_intersection_area(ext, holes, &hull_ccw);
-                        total_overlap += ov;
-                        total_bldg_area += ba;
-                    }
-                    if total_overlap <= 0.0 || total_bldg_area <= 0.0 {
-                        continue;
-                    }
-                    let covers_building = total_overlap / total_bldg_area >= 0.50;
-                    // At z15 (individual OSM elements), also replace if the building covers >= 50%
-                    // of the model's footprint. At z14 (merged blocks), only replace if the model
-                    // covers >= 50% of the z14 feature so we never hide an entire merged city block.
-                    let building_covers_model = zoom >= 15 && (total_overlap / hull_area >= 0.50);
-                    if covers_building || building_covers_model {
+                    if building_overlaps_footprint(&polygons, &footprint, zoom) {
                         found.insert((zoom, elem.kind(), elem.id()));
                     }
                 }
@@ -253,6 +270,34 @@ impl PlanetTileFetcher {
         }
         Ok(out)
     }
+}
+
+/// Evaluates the 50% replacement rules for one building (set of exterior+holes polygons) against
+/// a unioned 2D model footprint at `zoom`.
+pub fn building_overlaps_footprint(
+    polygons: &[(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)],
+    footprint: &Footprint2D,
+    zoom: u32,
+) -> bool {
+    if footprint.is_empty() {
+        return false;
+    }
+    let mut total_overlap = 0.0;
+    let mut total_bldg_area = 0.0;
+    for (ext, holes) in polygons {
+        let (ov, ba) = footprint.intersection_area(ext, holes);
+        total_overlap += ov;
+        total_bldg_area += ba;
+    }
+    if total_overlap <= 0.0 || total_bldg_area <= 0.0 {
+        return false;
+    }
+    let covers_building = total_overlap / total_bldg_area >= 0.50;
+    // At z15 (individual OSM elements), also replace if the building covers >= 50%
+    // of the model's footprint. At z14 (merged blocks), only replace if the model
+    // covers >= 50% of the z14 feature so we never hide an entire merged city block.
+    let building_covers_model = zoom >= 15 && (total_overlap / footprint.area >= 0.50);
+    covers_building || building_covers_model
 }
 
 fn extract_mvt_polygons(
@@ -299,5 +344,63 @@ fn maybe_gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
         Ok(out)
     } else {
         Ok(bytes.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curved_long_model_does_not_hide_building_inside_bend() {
+        // Build a long L/C-shaped elevated walkway (like the High Line):
+        //   vertical arm along x in [0, 10], y in [0, 200]
+        //   horizontal arm along x in [0, 200], y in [190, 200]
+        //   return stub along x in [190, 200], y in [120, 200]
+        // A convex hull would cover almost all of [0, 200] x [0, 200].
+        let rect_tris = |x0: f64, y0: f64, x1: f64, y1: f64| -> [[[f64; 2]; 3]; 2] {
+            [
+                [[x0, y0], [x1, y0], [x1, y1]],
+                [[x0, y0], [x1, y1], [x0, y1]],
+            ]
+        };
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&rect_tris(0.0, 0.0, 10.0, 200.0));
+        tris.extend_from_slice(&rect_tris(0.0, 190.0, 200.0, 200.0));
+        tris.extend_from_slice(&rect_tris(190.0, 120.0, 200.0, 200.0));
+        // Add duplicate overlapping deck layer to verify union doesn't double-count area.
+        tris.extend_from_slice(&rect_tris(0.0, 0.0, 10.0, 200.0));
+
+        let footprint = Footprint2D::from_projected_triangles(&tris);
+        // True union area: 10*200 + 190*10 + 10*70 = 2000 + 1900 + 700 = 4600
+        assert!(
+            (footprint.area - 4600.0).abs() < 1e-3,
+            "expected union area 4600, got {}",
+            footprint.area
+        );
+
+        // Building sitting squarely inside the bend (well inside the convex hull, 0% overlap with deck).
+        let inside_bend = vec![(
+            vec![[60.0, 60.0], [120.0, 60.0], [120.0, 120.0], [60.0, 120.0]],
+            Vec::new(),
+        )];
+        assert!(
+            !building_overlaps_footprint(&inside_bend, &footprint, 15),
+            "curved long model must NOT hide a building sitting inside its bend"
+        );
+        assert!(
+            !building_overlaps_footprint(&inside_bend, &footprint, 14),
+            "curved long model must NOT hide a z14 building sitting inside its bend"
+        );
+
+        // Building actually straddling/underneath the walkway arm (>= 50% covered) IS hidden.
+        let under_deck = vec![(
+            vec![[1.0, 50.0], [9.0, 50.0], [9.0, 70.0], [1.0, 70.0]],
+            Vec::new(),
+        )];
+        assert!(
+            building_overlaps_footprint(&under_deck, &footprint, 15),
+            "building directly underneath the walkway must still be hidden"
+        );
     }
 }

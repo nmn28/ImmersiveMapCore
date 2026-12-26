@@ -34,6 +34,7 @@ struct ModelTileDrawItem {
     instance: u32,
     is_rising: bool,
     is_landmark: bool,
+    center_xy: [f64; 2],
 }
 
 /// Exact placement of one model tile actually drawn in the most recent frame,
@@ -127,6 +128,14 @@ pub struct ModelTileSubsystem {
     pending_tiles: HashSet<ModelTileId>,
     replaced_buildings: SharedReplacedBuildings,
     updated_frame: u64,
+    // Lazily initialized half-res planar water reflection state (zero cost when no water qualifies).
+    refl_camera_buffer: Option<wgpu::Buffer>,
+    refl_standing_group: Option<wgpu::BindGroup>,
+    refl_draws_store: Option<ModelDrawsStore>,
+    refl_draws_group: Option<wgpu::BindGroup>,
+    refl_records: Vec<u8>,
+    refl_items: Vec<ModelTileDrawItem>,
+    active_refl_targets: Option<(wgpu::TextureView, wgpu::TextureView)>,
 }
 
 impl ModelTileSubsystem {
@@ -170,6 +179,13 @@ impl ModelTileSubsystem {
             pending_tiles: HashSet::new(),
             replaced_buildings: Arc::new(Mutex::new(ReplacedBuildings::default())),
             updated_frame: 0,
+            refl_camera_buffer: None,
+            refl_standing_group: None,
+            refl_draws_store: None,
+            refl_draws_group: None,
+            refl_records: Vec::new(),
+            refl_items: Vec::new(),
+            active_refl_targets: None,
         }
     }
 
@@ -836,6 +852,7 @@ impl ModelTileSubsystem {
                     instance,
                     is_rising,
                     is_landmark,
+                    center_xy: [center[0], center[1]],
                 });
             };
 
@@ -861,6 +878,92 @@ impl ModelTileSubsystem {
             self.draws_group = self.draws_store.bind_group(&self.device, &self.pipelines.draws_layout);
         }
     }
+
+    /// Clears reflection state when no water qualifies (zero GPU cost).
+    pub fn clear_reflection(&mut self) {
+        self.refl_items.clear();
+        self.active_refl_targets = None;
+    }
+
+    /// Prepares mirrored archive model tile draws for the active water planar reflection pass
+    /// (same clip plane `water_clip_z` and 3200 m horizontal limit as buildings).
+    pub fn prepare_reflection(
+        &mut self,
+        refl: &crate::endure::subsystem::WaterReflectionPassInfo,
+        queue: &wgpu::Queue,
+        make_standing: impl FnOnce(&wgpu::Device, &wgpu::Buffer) -> wgpu::BindGroup,
+    ) {
+        self.refl_items.clear();
+        self.refl_records.clear();
+        self.active_refl_targets = None;
+        if self.draw_items.is_empty() {
+            return;
+        }
+        let rec_bytes = MODEL_TILE_DRAW_BYTES as usize;
+        let mpu = f64::from(refl.meters_per_unit);
+        for item in &self.draw_items {
+            let dist_m = (item.center_xy[0] - refl.camera_eye[0])
+                .hypot(item.center_xy[1] - refl.camera_eye[1])
+                * mpu;
+            if dist_m > 3200.0 {
+                continue;
+            }
+            let src_start = item.instance as usize * rec_bytes;
+            if src_start + rec_bytes > self.draw_records.len() {
+                continue;
+            }
+            let mut rec = [0u8; MODEL_TILE_DRAW_BYTES as usize];
+            rec.copy_from_slice(&self.draw_records[src_start..src_start + rec_bytes]);
+            // Patch depthBias = 0.0 (bytes 64..68) and groundZ = water_clip_z (bytes 80..84).
+            rec[64..68].copy_from_slice(&0.0f32.to_le_bytes());
+            rec[80..84].copy_from_slice(&refl.water_clip_z.to_le_bytes());
+            let new_inst = (self.refl_records.len() / rec_bytes) as u32;
+            self.refl_records.extend_from_slice(&rec);
+            self.refl_items.push(ModelTileDrawItem {
+                mesh: item.mesh.clone(),
+                instance: new_inst,
+                is_rising: true,
+                is_landmark: item.is_landmark,
+                center_xy: item.center_xy,
+            });
+        }
+        if self.refl_items.is_empty() {
+            return;
+        }
+        if self.refl_camera_buffer.is_none() {
+            let cam_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("model tile refl camera"),
+                size: 80,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.refl_standing_group = Some(make_standing(&self.device, &cam_buf));
+            self.refl_camera_buffer = Some(cam_buf);
+        }
+        if let Some(cam_buf) = &self.refl_camera_buffer {
+            let mut cbytes = [0u8; 80];
+            for (i, &v) in refl.mirror_pv.iter().enumerate() {
+                cbytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            cbytes[64..68].copy_from_slice(&refl.mirror_eye[0].to_le_bytes());
+            cbytes[68..72].copy_from_slice(&refl.mirror_eye[1].to_le_bytes());
+            cbytes[72..76].copy_from_slice(&refl.mirror_eye[2].to_le_bytes());
+            cbytes[76..80].copy_from_slice(&0.0f32.to_le_bytes());
+            queue.write_buffer(cam_buf, 0, &cbytes);
+        }
+        if self.refl_draws_store.is_none() {
+            let store = ModelDrawsStore::new(&self.device, 32, self.is_webgl2);
+            let group = store.bind_group(&self.device, &self.pipelines.draws_layout);
+            self.refl_draws_store = Some(store);
+            self.refl_draws_group = Some(group);
+        }
+        if let Some(store) = &mut self.refl_draws_store
+            && store.write(&self.device, queue, &self.refl_records)
+        {
+            self.refl_draws_group = Some(store.bind_group(&self.device, &self.pipelines.draws_layout));
+        }
+        self.active_refl_targets = Some((refl.color_view.clone(), refl.depth_view.clone()));
+    }
 }
 
 impl RenderSubsystem for ModelTileSubsystem {
@@ -877,6 +980,72 @@ impl RenderSubsystem for ModelTileSubsystem {
             return;
         }
         self.update_internal(context, None, queue);
+    }
+
+    fn prepare_gpu(&mut self, _context: &FrameContext, encoder: &mut wgpu::CommandEncoder) {
+        let Some((color_view, depth_view)) = &self.active_refl_targets else { return };
+        if self.refl_items.is_empty() {
+            return;
+        }
+        let (Some(standing_group), Some(draws_store), Some(draws_group)) = (
+            &self.refl_standing_group,
+            &self.refl_draws_store,
+            &self.refl_draws_group,
+        ) else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("model tiles water planar reflection"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipelines.pipeline_reflection);
+        pass.set_bind_group(0, standing_group, &[]);
+        if !self.is_webgl2 {
+            pass.set_bind_group(1, draws_group, &[]);
+        }
+        for item in &self.refl_items {
+            let ranges = if item.is_landmark {
+                &item.mesh.landmark_index_ranges
+            } else {
+                &item.mesh.regular_index_ranges
+            };
+            if ranges.is_empty() {
+                continue;
+            }
+            let instances = match draws_store {
+                ModelDrawsStore::Storage(_) => item.instance..item.instance + 1,
+                ModelDrawsStore::Dynamic(dyn_buf) => {
+                    pass.set_bind_group(1, draws_group, &[dyn_buf.offset_of(item.instance)]);
+                    0..1
+                }
+            };
+            pass.set_bind_group(2, &item.mesh.texture_group, &[]);
+            pass.set_vertex_buffer(0, item.mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(item.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            for range in ranges {
+                pass.draw_indexed(range.clone(), 0, instances.clone());
+            }
+        }
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {

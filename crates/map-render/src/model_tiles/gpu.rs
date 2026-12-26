@@ -117,6 +117,7 @@ pub struct ModelTilePipelines {
     pub sampler: wgpu::Sampler,
     pub pipeline: wgpu::RenderPipeline,
     pub pipeline_clipped: wgpu::RenderPipeline,
+    pub pipeline_reflection: wgpu::RenderPipeline,
 }
 
 impl ModelTilePipelines {
@@ -261,7 +262,53 @@ impl ModelTilePipelines {
         let pipeline = make("model tile", false);
         let pipeline_clipped = make("model tile clipped", true);
 
-        Self { draws_layout, texture_layout, sampler, pipeline, pipeline_clipped }
+        let refl_constants = [("kModelTileClipsBelowGround", 1.0)];
+        let refl_options = wgpu::PipelineCompilationOptions {
+            constants: &refl_constants,
+            zero_initialize_workgroup_memory: false,
+        };
+        let pipeline_reflection = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("model tile water reflection"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("modelTileVertex"),
+                compilation_options: refl_options.clone(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: MODEL_TILE_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MODEL_TILE_VERTEX_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: formats.world_depth_stencil,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("modelTileFragment"),
+                compilation_options: refl_options,
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: formats.color,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self { draws_layout, texture_layout, sampler, pipeline, pipeline_clipped, pipeline_reflection }
     }
 }
 

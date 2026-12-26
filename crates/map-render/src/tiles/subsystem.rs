@@ -401,6 +401,8 @@ pub struct FlatTilesSubsystem {
     predictor: tile_loading::predictor::Predictor,
     pace: tile_loading::pace::Pace,
     last_camera_state: Option<map_camera::state::CameraState>,
+    /// Data Saver / Low Data Mode: skips speculative around-tile prefetching (visible tiles unaffected).
+    save_data: bool,
     /// Where the retry windows' seconds are counted from.
     started: Instant,
     previous: Vec<Placement>,
@@ -611,6 +613,11 @@ impl FlatTilesSubsystem {
         self.replaced_buildings = Some(replaced);
     }
 
+    /// Enables or disables Data Saver mode (skips around-tile prefetching while keeping visible tiles unaffected).
+    pub fn set_save_data(&mut self, enabled: bool) {
+        self.save_data = enabled;
+    }
+
     /// Has the frame's building rise written to `rise` as the buildings are
     /// planned, for the labels standing on their roofs.
     pub fn share_building_rise(&mut self, rise: buildings::SharedBuildingRise) {
@@ -635,6 +642,48 @@ impl FlatTilesSubsystem {
     /// buildings, trees, and scene models.
     pub fn standing_frame_bindings(&self) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
         (self.building_pipelines.standing_frame_layout.clone(), self.standing_group.clone())
+    }
+
+    /// Builds a standing-frame bind group that substitutes `camera_buffer` (e.g. a mirrored
+    /// water-reflection camera) while sharing fog, shadows, tree frame, and palette bindings.
+    pub fn make_standing_group_with_camera(
+        &self,
+        device: &wgpu::Device,
+        camera_buffer: &wgpu::Buffer,
+        shadows: &crate::shadows::ShadowResources,
+    ) -> wgpu::BindGroup {
+        fn buf_entry<'a>(binding: u32, buf: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buf.as_entire_binding(),
+            }
+        }
+        let standing_palette_entry = match &self.palette_store {
+            PaletteStore::Storage(b) => buf_entry(7, b),
+            PaletteStore::DataTexture(t) => wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(t.view()),
+            },
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("standing frame (custom camera)"),
+            layout: &self.building_pipelines.standing_frame_layout,
+            entries: &[
+                buf_entry(0, camera_buffer),
+                buf_entry(1, &self.building_fog_buffer),
+                buf_entry(2, &shadows.shadow_buffer),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&shadows.shadow_map_array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&shadows.comparison_sampler),
+                },
+                buf_entry(5, &self.tree_frame_buffer),
+                standing_palette_entry,
+            ],
+        })
     }
 
     /// Replaces the vector tile loader (e.g., when switching tile URL template at runtime).
@@ -974,7 +1023,7 @@ impl FlatTilesSubsystem {
             let extra = if let Some(lead) = lead_cam {
                 let cap = if self.pace.roomy() { 16 } else { 8 };
                 tile_loading::around::predicted_tiles(&visible_keys, lead, prefetch_zoom, cap)
-            } else if !moving && (self.pace.roomy() || all_visible_resident) {
+            } else if !self.save_data && !moving && (self.pace.roomy() || all_visible_resident) {
                 tile_loading::around::around_tiles(&visible_keys, pred_cam, prefetch_zoom, 16)
             } else {
                 Vec::new()
@@ -1281,6 +1330,7 @@ impl FlatTilesSubsystem {
             predictor: tile_loading::predictor::Predictor::new(),
             pace: tile_loading::pace::Pace::new(),
             last_camera_state: None,
+            save_data: false,
             started: Instant::now(),
             previous: Vec::new(),
             use_clock: 0,
